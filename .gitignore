@@ -1,0 +1,10 @@
+target/
+node_modules/
+apps/desktop/build/
+apps/desktop/.svelte-kit/
+.umbra-*/
+*.db
+.claude/settings.local.json
+*.log
+.env
+.env.*

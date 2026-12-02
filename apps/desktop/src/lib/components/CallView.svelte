@@ -1,0 +1,99 @@
+<script lang="ts">
+	import { call } from '#lib/call.svelte.ts';
+	import { app } from '#lib/state.svelte.ts';
+	import Avatar from './Avatar.svelte';
+	import Icon from './Icon.svelte';
+
+	function media(node: HTMLMediaElement, src: MediaStream | null) {
+		node.srcObject = src;
+		return {
+			update(s: MediaStream | null) {
+				if (node.srcObject !== s) node.srcObject = s;
+			}
+		};
+	}
+
+	function volume(node: HTMLAudioElement, v: number) {
+		node.volume = v;
+		return { update: (x: number) => (node.volume = x) };
+	}
+
+	const myId = $derived(app.community?.myId ?? '');
+	const myName = $derived(app.community?.members.find((m) => m.id === myId)?.name ?? app.profile?.displayName ?? 'You');
+	const tiles = $derived(1 + call.peers.length);
+	const cols = $derived(tiles <= 1 ? 1 : tiles <= 4 ? 2 : 3);
+	const localVideo = $derived(call.screen ? call.screenStream : call.video ? call.local : null);
+</script>
+
+<!-- Remote audio always plays while in a call, expanded or not. -->
+{#each call.peers as p (p.id)}
+	<audio data-peer={p.id} autoplay use:media={p.stream} use:volume={p.volume} muted={call.deafened}></audio>
+{/each}
+
+{#if call.active && call.expanded}
+	<div class="pop fixed inset-0 z-40 flex flex-col bg-bg-0">
+		<header class="flex h-12 items-center gap-3 px-4">
+			<Icon name="volume" size={18} class="text-faint" />
+			<span class="font-semibold">{call.channelName}</span>
+			<span class="chip text-secure" title="Every audio and video frame is encrypted end to end with keys from the MLS exporter. The key changes with each epoch.">
+				<Icon name="shieldcheck" size={13} /> SFrame E2EE · epoch {call.epoch}
+			</span>
+			<span class="text-xs text-faint" data-testid="e2ee-stats" title="Media frames this device encrypted, decrypted, and rejected (failed authentication or unknown key)">
+				{call.e2ee.encrypted} sent · {call.e2ee.decrypted} received · {call.e2ee.failed + call.e2ee.noKey} rejected
+			</span>
+			<div class="flex-1"></div>
+			<button class="icon-btn" onclick={() => (call.expanded = false)} title="Minimize"><Icon name="x" /></button>
+		</header>
+
+		<div class="grid min-h-0 flex-1 gap-3 p-4" style="grid-template-columns:repeat({cols},minmax(0,1fr));grid-auto-rows:minmax(0,1fr)">
+			<div class="relative grid place-items-center overflow-hidden rounded-xl bg-bg-2 {call.speaking ? 'ring-2 ring-secure' : ''}">
+				{#if localVideo}
+					<video autoplay playsinline muted use:media={localVideo} class="h-full w-full object-cover {call.screen ? 'object-contain' : '-scale-x-100'}"></video>
+				{:else}
+					<Avatar id={myId} name={myName} size={88} />
+				{/if}
+				<span class="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-md bg-black/60 px-2 py-0.5 text-sm">
+					{#if call.muted}<Icon name="micoff" size={13} class="text-danger" />{/if}
+					{myName} (you){call.screen ? ' · sharing screen' : ''}
+				</span>
+			</div>
+			{#each call.peers as p (p.id)}
+				<div class="group relative grid place-items-center overflow-hidden rounded-xl bg-bg-2 {p.speaking ? 'ring-2 ring-secure' : ''}">
+					{#if p.video || p.screen}
+						<video autoplay playsinline muted use:media={p.stream} class="h-full w-full {p.screen ? 'object-contain' : 'object-cover'}"></video>
+					{:else}
+						<Avatar id={p.id} name={p.name} size={88} />
+					{/if}
+					<span class="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-md bg-black/60 px-2 py-0.5 text-sm">
+						{#if p.muted}<Icon name="micoff" size={13} class="text-danger" />{/if}
+						{p.name}
+						{#if p.state !== 'connected'}<span class="text-xs text-warn">{p.state}</span>{/if}
+						<span class="text-[0.65rem] text-faint" data-peer-stats={p.id}>{Math.round((p.rxAudio + p.rxVideo) / 1024)} KB in</span>
+					</span>
+					<label class="absolute right-2 bottom-2 hidden items-center gap-1 rounded-md bg-black/60 px-2 py-1 group-hover:flex">
+						<Icon name="volume" size={13} />
+						<input type="range" min="0" max="1" step="0.05" value={p.volume} oninput={(e) => call.setVolume(p.id, +e.currentTarget.value)} class="w-20 accent-[#5eead4]" />
+					</label>
+				</div>
+			{/each}
+		</div>
+
+		<footer class="flex items-center justify-center gap-3 pb-6">
+			<button class="grid size-12 place-items-center rounded-full {call.muted ? 'bg-text text-bg-0' : 'bg-bg-3 hover:bg-bg-4'}" onclick={() => call.toggleMute()} title="Mute">
+				<Icon name={call.muted ? 'micoff' : 'mic'} />
+			</button>
+			<button class="grid size-12 place-items-center rounded-full {call.video ? 'bg-text text-bg-0' : 'bg-bg-3 hover:bg-bg-4'}" onclick={() => call.toggleVideo()} title="Camera">
+				<Icon name={call.video ? 'video' : 'videooff'} />
+			</button>
+			<button class="grid size-12 place-items-center rounded-full {call.screen ? 'bg-secure text-bg-0' : 'bg-bg-3 hover:bg-bg-4'}" onclick={() => call.toggleScreen()} title="Share screen">
+				<Icon name="monitor" />
+			</button>
+			<button class="grid size-12 place-items-center rounded-full {call.deafened ? 'bg-text text-bg-0' : 'bg-bg-3 hover:bg-bg-4'}" onclick={() => call.toggleDeafen()} title="Deafen">
+				<Icon name={call.deafened ? 'deafen' : 'headphones'} />
+			</button>
+			<button class="grid h-12 w-16 place-items-center rounded-full bg-danger text-white hover:brightness-110" onclick={() => call.leave()} title="Leave call">
+				<Icon name="phoneoff" />
+			</button>
+		</footer>
+	</div>
+{/if}

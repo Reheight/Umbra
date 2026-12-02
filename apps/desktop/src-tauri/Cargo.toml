@@ -1,0 +1,25 @@
+[package]
+name = "umbra-desktop"
+description = "Umbra desktop client (Tauri 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "umbra_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+umbra-core = { workspace = true, features = ["p2p"] }
+umbra-crypto.workspace = true
+umbra-ledger.workspace = true
+tauri = { version = "2.13.0", features = [] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

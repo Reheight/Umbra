@@ -1,0 +1,16 @@
+[package]
+name = "umbra-proto"
+description = "Umbra wire formats: routing envelopes, padding, application messages, invites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra-crypto.workspace = true
+umbra-ledger.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+postcard.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true

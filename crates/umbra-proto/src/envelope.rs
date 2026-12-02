@@ -1,0 +1,134 @@
+use serde::{Deserialize, Serialize};
+use umbra_crypto::{aead::SymKey, kdf, kem::SealedBox};
+use umbra_ledger::{OpHash, SignedOp};
+
+use crate::{ProtoError, padding};
+
+pub type MailboxId = [u8; 32];
+
+/// What relays store and gossip carries. Relays see only a mailbox ID that
+/// rotates every period, plus a padded ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub mailbox: MailboxId,
+    #[serde(with = "serde_bytes")]
+    pub blob: Vec<u8>,
+}
+
+impl Envelope {
+    /// Content-derived ID used for deduplication across relays and gossip.
+    pub fn id(&self) -> [u8; 32] {
+        umbra_crypto::hash(&[&self.mailbox, &self.blob])
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializable")
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(b)?)
+    }
+}
+
+/// Shared secret from which a conversation's mailbox IDs and transport keys
+/// are derived. Rotated after a member is removed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for RoutingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoutingSecret(<redacted>)")
+    }
+}
+
+impl RoutingSecret {
+    pub fn random() -> Self {
+        Self(umbra_crypto::random_bytes())
+    }
+
+    pub fn derive(ikm: &[u8], label: &str) -> Self {
+        Self(*kdf::derive::<32>(ikm, b"umbra-route", label.as_bytes()))
+    }
+
+    pub fn mailbox(&self, period: u64) -> MailboxId {
+        let mut info = b"mailbox/".to_vec();
+        info.extend_from_slice(&period.to_le_bytes());
+        *kdf::derive::<32>(&self.0, b"umbra-route", &info)
+    }
+
+    fn key(&self, period: u64) -> SymKey {
+        let mut info = b"key/".to_vec();
+        info.extend_from_slice(&period.to_le_bytes());
+        SymKey::from_bytes(*kdf::derive::<32>(&self.0, b"umbra-route", &info))
+    }
+
+    pub fn seal(&self, period: u64, wire: &Wire) -> Envelope {
+        let mailbox = self.mailbox(period);
+        let plain = padding::pad(&postcard::to_stdvec(wire).expect("serializable"));
+        Envelope { mailbox, blob: self.key(period).seal(&mailbox, &plain) }
+    }
+
+    pub fn open(&self, period: u64, env: &Envelope) -> Result<Wire, ProtoError> {
+        let plain = self.key(period).open(&env.mailbox, &env.blob)?;
+        Ok(postcard::from_bytes(padding::unpad(&plain)?)?)
+    }
+}
+
+/// Decrypted envelope contents.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Wire {
+    /// MLS application message for the group.
+    MlsApp(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// MLS commit. Only commits from the community's *sequencer* relay
+    /// (the first relay in its list) are applied, which orders concurrent
+    /// commits without any central server.
+    MlsCommit(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Sent to an invite mailbox by someone who wants to join.
+    JoinRequest(JoinRequest),
+    /// Sent to the joiner's reply mailbox once they've been added.
+    JoinAccept(Box<JoinAccept>),
+    /// Sealed (X-Wing) to a contact's inbox: "here's an invite to a DM".
+    DmInvite(SealedBox),
+    /// Encrypted attachment chunk.
+    Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinRequest {
+    /// Serialized MLS KeyPackage. Its leaf credential carries the joiner's
+    /// hybrid-signed identity binding.
+    #[serde(with = "serde_bytes")]
+    pub key_package: Vec<u8>,
+    pub display_name: String,
+    pub invite_id: [u8; 16],
+    /// The joiner listens for the accept on mailboxes derived from this.
+    pub reply_secret: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinAccept {
+    #[serde(with = "serde_bytes")]
+    pub welcome: Vec<u8>,
+    pub community: [u8; 32],
+    pub genesis: OpHash,
+    pub routing: RoutingSecret,
+    pub relays: Vec<String>,
+    pub ledger: Vec<SignedOp>,
+    pub is_dm: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_open_and_rotation() {
+        let r = RoutingSecret::random();
+        let w = Wire::MlsApp(vec![1, 2, 3]);
+        let e = r.seal(100, &w);
+        assert_eq!(e.mailbox, r.mailbox(100));
+        assert_ne!(r.mailbox(100), r.mailbox(101));
+        assert_eq!(e.blob.len(), 256 + 24 + 16);
+        assert!(matches!(r.open(100, &e).unwrap(), Wire::MlsApp(v) if v == vec![1, 2, 3]));
+        assert!(r.open(101, &e).is_err());
+        assert!(RoutingSecret::random().open(100, &e).is_err());
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "umbra-store"
+description = "Encrypted-at-rest local storage for Umbra clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra-crypto.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+postcard.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

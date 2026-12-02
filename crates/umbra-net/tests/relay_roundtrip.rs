@@ -1,0 +1,64 @@
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use umbra_net::{NetConfig, NetEvent, NetHub, Source};
+use umbra_relay::{Relay, RelayConfig, router};
+
+async fn spawn_relay(pow_bits: u32) -> String {
+    let relay = Relay::new(RelayConfig { pow_bits, ..Default::default() }).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(relay)).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn next_blob(rx: &mut tokio::sync::mpsc::Receiver<NetEvent>) -> (Source, [u8; 32], u64, Vec<u8>) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timeout").expect("closed") {
+            NetEvent::Blob { source, mailbox, seq, blob } => return (source, mailbox, seq, blob),
+            _ => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_live_push_and_catch_up() {
+    let r1 = spawn_relay(8).await;
+    let r2 = spawn_relay(8).await;
+    let mb = [7u8; 32];
+
+    // Reader subscribes to both relays
+    let (reader, mut rx) = NetHub::new(NetConfig::default(), Arc::new(|_, _| 0)).unwrap();
+    reader.set_relays(&[r1.clone(), r2.clone()]);
+    reader.set_mailboxes(HashSet::from([mb]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Writer fans out to both
+    let (writer, _wrx) = NetHub::new(NetConfig::default(), Arc::new(|_, _| 0)).unwrap();
+    let ok = writer.publish(&[r1.clone(), r2.clone()], mb, b"ciphertext".to_vec(), false).await;
+    assert_eq!(ok, 2);
+
+    let mut sources = HashSet::new();
+    for _ in 0..2 {
+        let (src, m, seq, blob) = next_blob(&mut rx).await;
+        assert_eq!(m, mb);
+        assert_eq!(blob, b"ciphertext");
+        assert!(seq > 0);
+        sources.insert(src);
+    }
+    assert_eq!(sources.len(), 2, "received from both relays");
+
+    // A late joiner catches up from stored blobs via its cursor
+    let (late, mut lrx) = NetHub::new(NetConfig::default(), Arc::new(|_, _| 0)).unwrap();
+    late.set_relays(std::slice::from_ref(&r1));
+    late.set_mailboxes(HashSet::from([mb]));
+    let (_, _, _, blob) = next_blob(&mut lrx).await;
+    assert_eq!(blob, b"ciphertext");
+}
+
+#[tokio::test]
+async fn relay_rejects_missing_pow() {
+    umbra_net::init_tls();
+    let r = spawn_relay(16).await;
+    let resp = reqwest::Client::new().post(format!("{r}/v1/mbox/{}", hex::encode([1u8; 32]))).body("x").send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 428);
+}

@@ -1,0 +1,114 @@
+# Umbra
+
+A community chat app (servers, channels, roles, DMs, voice/video) built around three goals:
+
+- **Anonymity.** No phone number, email or account server. Each community sees a different persona that cannot be linked to your others. Relays see only rotating mailbox IDs and padded ciphertext. Tor is supported.
+- **Post-quantum encryption.** Messages use MLS (RFC 9420) with the X-Wing hybrid KEM (ML-KEM-768 + X25519). Identities use hybrid Ed25519 + ML-DSA-65 signatures. Call media is encrypted per frame with keys exported from MLS.
+- **Self-governance.** Each community runs on a signed, hash-linked governance ledger: roles, bans, channels, rules, relays, proposals and votes. Every client checks it independently. There are no tokens and no chain to pay for. It is a ledger and nothing more.
+
+There is no company server in the loop. Anyone can run a relay, and relays store only ciphertext they cannot read.
+
+> **Status: working prototype, not audited.** Do not rely on it where real-world safety depends on it until an independent security review has happened. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `crates/umbra-crypto` | Hybrid signatures, X-Wing sealed boxes, Argon2id, AEAD, identity/personas, OpenMLS wrapper |
+| `crates/umbra-ledger` | Governance op DAG, deterministic state machine, permissions, proposals and votes (4 models) |
+| `crates/umbra-proto` | Wire types: envelopes, routing secrets, invites, padding, proof-of-work |
+| `crates/umbra-store` | Encrypted local SQLite storage (per-value XChaCha20-Poly1305 under an Argon2id-wrapped key) |
+| `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, takedown endpoint, metrics |
+| `crates/umbra-net` | Relay client (optionally via SOCKS5/Tor) and libp2p (gossipsub, mDNS, Kademlia, relay/DCUtR) |
+| `crates/umbra-core` | App engine: joins, commits, sync, messages, files, governance, call keys |
+| `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack |
+
+## Running it
+
+Requirements: Rust (stable), Node 20+, and on Windows the WebView2 runtime (preinstalled on Windows 11).
+
+**1. Start a relay** (in its own terminal):
+
+```powershell
+cargo run --release -p umbra-relay -- --db relay.db
+```
+
+**2. Run the desktop app:**
+
+```powershell
+cd apps/desktop; npm install; npm run tauri dev
+```
+
+To try two users on one machine, build once, then launch the binary twice with separate data directories:
+
+```powershell
+cd apps/desktop; npm run tauri build -- --debug --no-bundle; cd ../..
+```
+
+```powershell
+$env:UMBRA_DATA_DIR = "$PWD\.umbra-a"; Start-Process .\target\debug\umbra-desktop.exe
+```
+
+```powershell
+$env:UMBRA_DATA_DIR = "$PWD\.umbra-b"; Start-Process .\target\debug\umbra-desktop.exe
+```
+
+Then create a community in one instance, copy an invite (community menu → Invite people), and paste it into **Join** in the other. Any online member admits the join automatically.
+
+**UI-only preview:** `npm run dev` in `apps/desktop` and open http://localhost:5173. In a plain browser the UI runs against an in-memory demo backend: no crypto, no network.
+
+**Tests:**
+
+```powershell
+cargo test --workspace
+```
+
+```powershell
+cd apps/desktop; npm run check
+```
+
+## Running a relay for others
+
+```powershell
+cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-days 14 --pow-bits 14 --admin-token <secret> --policy-url https://example.org/abuse
+```
+
+- Put it behind TLS (Caddy, nginx) and give clients the `https://` URL.
+- Blobs expire after `--ttl-days`. The relay holds no keys and cannot read content.
+- To honor a takedown for a specific blob ID: `DELETE /v1/admin/blob/{id}` with `Authorization: Bearer <secret>`.
+- `GET /metrics` exposes Prometheus counters.
+- You are still the operator of a server. Know the rules where you run it. The design minimizes what you hold, but it does not make that question go away.
+
+## How the pieces fit
+
+1. **Identity.** A 24-word phrase derives a root secret. Each community gets its own persona keys, derived deterministically, so restoring the phrase restores them all.
+2. **Joining.** An invite (`umbra://join/…`) carries the community ID, the pinned genesis hash, relay hints and a one-time secret. The joiner posts a sealed join request. Any online member with invite rights validates it, records a `Join` op in the ledger and adds the joiner to the MLS group.
+3. **Messaging.** Each community is one MLS group. Messages are MLS `PrivateMessage`s wrapped in an outer envelope keyed by a per-community routing secret. They are padded to size buckets and posted to every relay in the community's relay set (plus gossip to LAN/P2P peers in standard mode).
+4. **Ordering.** Commits go to the first relay (the "sequencer") so that every member sees one commit order per epoch. Application messages use Lamport clocks.
+5. **Governance.** Every moderation or policy change is a signed op. Low-impact actions (delete message, timeout, kick, create channel) apply directly if you hold the permission. Under the democratic models, high-impact ones (ban, roles, policy) need a passed proposal. An enacted ban triggers an MLS remove and a routing-secret rotation.
+6. **Calls.** WebRTC full mesh (up to 6 people). Signaling travels inside MLS. Each frame is AES-256-GCM encrypted in a worker, with per-sender keys derived from the MLS exporter for that epoch.
+
+## Known limitations
+
+These are real gaps, not polish items:
+
+- **Large calls.** There is no SFU yet, so calls are capped at 6 participants (mesh).
+- **No built-in TURN/STUN.** Calls need a STUN/TURN server you configure in Settings. In high-anonymity mode, calls use TURN only.
+- **Tor** works through an external SOCKS5 proxy (for example, Tor Browser or the tor daemon). It is not embedded.
+- **Multi-device** linking is not implemented. One device per identity.
+- **Restoring from the phrase** recovers your identities but not your memberships or history. Re-join with invites.
+- **Shared blocklists** can be set in policy, but clients do not yet fetch or apply them.
+- **Disk encryption** is app-level (per-value AEAD) rather than SQLCipher. Metadata such as row counts and approximate sizes is visible to someone with the file.
+- **Permission bit 62 (Administrator)** exceeds JavaScript's safe-integer precision. The UI handles it arithmetically, but treat it carefully when you extend the UI.
+- **No external audit.** OpenMLS's post-quantum ciphersuite is a release candidate.
+
+## On liability
+
+Using a ledger does not make anyone immune from the law. This design reduces exposure structurally:
+
+- No central operator exists.
+- Relays hold only short-lived ciphertext.
+- Each community moderates itself, in public, through its own ledger.
+- Relay operators get a takedown hook and expiry.
+
+Anyone deploying or operating it should get their own legal advice.

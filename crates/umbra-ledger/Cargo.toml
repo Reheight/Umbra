@@ -1,0 +1,18 @@
+[package]
+name = "umbra-ledger"
+description = "Signed, hash-linked governance DAG and deterministic community state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra-crypto.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+postcard.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+bitflags.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

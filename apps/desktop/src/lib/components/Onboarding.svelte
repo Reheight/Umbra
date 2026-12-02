@@ -1,0 +1,206 @@
+<script lang="ts">
+	import { app } from '#lib/state.svelte.ts';
+	import { errText } from '#lib/backend.ts';
+	import { copy } from '#lib/util.ts';
+	import type { Anonymity, Settings } from '#lib/types.ts';
+	import Icon from './Icon.svelte';
+	import logo from '#lib/assets/favicon.svg';
+
+	type Step = 'welcome' | 'create' | 'restore' | 'mnemonic' | 'unlock';
+	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
+	let name = $state('');
+	let pass = $state('');
+	let pass2 = $state('');
+	let phrase = $state('');
+	let anonymity = $state<Anonymity>('standard');
+	let socks = $state('127.0.0.1:9050');
+	let relays = $state('http://127.0.0.1:7700');
+	let mnemonic = $state('');
+	let saved = $state(false);
+	let busy = $state(false);
+	let error = $state('');
+
+	const strength = $derived.by(() => {
+		let s = 0;
+		if (pass.length >= 10) s++;
+		if (pass.length >= 16) s++;
+		if (/[A-Z]/.test(pass) && /[a-z]/.test(pass)) s++;
+		if (/\d/.test(pass) || /[^A-Za-z0-9]/.test(pass)) s++;
+		if (pass.split(/\s+/).length >= 4) s++;
+		return Math.min(s, 4);
+	});
+
+	function settings(): Settings {
+		return {
+			relays: relays
+				.split(/[\s,]+/)
+				.map((r) => r.trim())
+				.filter(Boolean),
+			anonymity,
+			socks5: anonymity === 'high' ? socks.trim() || null : null,
+			p2pBootstrap: [],
+			linkedPersonas: false,
+			iceServers: []
+		};
+	}
+
+	async function run(f: () => Promise<void>) {
+		busy = true;
+		error = '';
+		try {
+			await f();
+		} catch (e) {
+			error = errText(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	const canCreate = $derived(name.trim().length > 0 && pass.length >= 8 && pass === pass2);
+
+	function create(e: SubmitEvent) {
+		e.preventDefault();
+		if (!canCreate) return;
+		run(async () => {
+			mnemonic = await app.createProfile(pass, name.trim(), settings());
+			step = 'mnemonic';
+		});
+	}
+
+	function restore(e: SubmitEvent) {
+		e.preventDefault();
+		run(() => app.restoreProfile(pass, phrase.trim().toLowerCase().replace(/\s+/g, ' '), name.trim() || 'anon', settings()));
+	}
+
+	function unlock(e: SubmitEvent) {
+		e.preventDefault();
+		run(() => app.unlock(pass));
+	}
+
+	function finish() {
+		mnemonic = '';
+		run(() => app.enter());
+	}
+</script>
+
+<div class="relative grid h-full place-items-center overflow-y-auto bg-bg-0 p-6">
+	<div class="pointer-events-none absolute inset-0 opacity-60" style="background: radial-gradient(60rem 30rem at 20% 0%, #8b7cf622, transparent 60%), radial-gradient(50rem 30rem at 90% 100%, #5eead414, transparent 60%)"></div>
+
+	<div class="pop card relative w-full max-w-[460px] p-7 shadow-2xl shadow-black/60">
+		<div class="mb-6 flex items-center gap-3">
+			<img src={logo} alt="" class="size-11" />
+			<div>
+				<h1 class="text-xl font-bold tracking-tight">Umbra</h1>
+				<p class="text-sm text-muted">Anonymous · post-quantum · self-governed</p>
+			</div>
+		</div>
+
+		{#if step === 'welcome'}
+			<p class="mb-5 text-[0.95rem] leading-relaxed text-muted">
+				No phone number, no email, no account server. Your identity is a hybrid <span class="text-text">Ed25519 + ML-DSA</span> keypair generated on this device, and every
+				message is end-to-end encrypted with <span class="text-text">MLS over X-Wing</span>.
+			</p>
+			<div class="flex flex-col gap-2">
+				<button class="btn btn-primary py-2.5" onclick={() => (step = 'create')}>Create a new identity</button>
+				<button class="btn py-2.5" onclick={() => (step = 'restore')}>Restore from recovery phrase</button>
+			</div>
+			{#if app.demo}
+				<p class="mt-5 flex items-start gap-2 rounded-lg bg-bg-3 p-3 text-xs text-muted">
+					<Icon name="info" size={15} class="mt-px shrink-0 text-secure" />
+					Browser demo mode: data is simulated in memory. Run the desktop app for real encryption and networking.
+				</p>
+			{/if}
+		{:else if step === 'create' || step === 'restore'}
+			<form class="flex flex-col gap-4" onsubmit={step === 'create' ? create : restore}>
+				{#if step === 'restore'}
+					<div>
+						<label class="label" for="phrase">Recovery phrase</label>
+						<textarea id="phrase" class="input h-24 resize-none font-mono text-sm" bind:value={phrase} placeholder="24 words separated by spaces" spellcheck="false"></textarea>
+						<p class="mt-1 text-xs text-faint">Restores your identity. Community memberships must be re-joined with an invite.</p>
+					</div>
+				{/if}
+				<div>
+					<label class="label" for="name">Display name</label>
+					<input id="name" class="input" bind:value={name} maxlength="32" placeholder="What people see" autocomplete="off" />
+					<p class="mt-1 text-xs text-faint">Each community gets an unlinkable persona; you can change the name per community.</p>
+				</div>
+				<div>
+					<label class="label" for="pass">Passphrase</label>
+					<input id="pass" type="password" class="input" bind:value={pass} autocomplete="new-password" />
+					<div class="mt-1.5 flex gap-1">
+						{#each [0, 1, 2, 3] as i (i)}
+							<div class="h-1 flex-1 rounded-full {i < strength ? (strength < 2 ? 'bg-danger' : strength < 3 ? 'bg-warn' : 'bg-secure') : 'bg-bg-4'}"></div>
+						{/each}
+					</div>
+					<p class="mt-1 text-xs text-faint">Encrypts everything on this device (Argon2id). It cannot be reset.</p>
+				</div>
+				{#if step === 'create'}
+					<div>
+						<label class="label" for="pass2">Confirm passphrase</label>
+						<input id="pass2" type="password" class="input" bind:value={pass2} autocomplete="new-password" />
+						{#if pass2 && pass !== pass2}<p class="mt-1 text-xs text-danger">Passphrases do not match</p>{/if}
+					</div>
+				{/if}
+
+				<fieldset>
+					<legend class="label">Network anonymity</legend>
+					<div class="grid grid-cols-2 gap-2">
+						{#each [['standard', 'Standard', 'Relays + direct P2P. Fast.'], ['high', 'High', 'Tor only, no P2P, relay-only calls.']] as [v, t, d] (v)}
+							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
+								<input type="radio" class="sr-only" bind:group={anonymity} value={v} />
+								<div class="font-semibold">{t}</div>
+								<div class="mt-0.5 text-xs text-muted">{d}</div>
+							</label>
+						{/each}
+					</div>
+				</fieldset>
+				{#if anonymity === 'high'}
+					<div>
+						<label class="label" for="socks">Tor SOCKS5 proxy</label>
+						<input id="socks" class="input font-mono text-sm" bind:value={socks} />
+					</div>
+				{/if}
+				<details class="text-sm">
+					<summary class="cursor-pointer text-muted hover:text-text">Advanced: relays</summary>
+					<textarea class="input mt-2 h-16 resize-none font-mono text-xs" bind:value={relays}></textarea>
+				</details>
+
+				{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
+				<div class="flex gap-2">
+					<button type="button" class="btn btn-ghost" onclick={() => (step = 'welcome')}>Back</button>
+					<button class="btn btn-primary flex-1" disabled={busy || (step === 'create' ? !canCreate : !phrase.trim() || pass.length < 8)}>
+						{busy ? 'Deriving keys…' : step === 'create' ? 'Create identity' : 'Restore'}
+					</button>
+				</div>
+			</form>
+		{:else if step === 'mnemonic'}
+			<h2 class="mb-1 font-bold">Your recovery phrase</h2>
+			<p class="mb-4 text-sm text-muted">This is the only way to recover your identity. Write it down offline. Anyone with it can impersonate you.</p>
+			<ol class="grid grid-cols-3 gap-1.5 rounded-lg border border-line bg-bg-0 p-3 font-mono text-sm">
+				{#each mnemonic.split(' ') as w, i (i)}
+					<li class="flex gap-1.5 rounded px-1.5 py-1"><span class="w-5 text-right text-faint">{i + 1}</span>{w}</li>
+				{/each}
+			</ol>
+			<button class="btn btn-ghost mt-2 w-full text-xs" onclick={() => copy(mnemonic).then(() => app.toast('warn', 'Copied. Clear your clipboard after saving it.'))}>
+				<Icon name="copy" size={14} /> Copy to clipboard
+			</button>
+			<label class="mt-4 flex cursor-pointer items-center gap-2 text-sm">
+				<input type="checkbox" bind:checked={saved} class="size-4 accent-[#8b7cf6]" /> I saved my recovery phrase somewhere safe
+			</label>
+			<button class="btn btn-primary mt-4 w-full" disabled={!saved || busy} onclick={finish}>Continue</button>
+		{:else}
+			<form class="flex flex-col gap-4" onsubmit={unlock}>
+				<div>
+					<label class="label" for="unlock">Passphrase</label>
+					<!-- svelte-ignore a11y_autofocus -->
+					<input id="unlock" type="password" class="input" bind:value={pass} autofocus autocomplete="current-password" />
+				</div>
+				{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
+				<button class="btn btn-primary" disabled={busy || !pass}>
+					<Icon name="lock" size={16} />
+					{busy ? 'Unlocking…' : 'Unlock'}
+				</button>
+			</form>
+		{/if}
+	</div>
+</div>

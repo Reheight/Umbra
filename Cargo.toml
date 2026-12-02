@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/desktop/src-tauri"]
+default-members = ["crates/*", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Umbra-Terms-1.0"
+
+[workspace.dependencies]
+umbra-crypto = { path = "crates/umbra-crypto" }
+umbra-proto = { path = "crates/umbra-proto" }
+umbra-ledger = { path = "crates/umbra-ledger" }
+umbra-store = { path = "crates/umbra-store" }
+umbra-net = { path = "crates/umbra-net" }
+umbra-core = { path = "crates/umbra-core" }
+
+openmls = { version = "=0.10.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_memory_storage = { version = "=0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+libcrux-kem = "0.0.9"
+ml-dsa = "0.1.2"
+ed25519-dalek = "3.0.0"
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+sha3 = "0.12"
+argon2 = "0.6"
+bip39 = "3"
+zeroize = { version = "1.9", features = ["derive"] }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_bytes = "0.11"
+postcard = { version = "1", features = ["use-std"] }
+hex = "0.4"
+base64 = "0.22"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+parking_lot = "0.12"
+bitflags = { version = "2", features = ["serde"] }
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

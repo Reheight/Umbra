@@ -1,0 +1,31 @@
+[package]
+name = "umbra-relay"
+description = "Umbra store-and-forward relay: holds opaque, padded ciphertext under rotating mailbox IDs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "umbra-relay"
+path = "src/main.rs"
+
+[dependencies]
+umbra-proto.workspace = true
+umbra-crypto.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+tokio.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+futures-util = "0.3"
+subtle = "2"

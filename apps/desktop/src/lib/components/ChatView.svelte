@@ -1,0 +1,111 @@
+<script lang="ts">
+	import { app } from '#lib/state.svelte.ts';
+	import { fmtStamp } from '#lib/util.ts';
+	import Icon from './Icon.svelte';
+	import MessageList from './MessageList.svelte';
+	import Composer from './Composer.svelte';
+	import MemberList from './MemberList.svelte';
+	import Avatar from './Avatar.svelte';
+
+	let query = $state('');
+	let timer: ReturnType<typeof setTimeout>;
+	const ch = $derived(app.channel);
+	const log = $derived(app.log);
+	const isDm = $derived(app.conv?.isDm ?? false);
+
+	function search() {
+		clearTimeout(timer);
+		timer = setTimeout(() => app.search(query), 250);
+	}
+
+	$effect(() => {
+		void app.activeConv;
+		query = '';
+	});
+</script>
+
+<section class="flex min-w-0 flex-1 flex-col bg-bg-2">
+	<header class="flex h-12 shrink-0 items-center gap-2 border-b border-bg-0 px-4 shadow-sm">
+		{#if isDm}
+			<Avatar id={app.activeConv ?? ''} name={app.conv?.name ?? ''} size={24} />
+			<h2 class="font-bold">{app.conv?.name}</h2>
+		{:else if ch}
+			<Icon name={ch.kind === 'announcement' ? 'megaphone' : 'hash'} size={20} class="text-faint" />
+			<h2 class="font-bold">{ch.name}</h2>
+			{#if ch.topic}
+				<div class="mx-2 h-5 w-px bg-line"></div>
+				<p class="truncate text-sm text-muted" title={ch.topic}>{ch.topic}</p>
+			{/if}
+		{/if}
+		<div class="flex-1"></div>
+		<span class="chip hidden text-secure lg:inline-flex" title="Messages are encrypted to MLS epoch {app.community?.epoch} with a post-quantum hybrid ciphersuite">
+			<Icon name="shieldcheck" size={13} /> PQ · epoch {app.community?.epoch ?? '–'}
+		</span>
+		{#if !isDm}
+			<button class="icon-btn {app.showMembers ? 'on' : ''}" title="Member list" onclick={() => (app.showMembers = !app.showMembers)}><Icon name="users" size={19} /></button>
+		{/if}
+		<div class="relative">
+			<input class="h-7 w-40 rounded-md bg-bg-0 pr-7 pl-2 text-sm transition-all outline-none placeholder:text-faint focus:w-60" placeholder="Search" bind:value={query} oninput={search} />
+			<span class="pointer-events-none absolute top-1.5 right-2 text-faint"><Icon name="search" size={15} /></span>
+		</div>
+	</header>
+
+	<div class="flex min-h-0 flex-1">
+		<div class="flex min-w-0 flex-1 flex-col">
+			{#if log && ch}
+				{#key `${app.activeConv}:${app.activeChannel}`}
+					<MessageList messages={log.messages} loading={log.loading} loadedAll={log.loadedAll} onLoadOlder={() => app.loadOlder()}>
+						{#snippet header()}
+							<div class="px-4 pt-10 pb-4">
+								<div class="mb-3 grid size-16 place-items-center rounded-full bg-bg-4">
+									<Icon name={isDm ? 'lock' : 'hash'} size={34} />
+								</div>
+								<h1 class="text-3xl font-bold">{isDm ? app.conv?.name : `Welcome to #${ch.name}`}</h1>
+								<p class="mt-1 text-muted">
+									{isDm
+										? 'This conversation is end-to-end encrypted. Verify fingerprints out of band to rule out impersonation.'
+										: `This is the start of #${ch.name}. Messages are end-to-end encrypted; relays only ever see padded ciphertext.`}
+								</p>
+							</div>
+						{/snippet}
+					</MessageList>
+				{/key}
+				<Composer />
+			{:else}
+				<div class="grid flex-1 place-items-center text-muted">No channel selected</div>
+			{/if}
+		</div>
+
+		{#if app.searchResults}
+			<aside class="flex w-96 shrink-0 flex-col border-l border-bg-0 bg-bg-1">
+				<header class="flex items-center gap-2 px-4 py-3">
+					<h3 class="flex-1 text-sm font-semibold">{app.searchResults.length} result{app.searchResults.length === 1 ? '' : 's'}</h3>
+					<button
+						class="icon-btn"
+						aria-label="Close search"
+						onclick={() => {
+							query = '';
+							app.searchResults = null;
+						}}><Icon name="x" size={16} /></button
+					>
+				</header>
+				<p class="px-4 pb-2 text-[0.7rem] text-faint">Searched locally on this device. Nothing leaves your machine.</p>
+				<div class="flex-1 overflow-y-auto px-2 pb-3">
+					{#each app.searchResults as m (m.id)}
+						<button class="mb-1.5 w-full rounded-lg bg-bg-2 p-2.5 text-left hover:bg-bg-3" onclick={() => app.jumpTo(m)}>
+							<div class="flex items-baseline gap-2 text-xs">
+								<span class="font-semibold">{m.authorName}</span>
+								<span class="text-faint">#{app.community?.channels.find((c) => c.id === m.channel)?.name} · {fmtStamp(m.ts)}</span>
+							</div>
+							<p class="mt-0.5 line-clamp-3 text-sm text-muted">{m.text}</p>
+						</button>
+					{:else}
+						<p class="p-4 text-center text-sm text-faint">No matches</p>
+					{/each}
+				</div>
+			</aside>
+		{:else if app.showMembers && !isDm}
+			<MemberList />
+		{/if}
+	</div>
+</section>

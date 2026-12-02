@@ -1,0 +1,1987 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::Engine as _;
+use parking_lot::Mutex as PMutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use umbra_crypto::{
+    identity::{ContactCard, Persona, RootSecret},
+    kdf::PassphraseParams,
+    mls::{Incoming, Mls, MlsIdentity, UmbraMlsProvider},
+    sig::fingerprint,
+};
+use umbra_ledger::{
+    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, Perms, SignedOp, VoteChoice,
+};
+use umbra_net::{NetConfig, NetEvent, NetHub, Source, hub::CursorFn};
+use umbra_proto::{
+    AppBody, AppMessage, Attachment, CallSignal, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
+    RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
+};
+use umbra_store::Store;
+
+use crate::{
+    CoreError, Result,
+    api::*,
+    conv::{Conv, ConvId, ConvRecord, ConvStatus, Intent, PendingCommit, RetryItem, StoredMessage},
+    markdown,
+};
+
+const MAX_RETRY: usize = 2000;
+const COMMIT_TIMEOUT_MS: u64 = 45_000;
+const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
+const CHUNK: usize = 1024 * 1024 - 64;
+pub const MAX_FILE: usize = 25 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Profile {
+    display_name: String,
+    settings: Settings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingJoin {
+    id: [u8; 16],
+    invite: Invite,
+    reply_secret: [u8; 32],
+    linked: bool,
+    display_name: String,
+    created: u64,
+    is_dm: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DmRequest {
+    id: [u8; 16],
+    payload: DmInvitePayload,
+    received: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Conv { id: ConvId, idx: usize },
+    Invite { conv: ConvId, invite: [u8; 16] },
+    JoinReply { pending: [u8; 16] },
+    Inbox,
+}
+
+struct Out {
+    relays: Vec<String>,
+    env: Envelope,
+    gossip: bool,
+}
+
+struct St {
+    mls: Mls,
+    convs: HashMap<ConvId, Conv>,
+    pending_joins: HashMap<[u8; 16], PendingJoin>,
+    dm_requests: HashMap<[u8; 16], DmRequest>,
+    routes: HashMap<MailboxId, (Route, u64)>,
+    profile: Profile,
+    period: u64,
+}
+
+struct Inner {
+    store: Store,
+    root: RootSecret,
+    home: Persona,
+    st: Mutex<St>,
+    net: PMutex<Option<NetHub>>,
+    events: broadcast::Sender<CoreEvent>,
+    #[allow(dead_code)]
+    data_dir: PathBuf,
+}
+
+/// The client engine. Cheap to clone.
+#[derive(Clone)]
+pub struct Core {
+    inner: Arc<Inner>,
+}
+
+enum Handled {
+    Done,
+    /// Can't be processed yet (future epoch, unknown sender): retry later.
+    Defer,
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("umbra.db")
+}
+
+fn mailbox_hex(m: &MailboxId) -> String {
+    hex::encode(&m[..6])
+}
+
+impl Core {
+    pub fn profile_exists(data_dir: &Path) -> bool {
+        db_path(data_dir).exists()
+    }
+
+    /// Create a new profile. Returns the core and the 24-word recovery phrase.
+    pub async fn create(
+        data_dir: &Path,
+        passphrase: &str,
+        display_name: &str,
+        settings: Settings,
+        params: PassphraseParams,
+    ) -> Result<(Self, String)> {
+        Self::create_from(data_dir, passphrase, display_name, settings, params, RootSecret::generate()).await
+    }
+
+    /// Restore a profile from its recovery phrase (group memberships are not
+    /// recoverable, since MLS state is device-local; communities must re-invite).
+    pub async fn restore(
+        data_dir: &Path,
+        passphrase: &str,
+        mnemonic: &str,
+        display_name: &str,
+        settings: Settings,
+        params: PassphraseParams,
+    ) -> Result<Self> {
+        let root = RootSecret::from_mnemonic(mnemonic)?;
+        Ok(Self::create_from(data_dir, passphrase, display_name, settings, params, root).await?.0)
+    }
+
+    async fn create_from(
+        data_dir: &Path,
+        passphrase: &str,
+        display_name: &str,
+        settings: Settings,
+        params: PassphraseParams,
+        root: RootSecret,
+    ) -> Result<(Self, String)> {
+        if Self::profile_exists(data_dir) {
+            return Err(CoreError::ProfileExists);
+        }
+        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        let store = Store::open(&db_path(data_dir), passphrase, params)?;
+        store.put_raw("root", root.as_bytes())?;
+        store.put("profile", &Profile { display_name: clean_name(display_name), settings })?;
+        let mnemonic = root.mnemonic().to_string();
+        drop(store);
+        Ok((Self::unlock(data_dir, passphrase, params).await?, mnemonic))
+    }
+
+    pub async fn unlock(data_dir: &Path, passphrase: &str, params: PassphraseParams) -> Result<Self> {
+        if !Self::profile_exists(data_dir) {
+            return Err(CoreError::NoProfile);
+        }
+        let store = Store::open(&db_path(data_dir), passphrase, params)?;
+        let root_bytes: [u8; 32] = store
+            .get_raw("root")?
+            .ok_or(CoreError::NoProfile)?
+            .try_into()
+            .map_err(|_| CoreError::NotFound("root secret"))?;
+        let root = RootSecret::from_bytes(root_bytes);
+        let profile: Profile = store.get("profile")?.ok_or(CoreError::NoProfile)?;
+        let provider = match store.get_raw("mls")? {
+            Some(b) => UmbraMlsProvider::restore(&b)?,
+            None => UmbraMlsProvider::default(),
+        };
+        let mls = Mls::new(provider);
+
+        let mut convs = HashMap::new();
+        for key in store.keys_with_prefix("conv/")? {
+            let Some(rec) = store.get::<ConvRecord>(&key)? else { continue };
+            let persona = root.community_persona(&rec.id, rec.linked);
+            let mid = MlsIdentity::for_persona(&persona);
+            let mut group = mls.load_group(&rec.id)?;
+            // A pending commit without its in-memory metadata can't be finalized
+            // safely: discard it, and the persisted intent will be retried.
+            if let Some(g) = group.as_mut()
+                && mls.has_pending_commit(g) {
+                    let _ = mls.clear_pending(g);
+                }
+            let mut ledger = Ledger::new(rec.id, rec.genesis);
+            let mut ops: Vec<SignedOp> =
+                store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect();
+            ops.sort_by_key(|o| o.op.lamport);
+            for op in ops {
+                let _ = ledger.insert(op);
+            }
+            convs.insert(rec.id, Conv { rec, persona, mid, group, ledger, pending: None, retry: Vec::new() });
+        }
+        let mut pending_joins = HashMap::new();
+        for key in store.keys_with_prefix("join/")? {
+            if let Some(p) = store.get::<PendingJoin>(&key)? {
+                pending_joins.insert(p.id, p);
+            }
+        }
+        let mut dm_requests = HashMap::new();
+        for key in store.keys_with_prefix("dmreq/")? {
+            if let Some(p) = store.get::<DmRequest>(&key)? {
+                dm_requests.insert(p.id, p);
+            }
+        }
+
+        let home = root.home_persona();
+        let (events, _) = broadcast::channel(4096);
+        let core = Self {
+            inner: Arc::new(Inner {
+                store,
+                root,
+                home,
+                st: Mutex::new(St {
+                    mls,
+                    convs,
+                    pending_joins,
+                    dm_requests,
+                    routes: HashMap::new(),
+                    profile,
+                    period: period_of(now_ms()),
+                }),
+                net: PMutex::new(None),
+                events,
+                data_dir: data_dir.to_owned(),
+            }),
+        };
+        core.restart_net().await?;
+        core.spawn_ticker();
+        Ok(core)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.inner.events.subscribe()
+    }
+
+    fn emit(&self, e: CoreEvent) {
+        let _ = self.inner.events.send(e);
+    }
+
+    fn net(&self) -> Option<NetHub> {
+        self.inner.net.lock().clone()
+    }
+
+    /// (Re)create the network hub from current settings.
+    async fn restart_net(&self) -> Result<()> {
+        let settings = self.inner.st.lock().await.profile.settings.clone();
+        if let Some(old) = self.inner.net.lock().take() {
+            old.shutdown();
+        }
+        let high = settings.anonymity == Anonymity::High;
+        let cfg = NetConfig {
+            socks5: settings.socks5.clone().filter(|s| !s.trim().is_empty()),
+            p2p: !high,
+            p2p_bootstrap: settings.p2p_bootstrap.clone(),
+        };
+        if high && cfg.socks5.is_none() {
+            self.emit(CoreEvent::Notice {
+                level: "warn",
+                text: "High anonymity is on but no SOCKS5 proxy is set: relays can see your IP. Set the Tor proxy in Settings."
+                    .into(),
+            });
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let cursors: CursorFn = Arc::new(move |relay: &str, mb: &MailboxId| {
+            weak.upgrade().and_then(|i| i.store.cursor(relay, mb).ok()).unwrap_or(0)
+        });
+        let (hub, rx) = NetHub::new(cfg, cursors).map_err(|e| CoreError::Net(e.to_string()))?;
+        *self.inner.net.lock() = Some(hub);
+        self.spawn_net_loop(rx);
+        let mut st = self.inner.st.lock().await;
+        self.refresh_subscriptions(&mut st);
+        Ok(())
+    }
+
+    fn spawn_net_loop(&self, mut rx: mpsc::Receiver<NetEvent>) {
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let Some(inner) = weak.upgrade() else { break };
+                let core = Core { inner };
+                match ev {
+                    NetEvent::Blob { source, mailbox, seq, blob } => core.on_blob(source, mailbox, seq, blob).await,
+                    NetEvent::RelayStatus { url, connected, error } => {
+                        core.emit(CoreEvent::RelayStatus { url, connected, error })
+                    }
+                    NetEvent::Peers(n) => core.emit(CoreEvent::Peers { count: n }),
+                }
+            }
+        });
+    }
+
+    fn spawn_ticker(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                iv.tick().await;
+                let Some(inner) = weak.upgrade() else { break };
+                Core { inner }.tick().await;
+            }
+        });
+    }
+
+    async fn tick(&self) {
+        let now = now_ms();
+        let mut outs = Vec::new();
+        {
+            let mut st = self.inner.st.lock().await;
+            let st = &mut *st;
+            let ids: Vec<ConvId> = st.convs.keys().copied().collect();
+            for id in ids {
+                let conv = st.convs.get_mut(&id).expect("exists");
+                if let Some(p) = &conv.pending
+                    && now.saturating_sub(p.created) > COMMIT_TIMEOUT_MS {
+                        tracing::warn!("commit not confirmed by sequencer; retrying");
+                        let p = conv.pending.take().expect("some");
+                        if let Some(g) = conv.group.as_mut() {
+                            let _ = st.mls.clear_pending(g);
+                        }
+                        conv.rec.intents.insert(0, p.intent);
+                    }
+                if conv.rec.status == ConvStatus::Active
+                    && conv.group.is_some()
+                    && now.saturating_sub(conv.rec.last_self_update) > SELF_UPDATE_EVERY_MS
+                    && !conv.rec.intents.iter().any(|i| matches!(i, Intent::SelfUpdate))
+                {
+                    conv.rec.intents.push(Intent::SelfUpdate);
+                    conv.rec.last_self_update = now;
+                }
+                outs.extend(self.drive(st, &id));
+            }
+            if period_of(now) != st.period {
+                st.period = period_of(now);
+                self.refresh_subscriptions(st);
+            }
+            let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
+        }
+        self.flush(outs).await;
+    }
+
+    // ------------------------------------------------------------------
+    // persistence helpers
+
+    fn save_conv(&self, c: &Conv) {
+        if let Err(e) = self.inner.store.put(&format!("conv/{}", hx(&c.rec.id)), &c.rec) {
+            tracing::error!(error = %e, "failed to persist conversation");
+        }
+    }
+
+    /// MLS state MUST hit disk before any ciphertext produced from it leaves
+    /// the device; otherwise a crash could reuse a ratchet generation.
+    fn save_mls(&self, st: &St) {
+        if let Err(e) = self.inner.store.put_raw("mls", &st.mls.provider.snapshot()) {
+            tracing::error!(error = %e, "failed to persist MLS state");
+        }
+    }
+
+    fn save_op(&self, conv: &ConvId, op: &SignedOp) {
+        let _ = self.inner.store.put_op(conv, &op.hash(), &op.encode());
+    }
+
+    // ------------------------------------------------------------------
+    // routing / subscriptions
+
+    fn refresh_subscriptions(&self, st: &mut St) {
+        let now = now_ms();
+        let today = period_of(now);
+        let mut routes: HashMap<MailboxId, (Route, u64)> = HashMap::new();
+        let mut relays: HashSet<String> = st.profile.settings.relays.iter().cloned().collect();
+        let periods = |n: u64| today.saturating_sub(n)..=today + 1;
+
+        // our inbox (for DM invites)
+        let inbox = RoutingSecret::derive(&self.inner.home.inbox_secret, "inbox");
+        for p in periods(14) {
+            routes.insert(inbox.mailbox(p), (Route::Inbox, p));
+        }
+        for (id, c) in &st.convs {
+            if c.rec.status != ConvStatus::Active {
+                continue;
+            }
+            relays.extend(c.relays());
+            for (idx, p) in c.mailbox_periods(now) {
+                let rs = RoutingSecret(c.rec.routing[idx].1);
+                routes.insert(rs.mailbox(p), (Route::Conv { id: *id, idx }, p));
+            }
+            // invites we created that are still usable
+            if let Some(s) = c.ledger.state() {
+                let me = c.my_id();
+                for inv in s.invites.values() {
+                    if inv.creator == me && inv.uses < inv.max_uses && inv.expires_ts > now {
+                        let rs = invite_routing(&inv.secret);
+                        for p in periods(14) {
+                            routes.insert(rs.mailbox(p), (Route::Invite { conv: *id, invite: inv.id }, p));
+                        }
+                    }
+                }
+            }
+        }
+        for (pid, j) in &st.pending_joins {
+            relays.extend(j.invite.relays.iter().cloned());
+            let rs = reply_routing(&j.reply_secret);
+            for p in period_of(j.created).saturating_sub(1)..=today + 1 {
+                routes.insert(rs.mailbox(p), (Route::JoinReply { pending: *pid }, p));
+            }
+        }
+        st.routes = routes;
+        if let Some(net) = self.net() {
+            let rl: Vec<String> = relays.into_iter().filter(|r| !r.trim().is_empty()).collect();
+            net.set_relays(&rl);
+            net.set_mailboxes(st.routes.keys().copied().collect());
+        }
+    }
+
+    async fn flush(&self, outs: Vec<Out>) {
+        if outs.is_empty() {
+            return;
+        }
+        let Some(net) = self.net() else { return };
+        for o in outs {
+            let ok = net.publish(&o.relays, o.env.mailbox, o.env.blob, o.gossip).await;
+            if ok == 0 && !o.relays.is_empty() {
+                self.emit(CoreEvent::Notice {
+                    level: "warn",
+                    text: "Couldn't reach any relay; the message will be retried when you resend.".into(),
+                });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // incoming
+
+    async fn on_blob(&self, source: Source, mailbox: MailboxId, seq: u64, blob: Vec<u8>) {
+        let env = Envelope { mailbox, blob };
+        let env_id = env.id();
+        if let Source::Relay(url) = &source {
+            let _ = self.inner.store.set_cursor(url, &mailbox, seq);
+        }
+        if self.inner.store.is_seen(&env_id).unwrap_or(false) {
+            return;
+        }
+        let outs = {
+            let mut st = self.inner.st.lock().await;
+            let Some((route, period)) = st.routes.get(&mailbox).copied() else {
+                tracing::trace!(mailbox = %mailbox_hex(&mailbox), "no route for mailbox");
+                return;
+            };
+            tracing::trace!(mailbox = %mailbox_hex(&mailbox), ?route, "envelope");
+            // Conversation traffic can legitimately fail (old epochs, our own
+            // echoes); a failed join reply or DM invite is a real problem.
+            let quiet = matches!(route, Route::Conv { .. } | Route::Invite { .. });
+            match self.dispatch(&mut st, route, period, &source, &env, env_id) {
+                Ok(outs) => outs,
+                Err(e) => {
+                    if quiet {
+                        tracing::debug!(mailbox = %mailbox_hex(&mailbox), error = %e, "dropping envelope");
+                    } else {
+                        tracing::warn!(mailbox = %mailbox_hex(&mailbox), error = %e, "could not process join reply / inbox message");
+                        self.emit(CoreEvent::Notice { level: "error", text: format!("Could not complete a join or DM request: {e}") });
+                    }
+                    let _ = self.inner.store.mark_seen(&env_id, now_ms());
+                    vec![]
+                }
+            }
+        };
+        self.flush(outs).await;
+    }
+
+    fn dispatch(
+        &self,
+        st: &mut St,
+        route: Route,
+        period: u64,
+        source: &Source,
+        env: &Envelope,
+        env_id: [u8; 32],
+    ) -> Result<Vec<Out>> {
+        let mut outs = Vec::new();
+        match route {
+            Route::Conv { id, idx } => {
+                let Some(conv) = st.convs.get(&id) else { return Ok(outs) };
+                let wire = RoutingSecret(conv.rec.routing[idx].1).open(period, env)?;
+                match wire {
+                    Wire::MlsApp(bytes) => {
+                        self.process_mls(st, &id, bytes, env_id, &mut outs);
+                    }
+                    Wire::MlsCommit(bytes) => {
+                        // Only the sequencer's ordering counts for commits.
+                        let seq = conv.sequencer();
+                        let from_seq = matches!(source, Source::Relay(u) if Some(u.trim_end_matches('/')) == seq.as_deref());
+                        if !from_seq {
+                            tracing::debug!(?source, sequencer = ?seq, "ignoring commit not from sequencer");
+                            return Ok(outs);
+                        }
+                        self.process_mls(st, &id, bytes, env_id, &mut outs);
+                    }
+                    _ => {
+                        self.inner.store.mark_seen(&env_id, now_ms())?;
+                    }
+                }
+            }
+            Route::Invite { conv, invite } => {
+                let Some(c) = st.convs.get(&conv) else { return Ok(outs) };
+                let secret = c.ledger.state().and_then(|s| s.invites.get(&invite)).map(|i| i.secret);
+                let Some(secret) = secret else { return Ok(outs) };
+                if let Wire::JoinRequest(req) = invite_routing(&secret).open(period, env)? {
+                    self.on_join_request(st, &conv, req)?;
+                    outs.extend(self.drive(st, &conv));
+                }
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+            }
+            Route::JoinReply { pending } => {
+                let Some(pj) = st.pending_joins.get(&pending).cloned() else { return Ok(outs) };
+                if let Wire::JoinAccept(acc) = reply_routing(&pj.reply_secret).open(period, env)? {
+                    self.on_join_accept(st, pj, *acc)?;
+                }
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+            }
+            Route::Inbox => {
+                let inbox = RoutingSecret::derive(&self.inner.home.inbox_secret, "inbox");
+                if let Wire::DmInvite(sealed) = inbox.open(period, env)? {
+                    let plain = self.inner.home.kem.open(b"umbra-dm-invite", &sealed)?;
+                    let payload: DmInvitePayload =
+                        postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
+                    payload.from.verify()?;
+                    if payload.from.body.vk.id() != self.inner.home.id()
+                        && !st.convs.contains_key(&payload.invite.community)
+                    {
+                        let id: [u8; 16] = umbra_crypto::random_bytes();
+                        let req = DmRequest { id, payload, received: now_ms() };
+                        self.inner.store.put(&format!("dmreq/{}", hx(&id)), &req)?;
+                        self.emit(CoreEvent::DmRequest(dm_dto(&req)));
+                        st.dm_requests.insert(id, req);
+                    }
+                }
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+            }
+        }
+        Ok(outs)
+    }
+
+    fn process_mls(&self, st: &mut St, id: &ConvId, bytes: Vec<u8>, env_id: [u8; 32], outs: &mut Vec<Out>) {
+        match self.try_mls(st, id, &bytes, outs) {
+            Handled::Done => {
+                let _ = self.inner.store.mark_seen(&env_id, now_ms());
+                self.drain_retry(st, id, outs);
+            }
+            Handled::Defer => {
+                let conv = st.convs.get_mut(id).expect("exists");
+                if conv.retry.len() < MAX_RETRY && !conv.retry.iter().any(|r| r.env_id == env_id) {
+                    conv.retry.push(RetryItem { mls: bytes, env_id, first_seen: now_ms(), attempts: 0 });
+                }
+            }
+        }
+    }
+
+    /// Re-attempt deferred messages until no further progress is made.
+    fn drain_retry(&self, st: &mut St, id: &ConvId, outs: &mut Vec<Out>) {
+        loop {
+            let items = std::mem::take(&mut st.convs.get_mut(id).expect("exists").retry);
+            if items.is_empty() {
+                return;
+            }
+            let mut progressed = false;
+            let mut keep = Vec::new();
+            for mut it in items {
+                match self.try_mls(st, id, &it.mls, outs) {
+                    Handled::Done => {
+                        progressed = true;
+                        let _ = self.inner.store.mark_seen(&it.env_id, now_ms());
+                    }
+                    Handled::Defer => {
+                        it.attempts += 1;
+                        if it.attempts < 50 && now_ms().saturating_sub(it.first_seen) < 3_600_000 {
+                            keep.push(it);
+                        }
+                    }
+                }
+            }
+            let c = st.convs.get_mut(id).expect("exists");
+            c.retry.extend(keep);
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    fn try_mls(&self, st: &mut St, id: &ConvId, bytes: &[u8], outs: &mut Vec<Out>) -> Handled {
+        let St { mls, convs, .. } = st;
+        let conv = convs.get_mut(id).expect("exists");
+        let Some(group) = conv.group.as_mut() else { return Handled::Defer };
+        if conv.rec.status != ConvStatus::Active {
+            return Handled::Done;
+        }
+        let own_commit = conv.pending.as_ref().is_some_and(|p| p.commit_hash == umbra_crypto::hash(&[bytes]));
+        let res = if own_commit { mls.merge_own_commit(group) } else { mls.process(group, bytes) };
+        let snapshot_needed = !matches!(res, Err(_) | Ok(Incoming::Own));
+        if snapshot_needed {
+            self.save_mls(st);
+        }
+        match res {
+            Ok(Incoming::Application { sender, data }) => match AppMessage::decode(&data) {
+                Ok(msg) => self.on_app(st, id, sender, msg, outs),
+                Err(_) => Handled::Done,
+            },
+            Ok(Incoming::Commit { added, removed, epoch, we_were_removed, own }) => {
+                self.on_commit(st, id, added, removed, epoch, we_were_removed, own, outs);
+                Handled::Done
+            }
+            Ok(Incoming::Proposal) | Ok(Incoming::Own) => Handled::Done,
+            Err(e) => {
+                tracing::trace!(error = %e, "mls process deferred");
+                Handled::Defer
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_commit(
+        &self,
+        st: &mut St,
+        id: &ConvId,
+        added: Vec<MemberId>,
+        removed: Vec<MemberId>,
+        epoch: u64,
+        we_were_removed: bool,
+        own: bool,
+        outs: &mut Vec<Out>,
+    ) {
+        tracing::debug!(conv = %hx(&id[..4]), epoch, ?own, added = added.len(), removed = removed.len(), "commit merged");
+        let conv = st.convs.get_mut(id).expect("exists");
+        if we_were_removed {
+            conv.rec.status = ConvStatus::Removed;
+            conv.rec.intents.clear();
+            self.save_conv(conv);
+            self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
+            self.emit(CoreEvent::ConvListChanged);
+            self.emit(CoreEvent::Notice { level: "info", text: format!("You were removed from {}", conv.name()) });
+            self.refresh_subscriptions(st);
+            return;
+        }
+        if own {
+            if let Some(p) = conv.pending.take() {
+                self.finalize_commit(st, id, p, outs);
+            }
+        } else if let Some(p) = conv.pending.take() {
+            // Someone else's commit won the race for this epoch. Retry ours.
+            conv.rec.intents.insert(0, p.intent);
+            self.save_conv(conv);
+        }
+        self.emit(CoreEvent::EpochChanged { conv: hx(id), epoch });
+        self.reconcile(st, id);
+        outs.extend(self.drive(st, id));
+    }
+
+    fn finalize_commit(&self, st: &mut St, id: &ConvId, p: PendingCommit, outs: &mut Vec<Out>) {
+        let now = now_ms();
+        match p.intent {
+            Intent::Add { key_package, display_name, invite_id, reply_secret } => {
+                let Ok((_, binding)) = st.mls.parse_key_package(&key_package) else { return };
+                let conv = st.convs.get_mut(id).expect("exists");
+                let op = match conv.ledger.author_checked(
+                    &conv.persona.sig,
+                    OpKind::Join { member: binding.vk.clone(), display_name, invite: invite_id },
+                    now,
+                ) {
+                    Ok((op, _)) => op,
+                    Err(r) => {
+                        // Admitted to MLS but the ledger refuses (invite raced
+                        // out). Undo: queue removal of the new leaf.
+                        tracing::warn!(reason = %r, "join op rejected after MLS add; removing");
+                        conv.rec.intents.push(Intent::Remove { members: vec![binding.member_id()] });
+                        self.save_conv(conv);
+                        return;
+                    }
+                };
+                self.save_op(id, &op);
+                let all_ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
+                let accept = JoinAccept {
+                    welcome: p.welcome.unwrap_or_default(),
+                    community: *id,
+                    genesis: conv.rec.genesis,
+                    routing: conv.rec.current_routing(),
+                    relays: conv.relays(),
+                    ledger: all_ops,
+                    is_dm: conv.ledger.state().is_some_and(|s| s.is_dm),
+                };
+                let relays = conv.relays();
+                outs.push(Out {
+                    relays,
+                    env: reply_routing(&reply_secret).seal(period_of(now), &Wire::JoinAccept(Box::new(accept))),
+                    gossip: false,
+                });
+                if let Ok(o) = self.send_app(st, id, AppBody::Ledger(vec![op])) {
+                    outs.push(o);
+                }
+                self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
+                self.refresh_subscriptions(st);
+            }
+            Intent::Remove { .. } => {
+                // Rotate routing so removed members lose even traffic metadata.
+                let secret: [u8; 32] = umbra_crypto::random_bytes();
+                let from = period_of(now);
+                if let Ok(o) = self.send_app(st, id, AppBody::RotateRouting { secret, from_period: from }) {
+                    outs.push(o);
+                }
+                let conv = st.convs.get_mut(id).expect("exists");
+                conv.rec.routing.push((from, secret));
+                self.save_conv(conv);
+                self.refresh_subscriptions(st);
+            }
+            Intent::SelfUpdate => {}
+        }
+    }
+
+    /// Make MLS membership match the ledger: remove anyone the ledger says is
+    /// banned or departed.
+    fn reconcile(&self, st: &mut St, id: &ConvId) {
+        let St { mls, convs, .. } = st;
+        let conv = convs.get_mut(id).expect("exists");
+        let (Some(group), Some(state)) = (conv.group.as_ref(), conv.ledger.state()) else { return };
+        let me = conv.my_id();
+        let targets: Vec<MemberId> =
+            mls.member_ids(group).into_iter().filter(|m| *m != me && state.should_be_removed(m)).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let queued: HashSet<MemberId> = conv
+            .rec
+            .intents
+            .iter()
+            .chain(conv.pending.iter().map(|p| &p.intent))
+            .filter_map(|i| if let Intent::Remove { members } = i { Some(members.clone()) } else { None })
+            .flatten()
+            .collect();
+        let new: Vec<MemberId> = targets.into_iter().filter(|t| !queued.contains(t)).collect();
+        if !new.is_empty() {
+            conv.rec.intents.push(Intent::Remove { members: new });
+            self.save_conv(conv);
+        }
+    }
+
+    /// Start the next queued membership change, if none is in flight.
+    fn drive(&self, st: &mut St, id: &ConvId) -> Vec<Out> {
+        let mut outs = Vec::new();
+        loop {
+            let St { mls, convs, .. } = &mut *st;
+            let conv = convs.get_mut(id).expect("exists");
+            if conv.pending.is_some() || conv.rec.status != ConvStatus::Active || conv.rec.intents.is_empty() {
+                break;
+            }
+            let Some(seqr) = conv.sequencer() else { break };
+            let Some(group) = conv.group.as_mut() else { break };
+            let intent = conv.rec.intents.remove(0);
+            let result = match &intent {
+                Intent::Add { key_package, .. } => match mls.parse_key_package(key_package) {
+                    Ok((kp, binding)) if !mls.member_ids(group).contains(&binding.member_id()) => {
+                        mls.add_members(group, &conv.mid, &[kp])
+                    }
+                    _ => {
+                        self.save_conv(conv);
+                        continue;
+                    }
+                },
+                Intent::Remove { members } => {
+                    let present: Vec<_> =
+                        mls.member_ids(group).into_iter().filter(|m| members.contains(m)).collect();
+                    if present.is_empty() {
+                        self.save_conv(conv);
+                        continue;
+                    }
+                    mls.remove_members(group, &conv.mid, &present)
+                }
+                Intent::SelfUpdate => mls.self_update(group, &conv.mid),
+            };
+            match result {
+                Ok(c) => {
+                    let commit_hash = umbra_crypto::hash(&[&c.commit]);
+                    let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::MlsCommit(c.commit));
+                    conv.pending = Some(PendingCommit {
+                        intent: intent.clone(),
+                        commit_hash,
+                        welcome: c.welcome,
+                        created: now_ms(),
+                    });
+                    // Persist the intent so it survives a restart before confirmation.
+                    conv.rec.intents.insert(0, intent);
+                    self.save_conv(conv);
+                    conv.rec.intents.remove(0);
+                    self.save_mls(st);
+                    outs.push(Out { relays: vec![seqr], env, gossip: false });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to create commit; dropping intent");
+                    self.save_conv(conv);
+                }
+            }
+            break;
+        }
+        outs
+    }
+
+    fn on_app(&self, st: &mut St, id: &ConvId, sender: MemberId, msg: AppMessage, outs: &mut Vec<Out>) -> Handled {
+        let conv = st.convs.get_mut(id).expect("exists");
+        conv.rec.lamport = conv.rec.lamport.max(msg.lamport);
+        let Some(state) = conv.ledger.state() else { return Handled::Defer };
+        let known = state.members.contains_key(&sender);
+        let banned = state.banned.contains_key(&sender) || state.departed.contains(&sender);
+        match msg.body {
+            AppBody::Chat { channel, text, reply_to, attachments } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                if !state.can_send(&sender, &channel, msg.ts.min(now_ms())) {
+                    return Handled::Done;
+                }
+                let author_name = state.members[&sender].display_name.clone();
+                let sm = StoredMessage {
+                    id: msg.id,
+                    channel,
+                    author: sender,
+                    author_name,
+                    lamport: msg.lamport,
+                    ts: msg.ts.min(now_ms() + 60_000),
+                    text: text.chars().take(8000).collect(),
+                    reply_to,
+                    attachments: attachments.into_iter().take(10).collect(),
+                    edited: None,
+                    reactions: BTreeMap::new(),
+                    retracted: false,
+                };
+                if self.inner.store.get_message(id, &msg.id).ok().flatten().is_some() {
+                    return Handled::Done;
+                }
+                self.put_message(id, &sm);
+                let dto = self.message_dto(conv, &sm);
+                self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: dto });
+            }
+            AppBody::Edit { channel, target, text } => {
+                if let Some(mut sm) = self.get_message(id, &target) {
+                    if sm.author == sender && sm.channel == channel && !sm.retracted {
+                        sm.text = text.chars().take(8000).collect();
+                        sm.edited = Some(msg.ts);
+                        self.put_message(id, &sm);
+                        self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: self.message_dto(conv, &sm) });
+                    }
+                } else if known {
+                    return Handled::Defer;
+                }
+            }
+            AppBody::Retract { channel, target } => {
+                if let Some(mut sm) = self.get_message(id, &target) {
+                    if sm.author == sender && sm.channel == channel {
+                        sm.retracted = true;
+                        sm.text.clear();
+                        sm.attachments.clear();
+                        self.put_message(id, &sm);
+                        self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: self.message_dto(conv, &sm) });
+                    }
+                } else if known {
+                    return Handled::Defer;
+                }
+            }
+            AppBody::React { channel, target, emoji, add } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                let emoji: String = emoji.chars().take(16).collect();
+                if let Some(mut sm) = self.get_message(id, &target) {
+                    if sm.channel != channel {
+                        return Handled::Done;
+                    }
+                    let list = sm.reactions.entry(emoji.clone()).or_default();
+                    list.retain(|m| *m != sender);
+                    if add {
+                        list.push(sender);
+                    }
+                    if list.is_empty() {
+                        sm.reactions.remove(&emoji);
+                    }
+                    self.put_message(id, &sm);
+                    self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: self.message_dto(conv, &sm) });
+                } else {
+                    return Handled::Defer;
+                }
+            }
+            AppBody::Typing { channel } => {
+                if known && sender != conv.my_id() {
+                    self.emit(CoreEvent::Typing {
+                        conv: hx(id),
+                        channel: hx(&channel),
+                        member: hx(&sender),
+                        name: state.members[&sender].display_name.clone(),
+                    });
+                }
+            }
+            AppBody::Ledger(ops) => {
+                self.ingest_ops(st, id, ops, outs);
+            }
+            AppBody::LedgerSync { heads } => {
+                let my_heads: Vec<OpHash> = conv.ledger.heads().copied().collect();
+                if heads != my_heads && known {
+                    let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
+                    for chunk in ops.chunks(200) {
+                        if let Ok(o) = self.send_app(st, id, AppBody::Ledger(chunk.to_vec())) {
+                            outs.push(o);
+                        }
+                    }
+                }
+            }
+            AppBody::RotateRouting { secret, from_period } => {
+                if !known {
+                    return Handled::Defer;
+                }
+                if !conv.rec.routing.iter().any(|(_, s)| *s == secret) {
+                    conv.rec.routing.push((from_period, secret));
+                    conv.rec.routing.sort_by_key(|(f, _)| *f);
+                    self.save_conv(conv);
+                    self.refresh_subscriptions(st);
+                }
+            }
+            AppBody::Call(sig) => {
+                if !known {
+                    return Handled::Done;
+                }
+                let me = conv.my_id();
+                if sender != me && (sig.to.is_none() || sig.to == Some(me)) {
+                    let perms = state.perms(&sender);
+                    if perms.allows(Perms::CONNECT_VOICE) && !state.is_timed_out(&sender, now_ms()) {
+                        self.emit(CoreEvent::Call {
+                            conv: hx(id),
+                            channel: hx(&sig.channel),
+                            call_id: hx(&sig.call_id),
+                            from: hx(&sender),
+                            from_name: state.members[&sender].display_name.clone(),
+                            signal: sig.kind.into(),
+                        });
+                    }
+                }
+            }
+        }
+        Handled::Done
+    }
+
+    fn ingest_ops(&self, st: &mut St, id: &ConvId, ops: Vec<SignedOp>, outs: &mut Vec<Out>) {
+        let conv = st.convs.get_mut(id).expect("exists");
+        let mut changed = false;
+        let mut missing = false;
+        let mut effects = Vec::new();
+        let mut replayed = false;
+        for op in ops.into_iter().take(5000) {
+            match conv.ledger.insert(op.clone()) {
+                Ok(out) => {
+                    if out.duplicate {
+                        continue;
+                    }
+                    self.save_op(id, &op);
+                    missing |= out.pending;
+                    changed |= !out.added.is_empty();
+                    replayed |= out.replayed;
+                    effects.extend(out.effects);
+                }
+                Err(e) => tracing::debug!(error = %e, "rejected ledger op"),
+            }
+        }
+        if missing {
+            let heads = conv.ledger.heads().copied().collect();
+            if let Ok(o) = self.send_app(st, id, AppBody::LedgerSync { heads }) {
+                outs.push(o);
+            }
+        }
+        if changed {
+            self.apply_effects(st, id, &effects, replayed);
+            self.reconcile(st, id);
+            outs.extend(self.drive(st, id));
+            self.refresh_subscriptions(st);
+            self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
+            // Messages from new members may have been waiting on the ledger.
+            self.drain_retry(st, id, outs);
+        }
+    }
+
+    fn apply_effects(&self, st: &mut St, id: &ConvId, effects: &[Effect], _replayed: bool) {
+        let conv = st.convs.get(id).expect("exists");
+        for e in effects {
+            match e {
+                Effect::MessageDeleted(_, m) | Effect::MessageRestored(_, m) => {
+                    if let Some(sm) = self.get_message(id, m) {
+                        self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: self.message_dto(conv, &sm) });
+                    }
+                }
+                Effect::MemberRemoved(m) if *m == conv.my_id() => {
+                    self.emit(CoreEvent::Notice { level: "warn", text: format!("You were removed from {}", conv.name()) });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_join_request(&self, st: &mut St, conv_id: &ConvId, req: JoinRequest) -> Result<()> {
+        let St { mls, convs, .. } = st;
+        let conv = convs.get_mut(conv_id).ok_or(CoreError::NotFound("conversation"))?;
+        let state = conv.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+        let inv = state.invites.get(&req.invite_id).ok_or(CoreError::Denied("unknown invite".into()))?;
+        if inv.uses >= inv.max_uses || inv.expires_ts < now_ms() {
+            return Err(CoreError::Denied("invite exhausted or expired".into()));
+        }
+        let (_, binding) = mls.parse_key_package(&req.key_package)?;
+        let mid = binding.member_id();
+        if state.banned.contains_key(&mid) || state.members.contains_key(&mid) {
+            return Err(CoreError::Denied("already a member or banned".into()));
+        }
+        let already = conv.rec.intents.iter().chain(conv.pending.iter().map(|p| &p.intent)).any(
+            |i| matches!(i, Intent::Add { key_package, .. } if mls.parse_key_package(key_package).map(|(_, b)| b.member_id()).ok() == Some(mid)),
+        );
+        if already {
+            return Ok(());
+        }
+        conv.rec.intents.push(Intent::Add {
+            key_package: req.key_package,
+            display_name: clean_name(&req.display_name),
+            invite_id: req.invite_id,
+            reply_secret: req.reply_secret,
+        });
+        self.save_conv(conv);
+        Ok(())
+    }
+
+    fn on_join_accept(&self, st: &mut St, pj: PendingJoin, acc: JoinAccept) -> Result<()> {
+        if acc.community != pj.invite.community || acc.genesis != pj.invite.genesis {
+            return Err(CoreError::Denied("join accept for a different community".into()));
+        }
+        if st.convs.contains_key(&acc.community) {
+            return Ok(());
+        }
+        // Any MLS state left from an earlier membership would block the join.
+        st.mls.delete_group(&acc.community)?;
+        let group = st.mls.join(&acc.welcome)?;
+        self.save_mls(st);
+        let persona = self.inner.root.community_persona(&acc.community, pj.linked);
+        let mid = MlsIdentity::for_persona(&persona);
+        let mut ledger = Ledger::new(acc.community, acc.genesis);
+        let mut ops = acc.ledger;
+        ops.sort_by_key(|o| o.op.lamport);
+        for op in ops {
+            if ledger.insert(op.clone()).is_ok() {
+                self.inner.store.put_op(&acc.community, &op.hash(), &op.encode())?;
+            }
+        }
+        let now = now_ms();
+        let rec = ConvRecord {
+            id: acc.community,
+            genesis: acc.genesis,
+            is_dm: acc.is_dm,
+            linked: pj.linked,
+            routing: vec![(period_of(now).saturating_sub(1), acc.routing.0)],
+            fallback_relays: acc.relays,
+            lamport: 0,
+            joined_period: period_of(now),
+            status: ConvStatus::Active,
+            intents: vec![],
+            last_self_update: now,
+        };
+        let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
+        self.save_conv(&conv);
+        let name = conv.name();
+        st.convs.insert(acc.community, conv);
+        st.pending_joins.remove(&pj.id);
+        self.inner.store.delete(&format!("join/{}", hx(&pj.id)))?;
+        self.refresh_subscriptions(st);
+        self.emit(CoreEvent::ConvListChanged);
+        self.emit(CoreEvent::Notice { level: "info", text: format!("Joined {name}") });
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // outgoing helpers
+
+    /// Encrypt an application message to the group and seal it for transport.
+    fn send_app(&self, st: &mut St, id: &ConvId, body: AppBody) -> Result<Out> {
+        Ok(self.send_app_full(st, id, body)?.0)
+    }
+
+    /// Like [`Self::send_app`] but also returns the new message's ID.
+    fn send_app_full(&self, st: &mut St, id: &ConvId, body: AppBody) -> Result<(Out, MessageId)> {
+        let St { mls, convs, .. } = &mut *st;
+        let conv = convs.get_mut(id).ok_or(CoreError::NotFound("conversation"))?;
+        if conv.rec.status != ConvStatus::Active {
+            return Err(CoreError::Denied("you are no longer a member".into()));
+        }
+        let group = conv.group.as_mut().ok_or(CoreError::NotFound("group"))?;
+        conv.rec.lamport += 1;
+        let msg = AppMessage { id: umbra_crypto::random_bytes(), lamport: conv.rec.lamport, ts: now_ms(), body };
+        let ct = mls.encrypt(group, &conv.mid, &msg.encode())?;
+        let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::MlsApp(ct));
+        let relays = conv.relays();
+        self.save_mls(st);
+        Ok((Out { relays, env, gossip: true }, msg.id))
+    }
+
+    fn put_message(&self, conv: &ConvId, m: &StoredMessage) {
+        let bytes = postcard::to_stdvec(m).expect("serializable");
+        if let Err(e) = self.inner.store.put_message(conv, &m.channel, &m.id, m.lamport, m.ts, &bytes) {
+            tracing::error!(error = %e, "store message");
+        }
+    }
+
+    fn get_message(&self, conv: &ConvId, id: &MessageId) -> Option<StoredMessage> {
+        self.inner.store.get_message(conv, id).ok().flatten().and_then(|r| postcard::from_bytes(&r.value).ok())
+    }
+
+    fn message_dto(&self, conv: &Conv, m: &StoredMessage) -> MessageDto {
+        let state = conv.ledger.state();
+        let me = conv.my_id();
+        let member = state.and_then(|s| s.members.get(&m.author));
+        let color = member.and_then(|mm| {
+            let s = state.expect("member implies state");
+            mm.roles.iter().filter_map(|r| s.roles.get(r)).max_by_key(|r| r.position).map(|r| r.color)
+        });
+        let removed = state.is_some_and(|s| s.deleted_messages.contains(&(m.channel, m.id)));
+        // Moderators keep seeing removed content so the community can review
+        // (and vote to restore) it; everyone else gets the tombstone only.
+        let moderator = state.is_some_and(|s| s.perms(&me).allows(umbra_ledger::Perms::DELETE_MESSAGES));
+        let hidden = m.retracted || (removed && !moderator);
+        let text = if hidden { String::new() } else { m.text.clone() };
+        MessageDto {
+            id: hx(&m.id),
+            channel: hx(&m.channel),
+            author: hx(&m.author),
+            author_name: member.map(|x| x.display_name.clone()).unwrap_or_else(|| m.author_name.clone()),
+            author_color: color,
+            ts: m.ts,
+            lamport: m.lamport,
+            html: if text.is_empty() { String::new() } else { markdown::render(&text) },
+            text,
+            reply_to: m.reply_to.map(|r| hx(&r)),
+            attachments: if hidden {
+                vec![]
+            } else {
+                m.attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| AttachmentDto { index: i as u32, name: a.name.clone(), mime: a.mime.clone(), size: a.size })
+                    .collect()
+            },
+            edited: m.edited,
+            reactions: m
+                .reactions
+                .iter()
+                .map(|(e, who)| ReactionDto { emoji: e.clone(), count: who.len(), mine: who.contains(&me) })
+                .collect(),
+            removed_by_mods: removed,
+            retracted: m.retracted,
+            mine: m.author == me,
+        }
+    }
+
+    async fn with_conv_out<T>(
+        &self,
+        conv: &str,
+        f: impl FnOnce(&Core, &mut St, &ConvId) -> Result<(T, Vec<Out>)>,
+    ) -> Result<T> {
+        let id: ConvId = unhex(conv)?;
+        let (v, outs) = {
+            let mut st = self.inner.st.lock().await;
+            if !st.convs.contains_key(&id) {
+                return Err(CoreError::NotFound("conversation"));
+            }
+            f(self, &mut st, &id)?
+        };
+        self.flush(outs).await;
+        Ok(v)
+    }
+
+    /// Author a ledger op, broadcast it, and apply local effects.
+    fn author_op(&self, st: &mut St, id: &ConvId, kind: OpKind) -> Result<(SignedOp, Vec<Out>)> {
+        let conv = st.convs.get_mut(id).ok_or(CoreError::NotFound("conversation"))?;
+        let now = now_ms();
+        let (op, out) =
+            conv.ledger.author_checked(&conv.persona.sig, kind, now).map_err(|r| CoreError::Denied(r.to_string()))?;
+        self.save_op(id, &op);
+        let mut outs = vec![self.send_app(st, id, AppBody::Ledger(vec![op.clone()]))?];
+        self.apply_effects(st, id, &out.effects, out.replayed);
+        self.reconcile(st, id);
+        outs.extend(self.drive(st, id));
+        self.refresh_subscriptions(st);
+        self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
+        Ok((op, outs))
+    }
+
+    // ==================================================================
+    // Public API
+    // ==================================================================
+
+    pub async fn profile(&self) -> ProfileDto {
+        let st = self.inner.st.lock().await;
+        let card = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+        ProfileDto {
+            display_name: st.profile.display_name.clone(),
+            home_id: hx(&self.inner.home.id()),
+            fingerprint: self.inner.home.sig.verifying_key().fingerprint(),
+            card: card.encode(),
+            settings: st.profile.settings.clone(),
+        }
+    }
+
+    pub async fn set_display_name(&self, name: &str) -> Result<()> {
+        let mut st = self.inner.st.lock().await;
+        st.profile.display_name = clean_name(name);
+        self.inner.store.put("profile", &st.profile)?;
+        Ok(())
+    }
+
+    pub async fn update_settings(&self, s: Settings) -> Result<()> {
+        {
+            let mut st = self.inner.st.lock().await;
+            st.profile.settings = s;
+            self.inner.store.put("profile", &st.profile)?;
+        }
+        self.restart_net().await
+    }
+
+    pub async fn change_passphrase(&self, new: &str) -> Result<()> {
+        if new.chars().count() < 8 {
+            return Err(CoreError::BadInput("passphrase must be at least 8 characters".into()));
+        }
+        Ok(self.inner.store.change_passphrase(new, PassphraseParams::INTERACTIVE)?)
+    }
+
+    pub async fn status(&self) -> StatusDto {
+        let anonymity = self.inner.st.lock().await.profile.settings.anonymity;
+        let (relays, peers) = match self.net() {
+            Some(n) => {
+                let mut r: Vec<_> = n.relay_status().into_iter().collect();
+                r.sort();
+                (r, n.p2p_peers())
+            }
+            None => (vec![], 0),
+        };
+        StatusDto { relays, peers, anonymity }
+    }
+
+    pub async fn conversations(&self) -> (Vec<ConvSummary>, Vec<PendingJoinDto>, Vec<DmRequestDto>) {
+        let st = self.inner.st.lock().await;
+        let mut convs: Vec<ConvSummary> = st
+            .convs
+            .values()
+            .map(|c| {
+                let mut channels: Vec<ChannelDto> = c
+                    .ledger
+                    .state()
+                    .map(|s| s.channels.values().map(ChannelDto::from).collect())
+                    .unwrap_or_default();
+                channels.sort_by_key(|c| c.position);
+                ConvSummary {
+                    id: hx(&c.rec.id),
+                    name: c.name(),
+                    is_dm: c.rec.is_dm,
+                    status: status_str(c.rec.status),
+                    my_id: hx(&c.my_id()),
+                    member_count: c.ledger.state().map(|s| s.members.len()).unwrap_or(0),
+                    channels,
+                }
+            })
+            .collect();
+        convs.sort_by_key(|a| a.name.to_lowercase());
+        let pending = st
+            .pending_joins
+            .values()
+            .map(|p| PendingJoinDto { id: hx(&p.id), name_hint: p.invite.name_hint.clone(), since: p.created })
+            .collect();
+        let dms = st.dm_requests.values().map(dm_dto).collect();
+        (convs, pending, dms)
+    }
+
+    pub async fn community(&self, conv: &str) -> Result<CommunityDto> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+        let me = c.my_id();
+        let now = now_ms();
+        let name_of = |m: &[u8; 32]| s.members.get(m).map(|x| x.display_name.clone()).unwrap_or_else(|| fingerprint(m)[..9].to_owned());
+        let chan_of = |ch: &[u8; 16]| s.channels.get(ch).map(|x| x.name.clone()).unwrap_or_else(|| "deleted".into());
+        let mut members: Vec<MemberDto> = s
+            .members
+            .values()
+            .map(|m| MemberDto {
+                id: hx(&m.id),
+                name: m.display_name.clone(),
+                roles: m.roles.iter().map(|r| hx(r)).collect(),
+                color: m.roles.iter().filter_map(|r| s.roles.get(r)).max_by_key(|r| r.position).map(|r| r.color),
+                timeout_until: m.timeout_until,
+                fingerprint: fingerprint(&m.id),
+                delegate: m.delegate.map(|d| hx(&d)),
+                joined: m.joined_ts,
+            })
+            .collect();
+        members.sort_by_key(|a| a.name.to_lowercase());
+        let mut roles: Vec<RoleDto> = s
+            .roles
+            .values()
+            .map(|r| RoleDto { id: hx(&r.id), name: r.name.clone(), color: r.color, perms: r.perms.bits(), position: r.position })
+            .collect();
+        roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+        let mut channels: Vec<ChannelDto> = s.channels.values().map(ChannelDto::from).collect();
+        channels.sort_by_key(|c| c.position);
+        let mut proposals: Vec<ProposalDto> = s
+            .proposals
+            .values()
+            .map(|p| {
+                let t = s.tally(p);
+                ProposalDto {
+                    id: hx(&p.hash),
+                    author: hx(&p.author),
+                    author_name: name_of(&p.author),
+                    summary: describe(&p.action, &name_of, &chan_of),
+                    rationale: p.rationale.clone(),
+                    created: p.created_ts,
+                    expires: p.expires_ts,
+                    enacted: p.enacted,
+                    expired: !p.enacted && p.expires_ts < now,
+                    my_vote: p.votes.get(&me).copied(),
+                    tally: TallyDto { yes: t.yes, no: t.no, abstain: t.abstain, eligible: t.eligible, passes: t.passes },
+                    votes: p.votes.iter().map(|(m, v)| (hx(m), name_of(m), *v)).collect(),
+                }
+            })
+            .collect();
+        proposals.sort_by_key(|p| std::cmp::Reverse(p.created));
+        let mod_log = s
+            .mod_log
+            .iter()
+            .rev()
+            .take(500)
+            .map(|e| ModLogDto {
+                op: hx(&e.op),
+                ts: e.ts,
+                actor: hx(&e.actor),
+                actor_name: name_of(&e.actor),
+                summary: describe(&e.action, &name_of, &chan_of),
+                via_proposal: e.via_proposal.map(|p| hx(&p)),
+            })
+            .collect();
+        let invites = s
+            .invites
+            .values()
+            .map(|i| InviteDto {
+                id: hx(&i.id),
+                uses: i.uses,
+                max_uses: i.max_uses,
+                expires: i.expires_ts,
+                mine: i.creator == me,
+                link: (i.creator == me).then(|| self.invite_link(c, i.id, i.secret)),
+            })
+            .collect();
+        Ok(CommunityDto {
+            id: hx(&id),
+            name: c.name(),
+            is_dm: s.is_dm,
+            status: status_str(c.rec.status),
+            my_id: hx(&me),
+            my_perms: s.perms(&me).bits(),
+            model: s.model.into(),
+            rules: s.rules.clone(),
+            members,
+            roles,
+            channels,
+            proposals,
+            mod_log,
+            invites,
+            banned: s.banned.iter().map(|(m, r)| (hx(m), r.clone())).collect(),
+            relays: c.relays(),
+            epoch: c.group.as_ref().map(|g| st.mls.epoch(g)).unwrap_or(0),
+            ledger_ops: c.ledger.len(),
+            founder: hx(&s.founder),
+        })
+    }
+
+    fn invite_link(&self, c: &Conv, invite_id: [u8; 16], secret: [u8; 32]) -> String {
+        Invite {
+            community: c.rec.id,
+            genesis: c.rec.genesis,
+            invite_id,
+            secret,
+            relays: c.relays(),
+            name_hint: c.ledger.state().map(|s| s.name.clone()).unwrap_or_default(),
+        }
+        .encode()
+    }
+
+    /// Found a new community. Returns its ID.
+    pub async fn create_community(&self, name: &str, model: GovModelInput) -> Result<String> {
+        self.found(name, model.into(), false).await.map(|id| hx(&id))
+    }
+
+    async fn found(&self, name: &str, model: GovModel, is_dm: bool) -> Result<ConvId> {
+        let name = clean_name(name);
+        if name.is_empty() {
+            return Err(CoreError::BadInput("name required".into()));
+        }
+        let mut st = self.inner.st.lock().await;
+        let id: ConvId = umbra_crypto::random_bytes();
+        let linked = is_dm || st.profile.settings.linked_personas;
+        let persona = self.inner.root.community_persona(&id, linked);
+        let mid = MlsIdentity::for_persona(&persona);
+        let group = st.mls.create_group(&mid, &id)?;
+        self.save_mls(&st);
+        let relays = st.profile.settings.relays.clone();
+        if relays.is_empty() {
+            return Err(CoreError::BadInput("add at least one relay in Settings first".into()));
+        }
+        let now = now_ms();
+        let (ledger, genesis) = Ledger::found(
+            &persona.sig,
+            id,
+            Founding { name, model, founder_name: st.profile.display_name.clone(), relays: relays.clone(), is_dm },
+            now,
+        );
+        self.inner.store.put_op(&id, &genesis.hash(), &genesis.encode())?;
+        let rec = ConvRecord {
+            id,
+            genesis: genesis.hash(),
+            is_dm,
+            linked,
+            routing: vec![(period_of(now).saturating_sub(1), umbra_crypto::random_bytes())],
+            fallback_relays: relays,
+            lamport: 0,
+            joined_period: period_of(now),
+            status: ConvStatus::Active,
+            intents: vec![],
+            last_self_update: now,
+        };
+        let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
+        self.save_conv(&conv);
+        st.convs.insert(id, conv);
+        self.refresh_subscriptions(&mut st);
+        drop(st);
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(id)
+    }
+
+    /// Create an invite link (recorded in the ledger so other members can see
+    /// and revoke it).
+    pub async fn create_invite(&self, conv: &str, max_uses: u32, expires_hours: u64) -> Result<String> {
+        self.with_conv_out(conv, |core, st, id| {
+            let inv_id: [u8; 16] = umbra_crypto::random_bytes();
+            let secret: [u8; 32] = umbra_crypto::random_bytes();
+            let expires_ts = now_ms() + expires_hours.clamp(1, 24 * 30) * 3_600_000;
+            let (_, outs) = core.author_op(
+                st,
+                id,
+                OpKind::CreateInvite { id: inv_id, secret, max_uses: max_uses.clamp(1, 1000), expires_ts },
+            )?;
+            let link = core.invite_link(&st.convs[id], inv_id, secret);
+            Ok((link, outs))
+        })
+        .await
+    }
+
+    pub async fn revoke_invite(&self, conv: &str, invite: &str) -> Result<()> {
+        let inv: [u8; 16] = unhex(invite)?;
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::RevokeInvite { id: inv })?.1)))
+            .await
+    }
+
+    /// Ask to join via an invite link. Membership arrives asynchronously
+    /// (`ConvListChanged`) once the inviter's client admits us.
+    pub async fn join(&self, link: &str) -> Result<String> {
+        let invite = Invite::decode(link)?;
+        self.request_join(invite, false).await
+    }
+
+    async fn request_join(&self, invite: Invite, is_dm: bool) -> Result<String> {
+        let (out, pid) = {
+            let mut st = self.inner.st.lock().await;
+            match st.convs.get(&invite.community).map(|c| c.rec.status) {
+                Some(ConvStatus::Active) => return Err(CoreError::BadInput("you're already in this community".into())),
+                // Removed earlier (kicked, or left via removal): drop the dead
+                // record so a fresh join can replace it. Messages and ledger
+                // ops stay, so history is still there after rejoining; banned
+                // members are refused by the admitting member's ledger check.
+                Some(_) => {
+                    st.convs.remove(&invite.community);
+                    st.mls.delete_group(&invite.community)?;
+                    self.save_mls(&st);
+                    self.inner.store.delete(&format!("conv/{}", hx(&invite.community)))?;
+                }
+                None => {}
+            }
+            let linked = is_dm || st.profile.settings.linked_personas;
+            let persona = self.inner.root.community_persona(&invite.community, linked);
+            let mid = MlsIdentity::for_persona(&persona);
+            let kp = st.mls.key_package(&mid)?;
+            self.save_mls(&st);
+            let pid: [u8; 16] = umbra_crypto::random_bytes();
+            let pj = PendingJoin {
+                id: pid,
+                reply_secret: umbra_crypto::random_bytes(),
+                linked,
+                display_name: st.profile.display_name.clone(),
+                created: now_ms(),
+                is_dm,
+                invite: invite.clone(),
+            };
+            let req = JoinRequest {
+                key_package: kp,
+                display_name: pj.display_name.clone(),
+                invite_id: invite.invite_id,
+                reply_secret: pj.reply_secret,
+            };
+            let env = invite.routing().seal(period_of(now_ms()), &Wire::JoinRequest(req));
+            self.inner.store.put(&format!("join/{}", hx(&pid)), &pj)?;
+            st.pending_joins.insert(pid, pj);
+            self.refresh_subscriptions(&mut st);
+            (Out { relays: invite.relays.clone(), env, gossip: false }, pid)
+        };
+        let relays = out.relays.clone();
+        let ok = match self.net() {
+            Some(n) => n.publish(&relays, out.env.mailbox, out.env.blob, false).await,
+            None => 0,
+        };
+        if ok == 0 {
+            return Err(CoreError::Net("couldn't reach any of the invite's relays".into()));
+        }
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(hx(&pid))
+    }
+
+    pub async fn cancel_join(&self, pending: &str) -> Result<()> {
+        let pid: [u8; 16] = unhex(pending)?;
+        let mut st = self.inner.st.lock().await;
+        st.pending_joins.remove(&pid);
+        self.inner.store.delete(&format!("join/{}", hx(&pid)))?;
+        self.refresh_subscriptions(&mut st);
+        drop(st);
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(())
+    }
+
+    /// Leave a community: record it in the ledger and forget local state.
+    /// The remaining members' clients then remove our MLS leaf.
+    pub async fn leave(&self, conv: &str) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let outs = {
+            let mut st = self.inner.st.lock().await;
+            let active = st.convs.get(&id).is_some_and(|c| c.rec.status == ConvStatus::Active);
+            let outs = if active { self.author_op(&mut st, &id, OpKind::Leave).map(|(_, o)| o).unwrap_or_default() } else { vec![] };
+            st.convs.remove(&id);
+            self.inner.store.delete(&format!("conv/{}", hx(&id)))?;
+            self.inner.store.delete_conversation(&id)?;
+            self.refresh_subscriptions(&mut st);
+            outs
+        };
+        self.flush(outs).await;
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(())
+    }
+
+    pub async fn send_message(&self, conv: &str, channel: &str, text: &str, reply_to: Option<&str>) -> Result<MessageDto> {
+        let channel: ChannelId = unhex(channel)?;
+        let reply_to: Option<MessageId> = reply_to.map(unhex).transpose()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(CoreError::BadInput("empty message".into()));
+        }
+        if text.chars().count() > 8000 {
+            return Err(CoreError::BadInput("message too long (8000 characters max)".into()));
+        }
+        self.post_chat(conv, channel, text.to_owned(), reply_to, vec![]).await
+    }
+
+    async fn post_chat(
+        &self,
+        conv: &str,
+        channel: ChannelId,
+        text: String,
+        reply_to: Option<MessageId>,
+        attachments: Vec<Attachment>,
+    ) -> Result<MessageDto> {
+        self.with_conv_out(conv, |core, st, id| {
+            let c = &st.convs[id];
+            let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+            if !s.can_send(&c.my_id(), &channel, now_ms()) {
+                return Err(CoreError::Denied("you can't post in this channel".into()));
+            }
+            let (out, msg_id) = core.send_app_full(
+                st,
+                id,
+                AppBody::Chat { channel, text: text.clone(), reply_to, attachments: attachments.clone() },
+            )?;
+            let c = &st.convs[id];
+            let sm = StoredMessage {
+                id: msg_id,
+                channel,
+                author: c.my_id(),
+                author_name: st.profile.display_name.clone(),
+                lamport: c.rec.lamport,
+                ts: now_ms(),
+                text,
+                reply_to,
+                attachments,
+                edited: None,
+                reactions: BTreeMap::new(),
+                retracted: false,
+            };
+            core.put_message(id, &sm);
+            let dto = core.message_dto(c, &sm);
+            core.save_conv(c);
+            Ok((dto, vec![out]))
+        })
+        .await
+    }
+
+    pub async fn edit_message(&self, conv: &str, message: &str, text: &str) -> Result<()> {
+        let mid: MessageId = unhex(message)?;
+        let text = text.trim().to_owned();
+        self.with_conv_out(conv, |core, st, id| {
+            let mut sm = core.get_message(id, &mid).ok_or(CoreError::NotFound("message"))?;
+            if sm.author != st.convs[id].my_id() {
+                return Err(CoreError::Denied("you can only edit your own messages".into()));
+            }
+            let out = core.send_app(st, id, AppBody::Edit { channel: sm.channel, target: mid, text: text.clone() })?;
+            sm.text = text;
+            sm.edited = Some(now_ms());
+            core.put_message(id, &sm);
+            core.emit(CoreEvent::MessageUpserted { conv: hx(id), message: core.message_dto(&st.convs[id], &sm) });
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    pub async fn retract_message(&self, conv: &str, message: &str) -> Result<()> {
+        let mid: MessageId = unhex(message)?;
+        self.with_conv_out(conv, |core, st, id| {
+            let mut sm = core.get_message(id, &mid).ok_or(CoreError::NotFound("message"))?;
+            if sm.author != st.convs[id].my_id() {
+                return Err(CoreError::Denied("use moderation to remove others' messages".into()));
+            }
+            let out = core.send_app(st, id, AppBody::Retract { channel: sm.channel, target: mid })?;
+            sm.retracted = true;
+            sm.text.clear();
+            sm.attachments.clear();
+            core.put_message(id, &sm);
+            core.emit(CoreEvent::MessageUpserted { conv: hx(id), message: core.message_dto(&st.convs[id], &sm) });
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    pub async fn react(&self, conv: &str, message: &str, emoji: &str, add: bool) -> Result<()> {
+        let mid: MessageId = unhex(message)?;
+        let emoji: String = emoji.chars().take(16).collect();
+        self.with_conv_out(conv, |core, st, id| {
+            let mut sm = core.get_message(id, &mid).ok_or(CoreError::NotFound("message"))?;
+            let me = st.convs[id].my_id();
+            let out = core.send_app(st, id, AppBody::React { channel: sm.channel, target: mid, emoji: emoji.clone(), add })?;
+            let list = sm.reactions.entry(emoji.clone()).or_default();
+            list.retain(|m| *m != me);
+            if add {
+                list.push(me);
+            }
+            if list.is_empty() {
+                sm.reactions.remove(&emoji);
+            }
+            core.put_message(id, &sm);
+            core.emit(CoreEvent::MessageUpserted { conv: hx(id), message: core.message_dto(&st.convs[id], &sm) });
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    pub async fn typing(&self, conv: &str, channel: &str) -> Result<()> {
+        let channel: ChannelId = unhex(channel)?;
+        self.with_conv_out(conv, |core, st, id| {
+            let mut out = core.send_app(st, id, AppBody::Typing { channel })?;
+            out.gossip = true;
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    /// Page through a channel, newest last. `before` is a message ID.
+    pub async fn messages(&self, conv: &str, channel: &str, before: Option<&str>, limit: usize) -> Result<Vec<MessageDto>> {
+        let id: ConvId = unhex(conv)?;
+        let channel: ChannelId = unhex(channel)?;
+        let before = match before {
+            Some(b) => {
+                let mid: MessageId = unhex(b)?;
+                self.inner.store.get_message(&id, &mid)?.map(|r| (r.lamport, r.ts, r.id))
+            }
+            None => None,
+        };
+        let rows = self.inner.store.messages(&id, &channel, before, limit.clamp(1, 500))?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| postcard::from_bytes::<StoredMessage>(&r.value).ok())
+            .map(|m| self.message_dto(c, &m))
+            .collect())
+    }
+
+    /// Local full-text search (decrypt-and-scan; nothing is indexed in plaintext).
+    pub async fn search(&self, conv: &str, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        let id: ConvId = unhex(conv)?;
+        let q = query.to_lowercase();
+        if q.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        let mut hits = Vec::new();
+        self.inner.store.scan_messages(&id, |row| {
+            if let Ok(m) = postcard::from_bytes::<StoredMessage>(&row.value)
+                && !m.retracted && m.text.to_lowercase().contains(&q) {
+                    hits.push(m);
+                }
+            hits.len() < limit.clamp(1, 200)
+        })?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        Ok(hits.iter().filter(|m| !c.ledger.state().is_some_and(|s| s.deleted_messages.contains(&(m.channel, m.id)))).map(|m| self.message_dto(c, m)).collect())
+    }
+
+    // ---- governance ------------------------------------------------------
+
+    pub async fn act(&self, conv: &str, action: ActionInput) -> Result<()> {
+        let action = action.into_action(now_ms())?;
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Act(action))?.1))).await
+    }
+
+    pub async fn propose(&self, conv: &str, action: ActionInput, rationale: &str, expires_hours: u64) -> Result<String> {
+        let action = action.into_action(now_ms())?;
+        let rationale = rationale.to_owned();
+        self.with_conv_out(conv, |core, st, id| {
+            let expires_ts = now_ms() + expires_hours.clamp(1, 24 * 30) * 3_600_000;
+            let (op, outs) = core.author_op(st, id, OpKind::Propose { action, expires_ts, rationale })?;
+            Ok((hx(&op.hash()), outs))
+        })
+        .await
+    }
+
+    pub async fn vote(&self, conv: &str, proposal: &str, choice: VoteChoice) -> Result<()> {
+        let p: OpHash = unhex(proposal)?;
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Vote { proposal: p, choice })?.1)))
+            .await
+    }
+
+    pub async fn enact(&self, conv: &str, proposal: &str) -> Result<()> {
+        let p: OpHash = unhex(proposal)?;
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Enact { proposal: p })?.1))).await
+    }
+
+    pub async fn delegate(&self, conv: &str, to: Option<&str>) -> Result<()> {
+        let to: Option<MemberId> = to.map(unhex).transpose()?;
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Delegate { to })?.1))).await
+    }
+
+    pub async fn set_nickname(&self, conv: &str, name: &str) -> Result<()> {
+        let display_name = clean_name(name);
+        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::SetProfile { display_name })?.1)))
+            .await
+    }
+
+    // ---- DMs --------------------------------------------------------------
+
+    /// Start a DM with someone from their contact card. Creates a 2-person
+    /// group and sends them a sealed (X-Wing) invite in their inbox.
+    pub async fn start_dm(&self, card: &str, greeting: &str) -> Result<String> {
+        let card = ContactCard::decode(card)?;
+        if card.body.vk.id() == self.inner.home.id() {
+            return Err(CoreError::BadInput("that's your own card".into()));
+        }
+        let id = self.found("Direct message", GovModel::FounderLed, true).await?;
+        let link = self.create_invite(&hx(&id), 1, 24 * 30).await?;
+        let invite = Invite::decode(&link)?;
+        let (env, relays) = {
+            let st = self.inner.st.lock().await;
+            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let payload = DmInvitePayload { from: me, invite, greeting: greeting.chars().take(500).collect() };
+            let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
+            let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
+            let mut relays = card.body.relays.clone();
+            for r in &st.profile.settings.relays {
+                if !relays.contains(r) {
+                    relays.push(r.clone());
+                }
+            }
+            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), relays)
+        };
+        let ok = match self.net() {
+            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
+            None => 0,
+        };
+        if ok == 0 {
+            return Err(CoreError::Net("couldn't deliver the DM invite to any relay".into()));
+        }
+        Ok(hx(&id))
+    }
+
+    pub async fn accept_dm(&self, request: &str) -> Result<String> {
+        let rid: [u8; 16] = unhex(request)?;
+        let req = {
+            let mut st = self.inner.st.lock().await;
+            let r = st.dm_requests.remove(&rid).ok_or(CoreError::NotFound("DM request"))?;
+            self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
+            r
+        };
+        self.request_join(req.payload.invite, true).await
+    }
+
+    pub async fn decline_dm(&self, request: &str) -> Result<()> {
+        let rid: [u8; 16] = unhex(request)?;
+        let mut st = self.inner.st.lock().await;
+        st.dm_requests.remove(&rid);
+        self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
+        drop(st);
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(())
+    }
+
+    // ---- attachments --------------------------------------------------------
+
+    /// Encrypt a file in 1 MiB chunks under a fresh key, upload the chunks as
+    /// relay blobs, and post a message referencing them.
+    pub async fn send_file(&self, conv: &str, channel: &str, name: &str, mime: &str, data: Vec<u8>, caption: &str) -> Result<MessageDto> {
+        if data.is_empty() || data.len() > MAX_FILE {
+            return Err(CoreError::BadInput(format!("files must be 1 byte to {} MiB", MAX_FILE / 1024 / 1024)));
+        }
+        let channel_id: ChannelId = unhex(channel)?;
+        let id: ConvId = unhex(conv)?;
+        let relays = {
+            let st = self.inner.st.lock().await;
+            let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+            let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+            if !s.perms(&c.my_id()).allows(Perms::ATTACH_FILES) {
+                return Err(CoreError::Denied("you can't attach files here".into()));
+            }
+            c.relays()
+        };
+        let key: [u8; 32] = umbra_crypto::random_bytes();
+        let rs = file_routing(&key);
+        let net = self.net().ok_or(CoreError::Net("offline".into()))?;
+        let chunks: Vec<&[u8]> = data.chunks(CHUNK).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let env = rs.seal(i as u64, &Wire::Chunk(chunk.to_vec()));
+            if net.publish(&relays, env.mailbox, env.blob, false).await == 0 {
+                return Err(CoreError::Net("upload failed".into()));
+            }
+        }
+        let att = Attachment {
+            name: clean_name(name),
+            mime: mime.chars().take(100).collect(),
+            size: data.len() as u64,
+            key,
+            chunks: chunks.len() as u32,
+            sha3: umbra_crypto::hash(&[&data]),
+        };
+        let _ = self.inner.store.put_raw(&format!("file/{}", hx(&att.sha3)), &data);
+        let caption = if caption.trim().is_empty() { String::new() } else { caption.trim().to_owned() };
+        self.post_chat(conv, channel_id, caption, None, vec![att]).await
+    }
+
+    /// Download (or read from cache) and decrypt an attachment.
+    pub async fn attachment(&self, conv: &str, message: &str, index: u32) -> Result<(String, String, Vec<u8>)> {
+        let id: ConvId = unhex(conv)?;
+        let mid: MessageId = unhex(message)?;
+        let (att, relays) = {
+            let st = self.inner.st.lock().await;
+            let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+            let sm = self.get_message(&id, &mid).ok_or(CoreError::NotFound("message"))?;
+            if c.ledger.state().is_some_and(|s| s.deleted_messages.contains(&(sm.channel, sm.id))) {
+                return Err(CoreError::Denied("removed by moderators".into()));
+            }
+            (sm.attachments.get(index as usize).cloned().ok_or(CoreError::NotFound("attachment"))?, c.relays())
+        };
+        let cache_key = format!("file/{}", hx(&att.sha3));
+        if let Some(b) = self.inner.store.get_raw(&cache_key)? {
+            return Ok((att.name, att.mime, b));
+        }
+        let net = self.net().ok_or(CoreError::Net("offline".into()))?;
+        let rs = file_routing(&att.key);
+        let mut data = Vec::with_capacity(att.size as usize);
+        for i in 0..att.chunks as u64 {
+            let mb = rs.mailbox(i);
+            let mut got = None;
+            for r in &relays {
+                if let Ok(resp) = net.fetch(r, &FetchRequest { wants: vec![(mb, 0)], limit: 1 }).await
+                    && let Some(b) = resp.blobs.into_iter().next()
+                        && let Ok(Wire::Chunk(c)) = rs.open(i, &Envelope { mailbox: mb, blob: b.blob }) {
+                            got = Some(c);
+                            break;
+                        }
+            }
+            data.extend(got.ok_or(CoreError::Net("attachment expired or unavailable".into()))?);
+        }
+        if umbra_crypto::hash(&[&data]) != att.sha3 {
+            return Err(CoreError::Denied("attachment failed integrity check".into()));
+        }
+        let _ = self.inner.store.put_raw(&cache_key, &data);
+        Ok((att.name, att.mime, data))
+    }
+
+    // ---- calls ---------------------------------------------------------------
+
+    /// SFrame media key for a voice channel, derived from the MLS exporter. It
+    /// changes every epoch, so anyone removed loses access to media at once.
+    pub async fn call_key(&self, conv: &str, channel: &str) -> Result<CallKeyDto> {
+        let id: ConvId = unhex(conv)?;
+        let channel: ChannelId = unhex(channel)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let g = c.group.as_ref().ok_or(CoreError::NotFound("group"))?;
+        let key = st.mls.export(g, "umbra-sframe-v1", &channel, 32)?;
+        Ok(CallKeyDto { epoch: st.mls.epoch(g), key: base64::engine::general_purpose::STANDARD.encode(key) })
+    }
+
+    pub async fn call_signal(&self, conv: &str, channel: &str, call_id: &str, to: Option<&str>, signal: CallSignalDto) -> Result<()> {
+        let channel: ChannelId = unhex(channel)?;
+        let call_id: [u8; 16] = unhex(call_id)?;
+        let to: Option<MemberId> = to.map(unhex).transpose()?;
+        self.with_conv_out(conv, |core, st, id| {
+            let c = &st.convs[id];
+            let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+            if !s.perms(&c.my_id()).allows(Perms::CONNECT_VOICE) {
+                return Err(CoreError::Denied("you can't join voice here".into()));
+            }
+            let out = core.send_app(st, id, AppBody::Call(CallSignal { channel, call_id, to, kind: signal.into() }))?;
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    /// Shut down networking (on lock or exit).
+    pub fn shutdown(&self) {
+        if let Some(n) = self.inner.net.lock().take() {
+            n.shutdown();
+        }
+    }
+}
+
+fn invite_routing(secret: &[u8; 32]) -> RoutingSecret {
+    RoutingSecret::derive(secret, "invite")
+}
+
+fn reply_routing(secret: &[u8; 32]) -> RoutingSecret {
+    RoutingSecret::derive(secret, "reply")
+}
+
+fn file_routing(key: &[u8; 32]) -> RoutingSecret {
+    RoutingSecret::derive(key, "file")
+}
+
+fn clean_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(64).collect::<String>().trim().to_owned()
+}
+
+fn status_str(s: ConvStatus) -> &'static str {
+    match s {
+        ConvStatus::Active => "active",
+        ConvStatus::Removed => "removed",
+    }
+}
+
+fn dm_dto(r: &DmRequest) -> DmRequestDto {
+    DmRequestDto {
+        id: hx(&r.id),
+        from_name: r.payload.from.body.display_name.clone(),
+        fingerprint: r.payload.from.body.vk.fingerprint(),
+        greeting: r.payload.greeting.clone(),
+        received: r.received,
+    }
+}

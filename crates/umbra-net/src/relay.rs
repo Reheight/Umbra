@@ -1,0 +1,143 @@
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use umbra_proto::{
+    MailboxId, pow,
+    relay_api::{FetchRequest, FetchResponse, POW_HEADER, PostResponse, RelayInfo, WsClientMsg, WsServerMsg},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    #[error("http: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("websocket: {0}")]
+    Ws(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("proxy: {0}")]
+    Proxy(String),
+    #[error("relay returned {0}")]
+    Status(u16),
+    #[error("decode: {0}")]
+    Decode(#[from] postcard::Error),
+    #[error("bad url: {0}")]
+    Url(String),
+}
+
+pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Build an HTTP client, optionally routed through SOCKS5 (`socks5h://` makes
+/// the proxy resolve DNS, which is needed for Tor and .onion relays).
+pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> {
+    crate::init_tls();
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent("umbra")
+        .pool_max_idle_per_host(4);
+    if let Some(p) = socks5 {
+        b = b.proxy(reqwest::Proxy::all(p).map_err(RelayError::Http)?);
+    }
+    Ok(b.build()?)
+}
+
+#[derive(Clone)]
+pub struct RelayClient {
+    pub base: String,
+    http: reqwest::Client,
+    socks5: Option<String>,
+}
+
+impl RelayClient {
+    pub fn new(base: &str, http: reqwest::Client, socks5: Option<String>) -> Self {
+        Self { base: base.trim_end_matches('/').to_owned(), http, socks5 }
+    }
+
+    pub async fn info(&self) -> Result<RelayInfo, RelayError> {
+        let r = self.http.get(format!("{}/v1/info", self.base)).send().await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        Ok(r.json().await?)
+    }
+
+    /// Write a blob, solving the relay's proof of work off the async runtime.
+    pub async fn post(&self, mailbox: MailboxId, blob: Vec<u8>, pow_bits: u32) -> Result<u64, RelayError> {
+        let blob = std::sync::Arc::new(blob);
+        let b2 = blob.clone();
+        let nonce = tokio::task::spawn_blocking(move || pow::solve(&mailbox, &b2, pow_bits))
+            .await
+            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let r = self
+            .http
+            .post(format!("{}/v1/mbox/{}", self.base, hex::encode(mailbox)))
+            .header(POW_HEADER, nonce.to_string())
+            .body(blob.as_ref().clone())
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        let resp: PostResponse = postcard::from_bytes(&r.bytes().await?)?;
+        Ok(resp.seq)
+    }
+
+    pub async fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, RelayError> {
+        let r = self
+            .http
+            .post(format!("{}/v1/fetch", self.base))
+            .body(postcard::to_stdvec(req).expect("serializable"))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        Ok(postcard::from_bytes(&r.bytes().await?)?)
+    }
+
+    fn ws_url(&self) -> Result<url::Url, RelayError> {
+        let mut u = url::Url::parse(&format!("{}/v1/ws", self.base)).map_err(|e| RelayError::Url(e.to_string()))?;
+        let scheme = match u.scheme() {
+            "https" => "wss",
+            "http" => "ws",
+            other => return Err(RelayError::Url(format!("unsupported scheme {other}"))),
+        };
+        u.set_scheme(scheme).map_err(|_| RelayError::Url("scheme".into()))?;
+        Ok(u)
+    }
+
+    pub async fn connect_ws(&self) -> Result<WsStream, RelayError> {
+        let url = self.ws_url()?;
+        match &self.socks5 {
+            None => Ok(tokio_tungstenite::connect_async(url.as_str()).await?.0),
+            Some(proxy) => {
+                let p = url::Url::parse(proxy).map_err(|e| RelayError::Proxy(e.to_string()))?;
+                let paddr = format!("{}:{}", p.host_str().unwrap_or("127.0.0.1"), p.port().unwrap_or(9050));
+                let host = url.host_str().ok_or_else(|| RelayError::Url("no host".into()))?.to_owned();
+                let port = url.port_or_known_default().unwrap_or(443);
+                let s = tokio_socks::tcp::Socks5Stream::connect(paddr.as_str(), (host.as_str(), port))
+                    .await
+                    .map_err(|e| RelayError::Proxy(e.to_string()))?;
+                let (ws, _) =
+                    tokio_tungstenite::client_async_tls_with_config(url.as_str(), s.into_inner(), None, None).await?;
+                Ok(ws)
+            }
+        }
+    }
+}
+
+pub async fn ws_send(ws: &mut WsStream, m: &WsClientMsg) -> Result<(), RelayError> {
+    ws.send(Message::Binary(postcard::to_stdvec(m).expect("serializable").into())).await?;
+    Ok(())
+}
+
+pub async fn ws_recv(ws: &mut WsStream) -> Option<Result<WsServerMsg, RelayError>> {
+    loop {
+        match ws.next().await? {
+            Ok(Message::Binary(b)) => return Some(postcard::from_bytes(&b).map_err(RelayError::from)),
+            Ok(Message::Close(_)) => return None,
+            Ok(_) => continue,
+            Err(e) => return Some(Err(e.into())),
+        }
+    }
+}

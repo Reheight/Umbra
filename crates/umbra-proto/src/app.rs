@@ -1,0 +1,76 @@
+use serde::{Deserialize, Serialize};
+use umbra_ledger::{ChannelId, MemberId, MessageId, OpHash, SignedOp};
+
+use crate::ProtoError;
+
+/// MLS application-message plaintext. The sender is authenticated by MLS
+/// (and through the leaf binding, by their hybrid PQ identity), so it is not
+/// repeated here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppMessage {
+    pub id: MessageId,
+    /// Per-conversation Lamport clock, used for stable ordering across devices.
+    pub lamport: u64,
+    pub ts: u64,
+    pub body: AppBody,
+}
+
+impl AppMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializable")
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(b)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum AppBody {
+    Chat { channel: ChannelId, text: String, reply_to: Option<MessageId>, attachments: Vec<Attachment> },
+    Edit { channel: ChannelId, target: MessageId, text: String },
+    /// Author deletes their own message.
+    Retract { channel: ChannelId, target: MessageId },
+    React { channel: ChannelId, target: MessageId, emoji: String, add: bool },
+    Typing { channel: ChannelId },
+    /// Governance ops replicated inside the encrypted group.
+    Ledger(Vec<SignedOp>),
+    /// "I'm missing ops: these are my heads." Peers answer with ops.
+    LedgerSync { heads: Vec<OpHash> },
+    /// New routing secret after a removal, effective from `from_period`.
+    RotateRouting { secret: [u8; 32], from_period: u64 },
+    Call(CallSignal),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Per-file random key. Chunks are sealed with it and stored as relay
+    /// blobs under mailbox `H(key || index)`.
+    pub key: [u8; 32],
+    pub chunks: u32,
+    pub sha3: [u8; 32],
+}
+
+/// WebRTC signalling, carried end-to-end encrypted in the group. Relays never
+/// learn that a call is happening.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallSignal {
+    pub channel: ChannelId,
+    pub call_id: [u8; 16],
+    /// `None` = broadcast to everyone in the channel.
+    pub to: Option<MemberId>,
+    pub kind: CallKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CallKind {
+    Join { video: bool },
+    Leave,
+    Offer { sdp: String },
+    Answer { sdp: String },
+    Ice { candidate: String },
+    State { muted: bool, video: bool, screen: bool },
+    Heartbeat,
+}

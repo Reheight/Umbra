@@ -1,0 +1,299 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use parking_lot::Mutex;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+use umbra_proto::{
+    MailboxId,
+    relay_api::{FetchRequest, WsClientMsg, WsServerMsg},
+};
+
+use crate::relay::{RelayClient, RelayError, http_client, ws_recv, ws_send};
+
+#[derive(Clone, Debug, Default)]
+pub struct NetConfig {
+    /// e.g. `socks5h://127.0.0.1:9050` to route all relay traffic over Tor.
+    pub socks5: Option<String>,
+    /// Enable libp2p gossip (reveals IP to peers; disabled in high-anonymity mode).
+    pub p2p: bool,
+    /// libp2p multiaddrs to dial at startup.
+    pub p2p_bootstrap: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Relay(String),
+    P2p,
+}
+
+#[derive(Debug)]
+pub enum NetEvent {
+    Blob { source: Source, mailbox: MailboxId, seq: u64, blob: Vec<u8> },
+    RelayStatus { url: String, connected: bool, error: Option<String> },
+    Peers(usize),
+}
+
+/// Looks up the last-seen sequence number for (relay, mailbox).
+pub type CursorFn = Arc<dyn Fn(&str, &MailboxId) -> u64 + Send + Sync>;
+
+struct RelayHandle {
+    client: RelayClient,
+    task: JoinHandle<()>,
+    pow_bits: Arc<Mutex<Option<u32>>>,
+}
+
+struct Inner {
+    cfg: NetConfig,
+    http: reqwest::Client,
+    relays: Mutex<HashMap<String, RelayHandle>>,
+    mailboxes: watch::Sender<Arc<HashSet<MailboxId>>>,
+    events: mpsc::Sender<NetEvent>,
+    cursors: CursorFn,
+    status: Mutex<HashMap<String, bool>>,
+    #[cfg(feature = "p2p")]
+    p2p: Mutex<Option<crate::p2p::P2pHandle>>,
+}
+
+#[derive(Clone)]
+pub struct NetHub {
+    inner: Arc<Inner>,
+}
+
+impl NetHub {
+    pub fn new(cfg: NetConfig, cursors: CursorFn) -> Result<(Self, mpsc::Receiver<NetEvent>), RelayError> {
+        let (events, rx) = mpsc::channel(8192);
+        let http = http_client(cfg.socks5.as_deref())?;
+        let (mailboxes, _) = watch::channel(Arc::new(HashSet::new()));
+        let hub = Self {
+            inner: Arc::new(Inner {
+                cfg,
+                http,
+                relays: Mutex::new(HashMap::new()),
+                mailboxes,
+                events,
+                cursors,
+                status: Mutex::new(HashMap::new()),
+                #[cfg(feature = "p2p")]
+                p2p: Mutex::new(None),
+            }),
+        };
+        #[cfg(feature = "p2p")]
+        if hub.inner.cfg.p2p {
+            match crate::p2p::spawn(hub.inner.cfg.p2p_bootstrap.clone(), hub.inner.events.clone()) {
+                Ok(h) => *hub.inner.p2p.lock() = Some(h),
+                Err(e) => tracing::warn!(error = %e, "p2p disabled: failed to start"),
+            }
+        }
+        Ok((hub, rx))
+    }
+
+    pub fn config(&self) -> &NetConfig {
+        &self.inner.cfg
+    }
+
+    /// Reconcile the set of relays we maintain live connections to.
+    pub fn set_relays(&self, urls: &[String]) {
+        let wanted: HashSet<String> = urls.iter().map(|u| u.trim_end_matches('/').to_owned()).collect();
+        let mut relays = self.inner.relays.lock();
+        relays.retain(|url, h| {
+            let keep = wanted.contains(url);
+            if !keep {
+                h.task.abort();
+            }
+            keep
+        });
+        for url in wanted {
+            if relays.contains_key(&url) {
+                continue;
+            }
+            let client = RelayClient::new(&url, self.inner.http.clone(), self.inner.cfg.socks5.clone());
+            let pow_bits = Arc::new(Mutex::new(None));
+            let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow_bits.clone()));
+            relays.insert(url, RelayHandle { client, task, pow_bits });
+        }
+    }
+
+    pub fn relays(&self) -> Vec<String> {
+        self.inner.relays.lock().keys().cloned().collect()
+    }
+
+    pub fn relay_status(&self) -> HashMap<String, bool> {
+        self.inner.status.lock().clone()
+    }
+
+    pub fn set_mailboxes(&self, set: HashSet<MailboxId>) {
+        #[cfg(feature = "p2p")]
+        if let Some(p) = self.inner.p2p.lock().as_ref() {
+            p.set_topics(set.iter().copied().collect());
+        }
+        self.inner.mailboxes.send_replace(Arc::new(set));
+    }
+
+    fn client(&self, url: &str) -> (RelayClient, Arc<Mutex<Option<u32>>>) {
+        let url = url.trim_end_matches('/');
+        if let Some(h) = self.inner.relays.lock().get(url) {
+            return (h.client.clone(), h.pow_bits.clone());
+        }
+        (RelayClient::new(url, self.inner.http.clone(), self.inner.cfg.socks5.clone()), Arc::new(Mutex::new(None)))
+    }
+
+    async fn pow_bits(client: &RelayClient, cache: &Mutex<Option<u32>>) -> Result<u32, RelayError> {
+        if let Some(b) = *cache.lock() {
+            return Ok(b);
+        }
+        let b = client.info().await?.pow_bits.min(28);
+        *cache.lock() = Some(b);
+        Ok(b)
+    }
+
+    /// Write to one relay. Returns the relay-assigned sequence number.
+    pub async fn post(&self, relay: &str, mailbox: MailboxId, blob: Vec<u8>) -> Result<u64, RelayError> {
+        let (client, cache) = self.client(relay);
+        let bits = Self::pow_bits(&client, &cache).await?;
+        client.post(mailbox, blob, bits).await
+    }
+
+    /// Fan a blob out to all `relays` concurrently (and gossip, if `gossip`).
+    /// Returns how many relays accepted it.
+    pub async fn publish(&self, relays: &[String], mailbox: MailboxId, blob: Vec<u8>, gossip: bool) -> usize {
+        #[cfg(feature = "p2p")]
+        if gossip
+            && let Some(p) = self.inner.p2p.lock().as_ref() {
+                p.publish(mailbox, blob.clone());
+            }
+        #[cfg(not(feature = "p2p"))]
+        let _ = gossip;
+        let futs = relays.iter().map(|r| {
+            let blob = blob.clone();
+            async move {
+                match self.post(r, mailbox, blob).await {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(relay = %r, error = %e, "publish failed");
+                        false
+                    }
+                }
+            }
+        });
+        futures_util::future::join_all(futs).await.into_iter().filter(|ok| *ok).count()
+    }
+
+    /// One-off fetch from a specific relay (used for attachment chunks).
+    pub async fn fetch(&self, relay: &str, req: &FetchRequest) -> Result<umbra_proto::relay_api::FetchResponse, RelayError> {
+        self.client(relay).0.fetch(req).await
+    }
+
+    /// Stop all relay connections and the p2p node. The event receiver closes
+    /// once every in-flight task has finished.
+    pub fn shutdown(&self) {
+        self.set_relays(&[]);
+        #[cfg(feature = "p2p")]
+        self.inner.p2p.lock().take();
+    }
+
+    pub fn p2p_peers(&self) -> usize {
+        #[cfg(feature = "p2p")]
+        if let Some(p) = self.inner.p2p.lock().as_ref() {
+            return p.peer_count();
+        }
+        0
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for h in self.relays.get_mut().values() {
+            h.task.abort();
+        }
+    }
+}
+
+async fn catch_up(inner: &Inner, client: &RelayClient, mailboxes: &[MailboxId]) -> Result<(), RelayError> {
+    let mut cursors: HashMap<MailboxId, u64> =
+        mailboxes.iter().map(|m| (*m, (inner.cursors)(&client.base, m))).collect();
+    for chunk in mailboxes.chunks(256) {
+        loop {
+            let req = FetchRequest { wants: chunk.iter().map(|m| (*m, cursors[m])).collect(), limit: 1000 };
+            let resp = client.fetch(&req).await?;
+            for b in resp.blobs {
+                let c = cursors.get_mut(&b.mailbox).expect("requested");
+                *c = (*c).max(b.seq);
+                let _ = inner
+                    .events
+                    .send(NetEvent::Blob { source: Source::Relay(client.base.clone()), mailbox: b.mailbox, seq: b.seq, blob: b.blob })
+                    .await;
+            }
+            if !resp.more {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn set_status(inner: &Inner, url: &str, connected: bool, error: Option<String>) {
+    let changed = inner.status.lock().insert(url.to_owned(), connected) != Some(connected);
+    if changed || error.is_some() {
+        let _ = inner.events.send(NetEvent::RelayStatus { url: url.to_owned(), connected, error }).await;
+    }
+}
+
+/// Maintain one relay connection: subscribe, catch up, stream; reconnect with
+/// jittered exponential backoff.
+async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow_bits: Arc<Mutex<Option<u32>>>) {
+    let mut backoff = Duration::from_millis(500);
+    let mut mb_rx = inner.mailboxes.subscribe();
+    loop {
+        let result: Result<(), RelayError> = async {
+            if pow_bits.lock().is_none() {
+                *pow_bits.lock() = Some(client.info().await?.pow_bits.min(28));
+            }
+            let mut ws = client.connect_ws().await?;
+            let mut subscribed: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();
+            ws_send(&mut ws, &WsClientMsg::Subscribe(subscribed.iter().copied().collect())).await?;
+            set_status(&inner, &client.base, true, None).await;
+            backoff = Duration::from_millis(500);
+            catch_up(&inner, &client, &subscribed.iter().copied().collect::<Vec<_>>()).await?;
+            let mut ping = tokio::time::interval(Duration::from_secs(25));
+            loop {
+                tokio::select! {
+                    msg = ws_recv(&mut ws) => match msg {
+                        Some(Ok(WsServerMsg::Blob(b))) => {
+                            let _ = inner.events.send(NetEvent::Blob {
+                                source: Source::Relay(client.base.clone()), mailbox: b.mailbox, seq: b.seq, blob: b.blob }).await;
+                        }
+                        Some(Ok(WsServerMsg::Pong(_))) => {}
+                        Some(Err(e)) => return Err(e),
+                        None => return Ok(()),
+                    },
+                    changed = mb_rx.changed() => {
+                        if changed.is_err() { return Ok(()); }
+                        let new: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();
+                        let added: Vec<_> = new.difference(&subscribed).copied().collect();
+                        let removed: Vec<_> = subscribed.difference(&new).copied().collect();
+                        if !added.is_empty() { ws_send(&mut ws, &WsClientMsg::Subscribe(added.clone())).await?; }
+                        if !removed.is_empty() { ws_send(&mut ws, &WsClientMsg::Unsubscribe(removed)).await?; }
+                        subscribed = new;
+                        if !added.is_empty() { catch_up(&inner, &client, &added).await?; }
+                    }
+                    _ = ping.tick() => ws_send(&mut ws, &WsClientMsg::Ping(umbra_proto::now_ms())).await?,
+                }
+            }
+        }
+        .await;
+        let err = result.err().map(|e| e.to_string());
+        if let Some(e) = &err {
+            tracing::debug!(relay = %client.base, error = %e, "relay connection lost");
+        }
+        set_status(&inner, &client.base, false, err).await;
+        let jitter = Duration::from_millis(u64::from(umbra_crypto::random_bytes::<1>()[0]) * 4);
+        tokio::time::sleep(backoff + jitter).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}

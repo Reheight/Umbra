@@ -1,0 +1,237 @@
+//! End-to-end: three clients + one real relay over localhost.
+
+use std::{future::Future, time::Duration};
+
+use umbra_core::{ActionInput, Anonymity, Core, GovModelInput, Settings};
+use umbra_crypto::kdf::PassphraseParams;
+use umbra_ledger::VoteChoice;
+use umbra_relay::{Relay, RelayConfig, router};
+
+async fn spawn_relay() -> String {
+    let relay = Relay::new(RelayConfig { pow_bits: 6, ..Default::default() }).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(relay)).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
+    let settings = Settings {
+        relays: vec![relay.to_owned()],
+        // Relay-only for deterministic tests (no mDNS/gossip between test clients).
+        anonymity: Anonymity::High,
+        ..Default::default()
+    };
+    let (core, mnemonic) =
+        Core::create(&dir.path().join(name), "test-pass", name, settings, PassphraseParams::TEST).await.unwrap();
+    assert_eq!(mnemonic.split_whitespace().count(), 24);
+    core
+}
+
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if f().await {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn texts(c: &Core, conv: &str, channel: &str) -> Vec<String> {
+    c.messages(conv, channel, None, 100).await.map(|m| m.into_iter().map(|m| m.text).collect()).unwrap_or_default()
+}
+
+async fn conv_ids(c: &Core) -> Vec<String> {
+    c.conversations().await.0.into_iter().filter(|c| c.status == "active").map(|c| c.id).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_lifecycle() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let carol = client(&dir, "carol", &relay).await;
+
+    // --- Alice founds a community -------------------------------------------
+    let conv = alice.create_community("Night Owls", GovModelInput::FounderLed).await.unwrap();
+    let com = alice.community(&conv).await.unwrap();
+    let general = com.channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    let link = alice.create_invite(&conv, 10, 24).await.unwrap();
+    assert!(link.starts_with("umbra://join/"));
+
+    // --- Bob and Carol join via the invite ------------------------------------
+    bob.join(&link).await.unwrap();
+    eventually("bob joined", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    carol.join(&link).await.unwrap();
+    eventually("carol joined", || async { conv_ids(&carol).await.contains(&conv) }).await;
+    eventually("alice sees 3 members", || async { alice.community(&conv).await.unwrap().members.len() == 3 }).await;
+    eventually("bob sees 3 members", || async { bob.community(&conv).await.unwrap().members.len() == 3 }).await;
+
+    // --- Chat in both directions --------------------------------------------------
+    alice.send_message(&conv, &general, "hello **owls**", None).await.unwrap();
+    eventually("bob got alice's msg", || async { texts(&bob, &conv, &general).await.contains(&"hello **owls**".to_string()) }).await;
+    let m = bob.messages(&conv, &general, None, 10).await.unwrap();
+    assert!(m.iter().any(|m| m.html.contains("<strong>owls</strong>") && m.author_name == "alice"));
+    bob.send_message(&conv, &general, "hi alice", None).await.unwrap();
+    eventually("alice got bob's msg", || async { texts(&alice, &conv, &general).await.contains(&"hi alice".to_string()) }).await;
+    eventually("carol got both", || async { texts(&carol, &conv, &general).await.len() == 2 }).await;
+
+    // reactions and edits propagate
+    let bob_msg = bob.messages(&conv, &general, None, 10).await.unwrap().into_iter().find(|m| m.mine).unwrap();
+    alice.react(&conv, &bob_msg.id, "🦉", true).await.unwrap();
+    bob.edit_message(&conv, &bob_msg.id, "hi alice (edited)").await.unwrap();
+    eventually("reaction + edit at carol", || async {
+        carol.messages(&conv, &general, None, 10).await.unwrap().iter().any(|m| {
+            m.text == "hi alice (edited)" && m.edited.is_some() && m.reactions.iter().any(|r| r.emoji == "🦉")
+        })
+    })
+    .await;
+
+    // --- Moderation: Alice bans Carol ----------------------------------------------
+    let carol_id = carol.community(&conv).await.unwrap().my_id;
+    alice.act(&conv, ActionInput::Ban { member: carol_id.clone(), reason: "test".into() }).await.unwrap();
+    eventually("carol removed from MLS group", || async {
+        carol.conversations().await.0.iter().any(|c| c.id == conv && c.status == "removed")
+    })
+    .await;
+    eventually("bob sees ban", || async { bob.community(&conv).await.unwrap().banned.iter().any(|(m, _)| *m == carol_id) }).await;
+
+    // after the ban, new messages reach Bob but not Carol
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    alice.send_message(&conv, &general, "post-ban secret", None).await.unwrap();
+    eventually("bob got post-ban msg", || async { texts(&bob, &conv, &general).await.contains(&"post-ban secret".to_string()) }).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!texts(&carol, &conv, &general).await.contains(&"post-ban secret".to_string()));
+    // Carol's posting is refused locally
+    assert!(carol.send_message(&conv, &general, "let me back", None).await.is_err());
+
+    // --- Governance: switch to democracy by proposal + vote ---------------------------
+    let prop = bob
+        .propose(&conv, ActionInput::Rename { name: "Owl Parliament".into() }, "more fitting", 24)
+        .await
+        .unwrap();
+    eventually("alice sees proposal", || async { alice.community(&conv).await.unwrap().proposals.iter().any(|p| p.id == prop) }).await;
+    // founder-led: needs someone with MANAGE_COMMUNITY to vote yes
+    assert!(bob.enact(&conv, &prop).await.is_err());
+    alice.vote(&conv, &prop, VoteChoice::Yes).await.unwrap();
+    eventually("bob sees alice's vote", || async {
+        bob.community(&conv).await.unwrap().proposals.iter().any(|p| p.id == prop && p.tally.passes)
+    })
+    .await;
+    bob.enact(&conv, &prop).await.unwrap();
+    eventually("rename everywhere", || async { alice.community(&conv).await.unwrap().name == "Owl Parliament" }).await;
+
+    // --- Voice key agreement: both derive the same SFrame key -------------------------
+    let voice = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.kind == "voice").unwrap().id.clone();
+    eventually("same call key", || async {
+        let a = alice.call_key(&conv, &voice).await.unwrap();
+        let b = bob.call_key(&conv, &voice).await.unwrap();
+        a.epoch == b.epoch && a.key == b.key
+    })
+    .await;
+
+    // --- Attachments ----------------------------------------------------------------
+    let data: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    let msg = alice.send_file(&conv, &general, "big.bin", "application/octet-stream", data.clone(), "a file").await.unwrap();
+    eventually("bob sees file msg", || async {
+        bob.messages(&conv, &general, None, 20).await.unwrap().iter().any(|m| m.id == msg.id && m.attachments.len() == 1)
+    })
+    .await;
+    let (name, _, got) = bob.attachment(&conv, &msg.id, 0).await.unwrap();
+    assert_eq!(name, "big.bin");
+    assert_eq!(got, data);
+
+    // --- Persistence: Bob restarts and still has everything --------------------------
+    bob.shutdown();
+    drop(bob);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let bob = Core::unlock(&dir.path().join("bob"), "test-pass", PassphraseParams::TEST).await.unwrap();
+    assert!(texts(&bob, &conv, &general).await.contains(&"post-ban secret".to_string()));
+    alice.send_message(&conv, &general, "after restart", None).await.unwrap();
+    eventually("bob (restarted) receives", || async { texts(&bob, &conv, &general).await.contains(&"after restart".to_string()) }).await;
+    bob.send_message(&conv, &general, "still here", None).await.unwrap();
+    eventually("alice gets restarted bob's msg", || async { texts(&alice, &conv, &general).await.contains(&"still here".to_string()) }).await;
+
+    // wrong passphrase is refused
+    bob.shutdown();
+    assert!(Core::unlock(&dir.path().join("bob"), "nope", PassphraseParams::TEST).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_messages_via_contact_card() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let mut bob_events = bob.subscribe();
+
+    let bob_card = bob.profile().await.card;
+    let dm = alice.start_dm(&bob_card, "hey, it's alice").await.unwrap();
+
+    // Bob receives a sealed (X-Wing) DM request in his inbox
+    let req = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(umbra_core::CoreEvent::DmRequest(r)) = bob_events.recv().await {
+                return r;
+            }
+        }
+    })
+    .await
+    .expect("dm request");
+    assert_eq!(req.from_name, "alice");
+    assert_eq!(req.greeting, "hey, it's alice");
+    bob.accept_dm(&req.id).await.unwrap();
+    eventually("bob in dm", || async { conv_ids(&bob).await.contains(&dm) }).await;
+
+    let ch = alice.community(&dm).await.unwrap().channels[0].id.clone();
+    bob.send_message(&dm, &ch, "hi alice!", None).await.unwrap();
+    eventually("alice got dm", || async { texts(&alice, &dm, &ch).await.contains(&"hi alice!".to_string()) }).await;
+    let list = alice.conversations().await.0;
+    let entry = list.iter().find(|c| c.id == dm).unwrap();
+    assert!(entry.is_dm);
+    assert_eq!(entry.name, "bob");
+}
+
+/// A kicked member can come back with a new invite: the stale MLS group and
+/// conversation record must not block the Welcome, and old history survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kicked_member_can_rejoin() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+
+    let conv = alice.create_community("Rejoin Test", GovModelInput::FounderLed).await.unwrap();
+    let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob joined", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    eventually("alice sees bob", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+    alice.send_message(&conv, &general, "before kick", None).await.unwrap();
+    eventually("bob got message", || async { texts(&bob, &conv, &general).await.contains(&"before kick".to_owned()) }).await;
+
+    let bob_id = bob.community(&conv).await.unwrap().my_id;
+    alice.act(&conv, ActionInput::Kick { member: bob_id, reason: "test".into() }).await.unwrap();
+    eventually("bob removed", || async { !conv_ids(&bob).await.contains(&conv) }).await;
+    eventually("alice alone", || async { alice.community(&conv).await.unwrap().members.len() == 1 }).await;
+    alice.send_message(&conv, &general, "while away", None).await.unwrap();
+
+    // Rejoin with a fresh invite.
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob rejoined", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    eventually("alice sees bob again", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+    alice.send_message(&conv, &general, "after rejoin", None).await.unwrap();
+    eventually("bob got new message", || async { texts(&bob, &conv, &general).await.contains(&"after rejoin".to_owned()) }).await;
+    let t = texts(&bob, &conv, &general).await;
+    assert!(t.contains(&"before kick".to_owned()), "old history kept: {t:?}");
+    assert!(!t.contains(&"while away".to_owned()), "no access to messages sent while removed: {t:?}");
+}

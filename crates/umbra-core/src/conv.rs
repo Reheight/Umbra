@@ -1,0 +1,139 @@
+//! Per-conversation state (community or DM) and its persisted record.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use umbra_crypto::{
+    identity::Persona,
+    mls::{MlsGroup, MlsIdentity},
+};
+use umbra_ledger::{ChannelId, Ledger, MemberId, MessageId};
+use umbra_proto::{Attachment, RoutingSecret, period_of};
+
+pub type ConvId = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConvStatus {
+    Active,
+    /// We were removed (kicked or banned), or left.
+    Removed,
+}
+
+/// A queued MLS membership change. Commits are created one at a time and only
+/// take effect once the sequencer relay echoes them back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Intent {
+    Add { key_package: Vec<u8>, display_name: String, invite_id: [u8; 16], reply_secret: [u8; 32] },
+    Remove { members: Vec<MemberId> },
+    SelfUpdate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConvRecord {
+    pub id: ConvId,
+    pub genesis: [u8; 32],
+    pub is_dm: bool,
+    pub linked: bool,
+    /// (effective-from period, routing secret), oldest first.
+    pub routing: Vec<(u64, [u8; 32])>,
+    /// Relays from the invite, used until the ledger names its own.
+    pub fallback_relays: Vec<String>,
+    pub lamport: u64,
+    pub joined_period: u64,
+    pub status: ConvStatus,
+    pub intents: Vec<Intent>,
+    pub last_self_update: u64,
+}
+
+impl ConvRecord {
+    pub fn current_routing(&self) -> RoutingSecret {
+        RoutingSecret(self.routing.last().expect("at least one routing secret").1)
+    }
+}
+
+pub struct PendingCommit {
+    pub intent: Intent,
+    /// Hash of the exact commit bytes we sent to the sequencer.
+    pub commit_hash: [u8; 32],
+    pub welcome: Option<Vec<u8>>,
+    pub created: u64,
+}
+
+pub struct RetryItem {
+    pub mls: Vec<u8>,
+    pub env_id: [u8; 32],
+    pub first_seen: u64,
+    pub attempts: u32,
+}
+
+pub struct Conv {
+    pub rec: ConvRecord,
+    pub persona: Persona,
+    pub mid: MlsIdentity,
+    pub group: Option<MlsGroup>,
+    pub ledger: Ledger,
+    pub pending: Option<PendingCommit>,
+    pub retry: Vec<RetryItem>,
+}
+
+impl Conv {
+    pub fn relays(&self) -> Vec<String> {
+        match self.ledger.state() {
+            Some(s) if !s.relays.is_empty() => s.relays.clone(),
+            _ => self.rec.fallback_relays.clone(),
+        }
+    }
+
+    /// The relay that orders commits: the first in the community's list.
+    pub fn sequencer(&self) -> Option<String> {
+        self.relays().into_iter().next().map(|r| r.trim_end_matches('/').to_owned())
+    }
+
+    pub fn my_id(&self) -> MemberId {
+        self.persona.id()
+    }
+
+    pub fn name(&self) -> String {
+        let Some(s) = self.ledger.state() else { return "…".into() };
+        if s.is_dm {
+            let me = self.my_id();
+            let others: Vec<_> =
+                s.members.values().filter(|m| m.id != me).map(|m| m.display_name.clone()).collect();
+            if others.is_empty() { "Direct message".into() } else { others.join(", ") }
+        } else {
+            s.name.clone()
+        }
+    }
+
+    /// Mailboxes to watch: each routing secret over the retention window.
+    pub fn mailbox_periods(&self, now_ms: u64) -> Vec<(usize, u64)> {
+        let today = period_of(now_ms);
+        let floor = today.saturating_sub(14).max(self.rec.joined_period.saturating_sub(1));
+        let mut out = Vec::new();
+        for (i, (from, _)) in self.rec.routing.iter().enumerate() {
+            let until = self.rec.routing.get(i + 1).map(|(f, _)| *f + 1).unwrap_or(today + 1);
+            let start = (*from).max(floor);
+            for p in start..=until.min(today + 1) {
+                out.push((i, p));
+            }
+        }
+        out
+    }
+}
+
+/// A message as kept in the local (encrypted) store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: MessageId,
+    pub channel: ChannelId,
+    pub author: MemberId,
+    pub author_name: String,
+    pub lamport: u64,
+    pub ts: u64,
+    pub text: String,
+    pub reply_to: Option<MessageId>,
+    pub attachments: Vec<Attachment>,
+    pub edited: Option<u64>,
+    pub reactions: BTreeMap<String, Vec<MemberId>>,
+    pub retracted: bool,
+}

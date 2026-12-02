@@ -1,0 +1,514 @@
+// Voice/video calls: a WebRTC full mesh (up to MESH_LIMIT people) with SFrame
+// end-to-end encryption on every frame. Signaling travels inside the
+// community's MLS group (call_signal), so relays never see SDP or ICE.
+//
+// To avoid offer glare, for each pair the member with the smaller id offers.
+// Newcomers broadcast `join`; everyone already in the call answers with a
+// directed `heartbeat` so the newcomer learns who is there.
+
+import { app } from './state.svelte';
+import type { CallKey, CallSignal, CoreEvent } from './types';
+
+export const MESH_LIMIT = 6;
+const HEARTBEAT_MS = 5000;
+const PEER_TIMEOUT_MS = 16000;
+
+export interface Peer {
+	id: string;
+	name: string;
+	pc: RTCPeerConnection | null;
+	stream: MediaStream;
+	muted: boolean;
+	video: boolean;
+	screen: boolean;
+	speaking: boolean;
+	state: RTCPeerConnectionState | 'new';
+	lastSeen: number;
+	volume: number;
+	/** Inbound RTP stats (bytes, decoded video frames), refreshed every 2 s. */
+	rxAudio: number;
+	rxVideo: number;
+	framesDecoded: number;
+}
+
+type CallEv = Extract<CoreEvent, { type: 'call' }>;
+
+const supportsScript = typeof window !== 'undefined' && 'RTCRtpScriptTransform' in window;
+const supportsStreams = typeof window !== 'undefined' && 'createEncodedStreams' in (globalThis.RTCRtpSender?.prototype ?? {});
+export const e2eeSupported = supportsScript || supportsStreams;
+
+class CallController {
+	conv = $state<string | null>(null);
+	channel = $state<string | null>(null);
+	channelName = $state('');
+	peers = $state<Peer[]>([]);
+	local = $state.raw<MediaStream | null>(null);
+	muted = $state(false);
+	deafened = $state(false);
+	video = $state(false);
+	screen = $state(false);
+	speaking = $state(false);
+	epoch = $state(0);
+	connecting = $state(false);
+	/** Who is in which voice channel, learned from signals (for the sidebar). */
+	roster = $state<Record<string, { id: string; name: string; seen: number }[]>>({});
+	expanded = $state(false);
+	/** Frame counters from the SFrame worker, for the diagnostics readout. */
+	e2ee = $state({ encrypted: 0, decrypted: 0, failed: 0, noKey: 0 });
+
+	private worker: Worker | null = null;
+	private timers: ReturnType<typeof setInterval>[] = [];
+	private screenTrack: MediaStreamTrack | null = null;
+	private attached = new WeakSet<object>();
+	private audioCtx: AudioContext | null = null;
+	private pendingIce = new Map<string, RTCIceCandidateInit[]>();
+
+	get active() {
+		return this.conv !== null;
+	}
+
+	constructor() {
+		app.onCallEvent = (e) => this.onSignal(e);
+		app.onEpoch = (conv) => {
+			if (conv === this.conv) this.refreshKey();
+		};
+	}
+
+	inChannel(conv: string, channel: string) {
+		const now = Date.now();
+		const list = (this.roster[`${conv}:${channel}`] ?? []).filter((p) => now - p.seen < PEER_TIMEOUT_MS);
+		if (this.conv === conv && this.channel === channel && app.profile) {
+			const me = app.community?.myId ?? '';
+			if (!list.some((p) => p.id === me)) list.unshift({ id: me, name: app.community?.members.find((m) => m.id === me)?.name ?? app.profile.displayName, seen: now });
+		}
+		return list;
+	}
+
+	private see(conv: string, channel: string, id: string, name: string, gone = false) {
+		const k = `${conv}:${channel}`;
+		const cur = (this.roster[k] ?? []).filter((p) => p.id !== id);
+		this.roster = { ...this.roster, [k]: gone ? cur : [...cur, { id, name, seen: Date.now() }] };
+	}
+
+	// ---- lifecycle ----------------------------------------------------
+
+	async join(conv: string, channel: string, name: string, withVideo = false) {
+		if (this.conv === conv && this.channel === channel) return;
+		if (this.active) await this.leave();
+		if (!e2eeSupported) {
+			app.toast('error', 'This WebView cannot encrypt media frames end to end, so calls are disabled.');
+			return;
+		}
+		const occupants = this.inChannel(conv, channel).length;
+		if (occupants >= MESH_LIMIT) {
+			app.toast('warn', `Mesh calls are limited to ${MESH_LIMIT} people. The relay SFU for larger calls is not available yet.`);
+			return;
+		}
+		this.connecting = true;
+		try {
+			this.local = await navigator.mediaDevices.getUserMedia({
+				audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+				video: withVideo ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } : false
+			});
+		} catch (e) {
+			this.connecting = false;
+			app.toast('error', `Microphone/camera unavailable: ${e instanceof Error ? e.message : e}`);
+			return;
+		}
+		this.conv = conv;
+		this.channel = channel;
+		this.channelName = name;
+		this.video = withVideo;
+		this.muted = false;
+		this.screen = false;
+		this.worker = new Worker(new URL('./sframe.worker.ts', import.meta.url), { type: 'module' });
+		this.worker.onmessage = (ev) => {
+			const d = ev.data;
+			if (d?.type === 'stats') this.e2ee = { encrypted: d.encrypted, decrypted: d.decrypted, failed: d.failed, noKey: d.noKey };
+		};
+		this.e2ee = { encrypted: 0, decrypted: 0, failed: 0, noKey: 0 };
+		this.timers.push(setInterval(() => this.pollStats(), 2000));
+		await this.refreshKey();
+		this.watchSpeaking(this.local, () => app.community?.myId ?? '');
+		await this.signal(null, { type: 'join', video: withVideo });
+		this.timers.push(setInterval(() => this.tick(), HEARTBEAT_MS));
+		this.connecting = false;
+		const s = app.profile?.settings;
+		if (s?.anonymity === 'high' && s.iceServers.every((u) => !u.startsWith('turn'))) {
+			app.toast('warn', 'High anonymity uses relay-only ICE. Add a TURN server in Settings or peers cannot connect.');
+		} else if (s && s.iceServers.length === 0) {
+			app.toast('info', 'No STUN/TURN server configured: calls only connect between peers that can reach each other directly (e.g. the same network).');
+		}
+	}
+
+	async leave() {
+		if (!this.conv) return;
+		const conv = this.conv;
+		const channel = this.channel!;
+		this.signal(null, { type: 'leave' }).catch(() => {});
+		for (const t of this.timers) clearInterval(t);
+		this.timers = [];
+		for (const p of this.peers) p.pc?.close();
+		this.peers = [];
+		this.local?.getTracks().forEach((t) => t.stop());
+		this.screenTrack?.stop();
+		this.screenTrack = null;
+		this.local = null;
+		this.worker?.terminate();
+		this.worker = null;
+		this.audioCtx?.close().catch(() => {});
+		this.audioCtx = null;
+		this.see(conv, channel, app.community?.myId ?? '', '', true);
+		this.conv = null;
+		this.channel = null;
+		this.expanded = false;
+	}
+
+	private async refreshKey() {
+		if (!this.conv || !this.channel || !this.worker) return;
+		try {
+			const k = await app.call<CallKey>('call_key', { conv: this.conv, channel: this.channel });
+			this.epoch = k.epoch;
+			this.worker.postMessage({ type: 'key', epoch: k.epoch, key: k.key });
+		} catch (e) {
+			app.toast('error', `Call key: ${e}`);
+		}
+	}
+
+	private async pollStats() {
+		this.worker?.postMessage({ type: 'stats' });
+		let sent = 0;
+		for (const p of this.peers) {
+			if (!p.pc) continue;
+			try {
+				const r = await p.pc.getStats();
+				let a = 0,
+					v = 0,
+					f = 0;
+				r.forEach((s: any) => {
+					if (s.type === 'outbound-rtp') sent += s.packetsSent ?? 0;
+					if (s.type !== 'inbound-rtp') return;
+					if (s.kind === 'audio') a += s.bytesReceived ?? 0;
+					else {
+						v += s.bytesReceived ?? 0;
+						f += s.framesDecoded ?? 0;
+					}
+				});
+				p.rxAudio = a;
+				p.rxVideo = v;
+				p.framesDecoded = f;
+			} catch {
+				/* closed */
+			}
+		}
+		// Fail closed: packets are leaving but the SFrame worker has encrypted
+		// nothing, so the browser is bypassing the transform. Hang up.
+		if (sent > 200 && this.e2ee.encrypted === 0 && this.active) {
+			app.toast('error', 'Call ended: media was not being end-to-end encrypted.');
+			await this.leave();
+		}
+	}
+
+	private tick() {
+		this.signal(null, { type: 'heartbeat' }).catch(() => {});
+		const now = Date.now();
+		for (const p of this.peers) {
+			if (now - p.lastSeen > PEER_TIMEOUT_MS) this.dropPeer(p.id);
+		}
+	}
+
+	private signal(to: string | null, signal: CallSignal) {
+		return app.call('call_signal', { conv: this.conv, channel: this.channel, callId: this.channel, to, signal });
+	}
+
+	// ---- media controls ----------------------------------------------
+
+	toggleMute() {
+		this.muted = !this.muted;
+		this.local?.getAudioTracks().forEach((t) => (t.enabled = !this.muted));
+		this.broadcastState();
+	}
+
+	toggleDeafen() {
+		this.deafened = !this.deafened;
+		if (this.deafened && !this.muted) this.toggleMute();
+		document.querySelectorAll<HTMLMediaElement>('audio[data-peer]').forEach((a) => (a.muted = this.deafened));
+	}
+
+	async toggleVideo() {
+		if (!this.local) return;
+		if (this.video) {
+			this.local.getVideoTracks().forEach((t) => {
+				t.stop();
+				this.local!.removeTrack(t);
+			});
+			this.video = false;
+			if (!this.screen) await this.setVideoTrack(null);
+		} else {
+			try {
+				const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
+				const t = s.getVideoTracks()[0];
+				this.local.addTrack(t);
+				this.video = true;
+				if (!this.screen) await this.setVideoTrack(t);
+			} catch (e) {
+				app.toast('error', `Camera unavailable: ${e instanceof Error ? e.message : e}`);
+			}
+		}
+		this.local = new MediaStream(this.local.getTracks());
+		this.broadcastState();
+	}
+
+	async toggleScreen() {
+		if (this.screen) {
+			this.screenTrack?.stop();
+			this.screenTrack = null;
+			this.screen = false;
+			await this.setVideoTrack(this.local?.getVideoTracks()[0] ?? null);
+		} else {
+			try {
+				const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15 } }, audio: false });
+				const t = s.getVideoTracks()[0];
+				t.contentHint = 'detail';
+				t.onended = () => this.screen && this.toggleScreen();
+				this.screenTrack = t;
+				this.screen = true;
+				await this.setVideoTrack(t);
+			} catch {
+				return;
+			}
+		}
+		this.broadcastState();
+	}
+
+	get screenStream(): MediaStream | null {
+		return this.screenTrack ? new MediaStream([this.screenTrack]) : null;
+	}
+
+	setVolume(id: string, v: number) {
+		const p = this.peers.find((x) => x.id === id);
+		if (p) p.volume = v;
+	}
+
+	private async setVideoTrack(t: MediaStreamTrack | null) {
+		for (const p of this.peers) {
+			const tr = p.pc?.getTransceivers().find((x) => x.receiver.track.kind === 'video');
+			await tr?.sender.replaceTrack(t);
+		}
+	}
+
+	private broadcastState() {
+		if (!this.active) return;
+		this.signal(null, { type: 'state', muted: this.muted, video: this.video, screen: this.screen }).catch(() => {});
+	}
+
+	// ---- signaling ----------------------------------------------------
+
+	private onSignal(e: CallEv) {
+		const s = e.signal;
+		if (s.type === 'leave') this.see(e.conv, e.channel, e.from, e.fromName, true);
+		else this.see(e.conv, e.channel, e.from, e.fromName);
+		if (e.conv !== this.conv || e.channel !== this.channel) return;
+		const myId = app.community?.myId;
+		if (!myId || e.from === myId) return;
+
+		if (s.type === 'leave') {
+			this.dropPeer(e.from);
+			return;
+		}
+		let p = this.peers.find((x) => x.id === e.from);
+		if (!p) {
+			if (this.peers.length + 1 >= MESH_LIMIT) return;
+			p = this.addPeer(e.from, e.fromName);
+			// Let a newcomer know we're here; they may need to offer to us.
+			if (s.type === 'join') this.signal(e.from, { type: 'state', muted: this.muted, video: this.video, screen: this.screen }).catch(() => {});
+			if (myId < e.from) this.offer(p).catch((err) => console.warn('offer', err));
+		}
+		p.lastSeen = Date.now();
+		switch (s.type) {
+			case 'state':
+				p.muted = s.muted;
+				p.video = s.video;
+				p.screen = s.screen;
+				break;
+			case 'join':
+				p.video = s.video;
+				break;
+			case 'offer':
+				this.answer(p, s.sdp).catch((err) => console.warn('answer', err));
+				break;
+			case 'answer':
+				p.pc
+					?.setRemoteDescription({ type: 'answer', sdp: s.sdp })
+					.then(() => this.flushIce(p!))
+					.catch((err) => console.warn('setRemote', err));
+				break;
+			case 'ice': {
+				const c = JSON.parse(s.candidate) as RTCIceCandidateInit;
+				if (p.pc?.remoteDescription) p.pc.addIceCandidate(c).catch(() => {});
+				else this.pendingIce.set(p.id, [...(this.pendingIce.get(p.id) ?? []), c]);
+				break;
+			}
+		}
+	}
+
+	private flushIce(p: Peer) {
+		const list = this.pendingIce.get(p.id) ?? [];
+		this.pendingIce.delete(p.id);
+		for (const c of list) p.pc?.addIceCandidate(c).catch(() => {});
+	}
+
+	private addPeer(id: string, name: string): Peer {
+		const p: Peer = $state({
+			id,
+			name,
+			pc: null,
+			stream: new MediaStream(),
+			muted: false,
+			video: false,
+			screen: false,
+			speaking: false,
+			state: 'new',
+			lastSeen: Date.now(),
+			volume: 1,
+			rxAudio: 0,
+			rxVideo: 0,
+			framesDecoded: 0
+		});
+		this.peers = [...this.peers, p];
+		return p;
+	}
+
+	private dropPeer(id: string) {
+		const p = this.peers.find((x) => x.id === id);
+		p?.pc?.close();
+		this.peers = this.peers.filter((x) => x.id !== id);
+		this.pendingIce.delete(id);
+	}
+
+	private makePc(p: Peer): RTCPeerConnection {
+		const s = app.profile?.settings;
+		const high = s?.anonymity === 'high';
+		const iceServers = (s?.iceServers ?? []).map((u) => {
+			// turn:user:pass@host:port
+			const m = /^(turns?):([^:@]+):([^@]+)@(.+)$/.exec(u);
+			return m ? { urls: `${m[1]}:${m[4]}`, username: m[2], credential: m[3] } : { urls: u };
+		});
+		const cfg: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
+			iceServers,
+			iceTransportPolicy: high ? 'relay' : 'all',
+			bundlePolicy: 'max-bundle'
+		};
+		if (!supportsScript) cfg.encodedInsertableStreams = true;
+		const pc = new RTCPeerConnection(cfg);
+		pc.onicecandidate = (ev) => {
+			if (ev.candidate) this.signal(p.id, { type: 'ice', candidate: JSON.stringify(ev.candidate.toJSON()) }).catch(() => {});
+		};
+		pc.onconnectionstatechange = () => {
+			p.state = pc.connectionState;
+			if (pc.connectionState === 'failed') pc.restartIce();
+		};
+		pc.ontrack = (ev) => {
+			this.attach(ev.transceiver, p.id);
+			const tracks = p.stream.getTracks().filter((t) => t.kind !== ev.track.kind);
+			p.stream = new MediaStream([...tracks, ev.track]);
+			if (ev.track.kind === 'audio') this.watchSpeaking(p.stream, () => p.id);
+		};
+		p.pc = pc;
+		return pc;
+	}
+
+	/** Install SFrame transforms on a transceiver's sender and receiver. */
+	private attach(t: RTCRtpTransceiver, peerId: string) {
+		if (!this.worker || this.attached.has(t)) return;
+		this.attached.add(t);
+		const kind = (t.receiver.track?.kind ?? 'audio') as 'audio' | 'video';
+		const myId = app.community?.myId ?? '';
+		const send = { dir: 'send', sender: myId, kind };
+		const recv = { dir: 'recv', sender: peerId, kind };
+		if (supportsScript) {
+			const T = (window as any).RTCRtpScriptTransform;
+			(t.sender as any).transform = new T(this.worker, send);
+			(t.receiver as any).transform = new T(this.worker, recv);
+		} else {
+			const s = (t.sender as any).createEncodedStreams();
+			this.worker.postMessage({ type: 'stream', options: send, readable: s.readable, writable: s.writable }, [s.readable, s.writable]);
+			const r = (t.receiver as any).createEncodedStreams();
+			this.worker.postMessage({ type: 'stream', options: recv, readable: r.readable, writable: r.writable }, [r.readable, r.writable]);
+		}
+	}
+
+	private preferVp8(t: RTCRtpTransceiver) {
+		const caps = RTCRtpReceiver.getCapabilities?.('video');
+		if (!caps || !t.setCodecPreferences) return;
+		const vp8 = caps.codecs.filter((c) => /vp8/i.test(c.mimeType));
+		const rest = caps.codecs.filter((c) => /rtx|red|ulpfec/i.test(c.mimeType));
+		if (vp8.length) t.setCodecPreferences([...vp8, ...rest]);
+	}
+
+	private async offer(p: Peer) {
+		const pc = this.makePc(p);
+		const audio = this.local?.getAudioTracks()[0] ?? null;
+		const video = this.screenTrack ?? this.local?.getVideoTracks()[0] ?? null;
+		const ta = pc.addTransceiver(audio ?? 'audio', { direction: 'sendrecv', streams: this.local ? [this.local] : [] });
+		const tv = pc.addTransceiver(video ?? 'video', { direction: 'sendrecv' });
+		// Transforms must be installed before any replaceTrack(): in Chromium /
+		// WebView2 a replaceTrack(null) on an untransformed sender silently
+		// disables every encoded transform later set on the connection, so
+		// media would flow unencrypted (and the peer would reject it).
+		this.attach(ta, p.id);
+		this.attach(tv, p.id);
+		this.preferVp8(tv);
+		const o = await pc.createOffer();
+		await pc.setLocalDescription(o);
+		await this.signal(p.id, { type: 'offer', sdp: pc.localDescription!.sdp });
+	}
+
+	private async answer(p: Peer, sdp: string) {
+		const pc = p.pc ?? this.makePc(p);
+		await pc.setRemoteDescription({ type: 'offer', sdp });
+		for (const t of pc.getTransceivers()) {
+			this.attach(t, p.id); // before replaceTrack (see offer); usually already done in ontrack
+			t.direction = 'sendrecv';
+			if (t.receiver.track.kind === 'audio') await t.sender.replaceTrack(this.local?.getAudioTracks()[0] ?? null);
+			else {
+				await t.sender.replaceTrack(this.screenTrack ?? this.local?.getVideoTracks()[0] ?? null);
+				this.preferVp8(t);
+			}
+		}
+		this.flushIce(p);
+		const a = await pc.createAnswer();
+		await pc.setLocalDescription(a);
+		await this.signal(p.id, { type: 'answer', sdp: pc.localDescription!.sdp });
+	}
+
+	// ---- voice activity ----------------------------------------------
+
+	private watchSpeaking(stream: MediaStream, who: () => string) {
+		if (!stream.getAudioTracks().length) return;
+		this.audioCtx ??= new AudioContext();
+		const ctx = this.audioCtx;
+		const src = ctx.createMediaStreamSource(stream);
+		const an = ctx.createAnalyser();
+		an.fftSize = 512;
+		src.connect(an);
+		const buf = new Uint8Array(an.fftSize);
+		const loop = setInterval(() => {
+			if (!this.active) return clearInterval(loop);
+			an.getByteTimeDomainData(buf);
+			let sum = 0;
+			for (const v of buf) sum += (v - 128) ** 2;
+			const rms = Math.sqrt(sum / buf.length);
+			const on = rms > 6;
+			const id = who();
+			if (id === app.community?.myId) this.speaking = on && !this.muted;
+			else {
+				const p = this.peers.find((x) => x.id === id);
+				if (p && p.speaking !== on) p.speaking = on;
+			}
+		}, 120);
+		this.timers.push(loop);
+	}
+}
+
+export const call = new CallController();

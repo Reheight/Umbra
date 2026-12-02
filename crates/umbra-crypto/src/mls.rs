@@ -1,0 +1,481 @@
+//! MLS (RFC 9420) group messaging with the PQ-hybrid ciphersuite
+//! `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`.
+//!
+//! The group key schedule (confidentiality, forward secrecy and
+//! post-compromise security) uses X-Wing, so it resists harvest-now /
+//! decrypt-later attacks. MLS leaf signatures are Ed25519, as the
+//! ciphersuite requires. Each leaf credential carries a **hybrid
+//! (Ed25519 + ML-DSA-65) binding** of that Ed25519 key to the member's Umbra
+//! identity, and every client checks it.
+//!
+//! All handshake and application messages use `PURE_CIPHERTEXT` wire format,
+//! so relays can't see who joined or left.
+
+use std::collections::HashMap;
+
+use openmls::prelude::{tls_codec::Deserialize as _, *};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_memory_storage::MemoryStorage;
+use openmls_traits::{OpenMlsProvider, types::SignatureScheme};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CryptoError,
+    identity::Persona,
+    sig::{HybridSignature, HybridVerifyingKey},
+};
+
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const BINDING_CTX: &[u8] = b"mls-leaf-binding";
+
+pub use openmls::group::MlsGroup;
+
+fn mls_err(e: impl std::fmt::Debug) -> CryptoError {
+    CryptoError::Mls(format!("{e:?}"))
+}
+
+/// OpenMLS provider: libcrux crypto plus an in-memory store that we snapshot,
+/// encrypt and persist through `umbra-store`.
+pub struct UmbraMlsProvider {
+    crypto: CryptoProvider,
+    storage: MemoryStorage,
+}
+
+impl Default for UmbraMlsProvider {
+    fn default() -> Self {
+        Self { crypto: CryptoProvider::new().expect("libcrux init"), storage: MemoryStorage::default() }
+    }
+}
+
+impl OpenMlsProvider for UmbraMlsProvider {
+    type CryptoProvider = CryptoProvider;
+    type RandProvider = CryptoProvider;
+    type StorageProvider = MemoryStorage;
+    fn storage(&self) -> &MemoryStorage {
+        &self.storage
+    }
+    fn crypto(&self) -> &CryptoProvider {
+        &self.crypto
+    }
+    fn rand(&self) -> &CryptoProvider {
+        &self.crypto
+    }
+}
+
+impl UmbraMlsProvider {
+    /// Serialize all MLS state (to be encrypted at rest by the caller).
+    pub fn snapshot(&self) -> Vec<u8> {
+        let map = self.storage.values.read().expect("lock");
+        let mut entries: Vec<(&Vec<u8>, &Vec<u8>)> = map.iter().collect();
+        entries.sort();
+        postcard::to_stdvec(&entries).expect("serializable")
+    }
+
+    pub fn restore(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = postcard::from_bytes(bytes)?;
+        let p = Self::default();
+        *p.storage.values.write().expect("lock") = entries.into_iter().collect::<HashMap<_, _>>();
+        Ok(p)
+    }
+}
+
+/// What a leaf credential carries: the member's hybrid identity key and a
+/// hybrid signature binding it to the MLS leaf signature key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeafBinding {
+    pub vk: HybridVerifyingKey,
+    #[serde(with = "serde_bytes")]
+    pub mls_sig_pk: Vec<u8>,
+    pub sig: HybridSignature,
+}
+
+impl LeafBinding {
+    pub fn member_id(&self) -> [u8; 32] {
+        self.vk.id()
+    }
+
+    fn from_credential(c: &Credential) -> Result<Self, CryptoError> {
+        let basic = BasicCredential::try_from(c.clone()).map_err(mls_err)?;
+        let b: LeafBinding = postcard::from_bytes(basic.identity())?;
+        b.vk.verify(BINDING_CTX, &b.mls_sig_pk, &b.sig)?;
+        Ok(b)
+    }
+
+    /// Verify that this binding is valid **and** that it matches the leaf's
+    /// actual signature key.
+    fn check_leaf(c: &Credential, leaf_sig_pk: &[u8]) -> Result<Self, CryptoError> {
+        let b = Self::from_credential(c)?;
+        if b.mls_sig_pk != leaf_sig_pk {
+            return Err(CryptoError::BadSignature);
+        }
+        Ok(b)
+    }
+}
+
+/// A persona's MLS signing material.
+pub struct MlsIdentity {
+    pub signer: SignatureKeyPair,
+    pub credential: CredentialWithKey,
+    pub member_id: [u8; 32],
+}
+
+impl MlsIdentity {
+    pub fn for_persona(persona: &Persona) -> Self {
+        let seed = persona.mls_seed();
+        let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk = ed.verifying_key().to_bytes().to_vec();
+        let signer = SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), pk.clone());
+        let binding = LeafBinding {
+            vk: persona.sig.verifying_key().clone(),
+            sig: persona.sig.sign(BINDING_CTX, &pk),
+            mls_sig_pk: pk.clone(),
+        };
+        let cred = BasicCredential::new(postcard::to_stdvec(&binding).expect("serializable"));
+        Self {
+            signer,
+            credential: CredentialWithKey { credential: cred.into(), signature_key: pk.into() },
+            member_id: persona.id(),
+        }
+    }
+}
+
+fn create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(8)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(64, 2000))
+        .build()
+}
+
+fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(8)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(64, 2000))
+        .build()
+}
+
+/// Something that happened in a group as a result of an incoming message.
+#[derive(Debug)]
+pub enum Incoming {
+    Application { sender: [u8; 32], data: Vec<u8> },
+    /// A commit was merged; the epoch advanced.
+    Commit { added: Vec<[u8; 32]>, removed: Vec<[u8; 32]>, epoch: u64, we_were_removed: bool, own: bool },
+    /// A proposal was stored for a later commit.
+    Proposal,
+    /// A message we sent, echoed back to us. Skip it.
+    Own,
+}
+
+pub struct CommitOut {
+    pub commit: Vec<u8>,
+    pub welcome: Option<Vec<u8>>,
+}
+
+/// Thin, typed façade over OpenMLS.
+pub struct Mls {
+    pub provider: UmbraMlsProvider,
+}
+
+impl Mls {
+    pub fn new(provider: UmbraMlsProvider) -> Self {
+        Self { provider }
+    }
+
+    pub fn key_package(&self, id: &MlsIdentity) -> Result<Vec<u8>, CryptoError> {
+        let kp = KeyPackage::builder()
+            .build(CIPHERSUITE, &self.provider, &id.signer, id.credential.clone())
+            .map_err(mls_err)?;
+        MlsMessageOut::from(kp.key_package().clone()).to_bytes().map_err(mls_err)
+    }
+
+    pub fn create_group(&self, id: &MlsIdentity, group_id: &[u8]) -> Result<MlsGroup, CryptoError> {
+        MlsGroup::new_with_group_id(
+            &self.provider,
+            &id.signer,
+            &create_config(),
+            GroupId::from_slice(group_id),
+            id.credential.clone(),
+        )
+        .map_err(mls_err)
+    }
+
+    pub fn load_group(&self, group_id: &[u8]) -> Result<Option<MlsGroup>, CryptoError> {
+        MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id)).map_err(mls_err)
+    }
+
+    /// Drop all local state for a group (e.g. after we were removed), so a
+    /// later Welcome for the same group id can be processed.
+    pub fn delete_group(&self, group_id: &[u8]) -> Result<(), CryptoError> {
+        if let Some(mut g) = self.load_group(group_id)? {
+            g.delete(self.provider.storage()).map_err(mls_err)?;
+        }
+        Ok(())
+    }
+
+    /// Validate a serialized key package, returning the joiner's identity.
+    pub fn parse_key_package(&self, bytes: &[u8]) -> Result<(KeyPackage, LeafBinding), CryptoError> {
+        let msg = MlsMessageIn::tls_deserialize_exact(bytes).map_err(mls_err)?;
+        let kpi = match msg.extract() {
+            MlsMessageBodyIn::KeyPackage(k) => k,
+            _ => return Err(CryptoError::Mls("not a key package".into())),
+        };
+        let kp = kpi.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(mls_err)?;
+        let leaf = kp.leaf_node();
+        let b = LeafBinding::check_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
+        Ok((kp, b))
+    }
+
+    /// Create (but do not merge) a commit adding members. Merge it with
+    /// [`Mls::merge_pending`] once the ordering relay confirms it.
+    pub fn add_members(
+        &self,
+        group: &mut MlsGroup,
+        id: &MlsIdentity,
+        key_packages: &[KeyPackage],
+    ) -> Result<CommitOut, CryptoError> {
+        let (commit, welcome, _) = group.add_members(&self.provider, &id.signer, key_packages).map_err(mls_err)?;
+        Ok(CommitOut {
+            commit: commit.to_bytes().map_err(mls_err)?,
+            welcome: Some(welcome.to_bytes().map_err(mls_err)?),
+        })
+    }
+
+    pub fn remove_members(
+        &self,
+        group: &mut MlsGroup,
+        id: &MlsIdentity,
+        member_ids: &[[u8; 32]],
+    ) -> Result<CommitOut, CryptoError> {
+        let leaves: Vec<LeafNodeIndex> = group
+            .members()
+            .filter(|m| {
+                LeafBinding::from_credential(&m.credential)
+                    .map(|b| member_ids.contains(&b.member_id()))
+                    .unwrap_or(false)
+            })
+            .map(|m| m.index)
+            .collect();
+        if leaves.is_empty() {
+            return Err(CryptoError::Mls("no such member".into()));
+        }
+        let (commit, welcome, _) = group.remove_members(&self.provider, &id.signer, &leaves).map_err(mls_err)?;
+        Ok(CommitOut {
+            commit: commit.to_bytes().map_err(mls_err)?,
+            welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls_err)?,
+        })
+    }
+
+    /// Key rotation for post-compromise security.
+    pub fn self_update(&self, group: &mut MlsGroup, id: &MlsIdentity) -> Result<CommitOut, CryptoError> {
+        let bundle = group
+            .self_update(&self.provider, &id.signer, LeafNodeParameters::default())
+            .map_err(mls_err)?;
+        Ok(CommitOut { commit: bundle.commit().to_bytes().map_err(mls_err)?, welcome: None })
+    }
+
+    pub fn merge_pending(&self, group: &mut MlsGroup) -> Result<(), CryptoError> {
+        group.merge_pending_commit(&self.provider).map_err(mls_err)
+    }
+
+    /// Merge our own pending commit once the ordering relay has echoed it back
+    /// (recognized by its exact bytes), reporting membership changes.
+    pub fn merge_own_commit(&self, group: &mut MlsGroup) -> Result<Incoming, CryptoError> {
+        let before = self.member_ids(group);
+        group.merge_pending_commit(&self.provider).map_err(mls_err)?;
+        let after = self.member_ids(group);
+        Ok(Incoming::Commit {
+            added: after.iter().filter(|m| !before.contains(m)).copied().collect(),
+            removed: before.iter().filter(|m| !after.contains(m)).copied().collect(),
+            epoch: group.epoch().as_u64(),
+            we_were_removed: false,
+            own: true,
+        })
+    }
+
+    pub fn clear_pending(&self, group: &mut MlsGroup) -> Result<(), CryptoError> {
+        group.clear_pending_commit(self.provider.storage()).map_err(mls_err)
+    }
+
+    pub fn join(&self, welcome: &[u8]) -> Result<MlsGroup, CryptoError> {
+        let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(mls_err)?;
+        let w = match msg.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(CryptoError::Mls("not a welcome".into())),
+        };
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None).map_err(mls_err)?;
+        let group = staged.into_group(&self.provider).map_err(mls_err)?;
+        // Verify every member's identity binding before trusting the group.
+        for m in group.members() {
+            LeafBinding::check_leaf(&m.credential, m.signature_key.as_slice())?;
+        }
+        Ok(group)
+    }
+
+    pub fn encrypt(&self, group: &mut MlsGroup, id: &MlsIdentity, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        group.create_message(&self.provider, &id.signer, data).map_err(mls_err)?.to_bytes().map_err(mls_err)
+    }
+
+    /// Process an incoming handshake or application message. Commits are merged
+    /// immediately, and membership changes are reported as member IDs.
+    pub fn process(&self, group: &mut MlsGroup, bytes: &[u8]) -> Result<Incoming, CryptoError> {
+        let msg = MlsMessageIn::tls_deserialize_exact(bytes).map_err(mls_err)?;
+        let pm = msg.try_into_protocol_message().map_err(mls_err)?;
+        let processed = group.process_message(&self.provider, pm).map_err(mls_err)?;
+        let sender_cred = processed.credential().clone();
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => {
+                let b = LeafBinding::from_credential(&sender_cred)?;
+                Ok(Incoming::Application { sender: b.member_id(), data: app.into_bytes() })
+            }
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                let before = self.member_ids(group);
+                for add in staged.add_proposals() {
+                    let leaf = add.add_proposal().key_package().leaf_node();
+                    LeafBinding::check_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
+                }
+                group.merge_staged_commit(&self.provider, *staged).map_err(mls_err)?;
+                let after = self.member_ids(group);
+                Ok(Incoming::Commit {
+                    added: after.iter().filter(|m| !before.contains(m)).copied().collect(),
+                    removed: before.iter().filter(|m| !after.contains(m)).copied().collect(),
+                    epoch: group.epoch().as_u64(),
+                    we_were_removed: !group.is_active(),
+                    own: false,
+                })
+            }
+            ProcessedMessageContent::ProposalMessage(p) => {
+                group.store_pending_proposal(self.provider.storage(), *p).map_err(mls_err)?;
+                Ok(Incoming::Proposal)
+            }
+            ProcessedMessageContent::ExternalJoinProposalMessage(_) => Ok(Incoming::Proposal),
+            // Our own commit, echoed back by the ordering relay: it won the
+            // race for this epoch, so merge it now.
+            ProcessedMessageContent::OwnPendingCommit => {
+                let before = self.member_ids(group);
+                group.merge_pending_commit(&self.provider).map_err(mls_err)?;
+                let after = self.member_ids(group);
+                Ok(Incoming::Commit {
+                    added: after.iter().filter(|m| !before.contains(m)).copied().collect(),
+                    removed: before.iter().filter(|m| !after.contains(m)).copied().collect(),
+                    epoch: group.epoch().as_u64(),
+                    we_were_removed: false,
+                    own: true,
+                })
+            }
+            ProcessedMessageContent::OwnPrivateMessage => Ok(Incoming::Own),
+        }
+    }
+
+    pub fn has_pending_commit(&self, group: &MlsGroup) -> bool {
+        group.pending_commit().is_some()
+    }
+
+    pub fn epoch(&self, group: &MlsGroup) -> u64 {
+        group.epoch().as_u64()
+    }
+
+    pub fn member_ids(&self, group: &MlsGroup) -> Vec<[u8; 32]> {
+        group
+            .members()
+            .filter_map(|m| LeafBinding::from_credential(&m.credential).ok().map(|b| b.member_id()))
+            .collect()
+    }
+
+    pub fn member_bindings(&self, group: &MlsGroup) -> Vec<LeafBinding> {
+        group.members().filter_map(|m| LeafBinding::from_credential(&m.credential).ok()).collect()
+    }
+
+    /// MLS exporter: derive secrets bound to the current epoch.
+    pub fn export(&self, group: &MlsGroup, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+        group
+            .export_secret(self.provider.crypto(), label, context, len)
+            .map(|s| s.as_slice().to_vec())
+            .map_err(mls_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::RootSecret;
+
+    struct Client {
+        mls: Mls,
+        id: MlsIdentity,
+    }
+
+    fn client() -> Client {
+        let p = RootSecret::generate().home_persona();
+        Client { mls: Mls::new(UmbraMlsProvider::default()), id: MlsIdentity::for_persona(&p) }
+    }
+
+    #[test]
+    fn group_lifecycle_add_message_remove() {
+        let a = client();
+        let b = client();
+        let c = client();
+        let mut ga = a.mls.create_group(&a.id, b"group-1").unwrap();
+
+        // a adds b and c
+        let kps: Vec<_> = [&b, &c]
+            .iter()
+            .map(|x| a.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0)
+            .collect();
+        let out = a.mls.add_members(&mut ga, &a.id, &kps).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        let mut gb = b.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        let mut gc = c.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        assert_eq!(b.mls.member_ids(&gb).len(), 3);
+
+        // b sends; a and c decrypt and see b's PQ identity
+        let ct = b.mls.encrypt(&mut gb, &b.id, b"hi all").unwrap();
+        for (cl, g) in [(&a, &mut ga), (&c, &mut gc)] {
+            match cl.mls.process(g, &ct).unwrap() {
+                Incoming::Application { sender, data } => {
+                    assert_eq!(sender, b.id.member_id);
+                    assert_eq!(data, b"hi all");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // a removes c
+        let out = a.mls.remove_members(&mut ga, &a.id, &[c.id.member_id]).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        match b.mls.process(&mut gb, &out.commit).unwrap() {
+            Incoming::Commit { removed, .. } => assert_eq!(removed, vec![c.id.member_id]),
+            other => panic!("unexpected {other:?}"),
+        }
+        match c.mls.process(&mut gc, &out.commit).unwrap() {
+            Incoming::Commit { we_were_removed, .. } => assert!(we_were_removed),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // c can no longer read new messages
+        let ct = a.mls.encrypt(&mut ga, &a.id, b"secret").unwrap();
+        assert!(c.mls.process(&mut gc, &ct).is_err());
+        assert!(matches!(b.mls.process(&mut gb, &ct).unwrap(), Incoming::Application { .. }));
+
+        // exporter secrets agree between members
+        assert_eq!(
+            a.mls.export(&ga, "umbra-sframe", b"chan", 32).unwrap(),
+            b.mls.export(&gb, "umbra-sframe", b"chan", 32).unwrap()
+        );
+    }
+
+    #[test]
+    fn snapshot_restore() {
+        let a = client();
+        let mut g = a.mls.create_group(&a.id, b"g").unwrap();
+        let _ = a.mls.encrypt(&mut g, &a.id, b"x").unwrap();
+        let snap = a.mls.provider.snapshot();
+        let restored = Mls::new(UmbraMlsProvider::restore(&snap).unwrap());
+        let g2 = restored.load_group(b"g").unwrap().expect("group persisted");
+        assert_eq!(g2.epoch(), g.epoch());
+    }
+}
