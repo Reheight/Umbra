@@ -177,7 +177,7 @@
 			<div class="grid size-11 place-items-center rounded-[14px] bg-bg-3"><Logo size={30} /></div>
 			<div>
 				<h1 class="text-xl font-bold tracking-tight">Umbra</h1>
-				<p class="text-sm text-muted">Anonymous · post-quantum · self-governed</p>
+				<p class="text-sm text-muted">Anonymous · post-quantum · yours</p>
 			</div>
 		</div>
 

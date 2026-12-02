@@ -27,5 +27,5 @@ base64.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 igd-next = { version = "0.18.0", features = ["aio_tokio"] }
-umbra-relay = { version = "0.2.0", path = "../../../crates/umbra-relay" }
-umbra-net = { version = "0.2.0", path = "../../../crates/umbra-net" }
+umbra-relay = { path = "../../../crates/umbra-relay" }
+umbra-net = { path = "../../../crates/umbra-net" }

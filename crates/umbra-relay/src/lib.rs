@@ -5,7 +5,8 @@
 //! user IDs, no contact graph and no keys. Blobs expire after a TTL. Spam
 //! control is proof-of-work per write.
 //!
-//! Anyone can run one. Communities choose their relays by governance vote, and
+//! Anyone can run one, including from the desktop app. Communities list their
+//! relays in their ledger (Manage community), and
 //! clients write to several relays, so no single relay is essential. The
 //! operator gets a takedown endpoint (by envelope ID, given to them by a
 //! reporting member) to meet their own legal duties without being able to read
