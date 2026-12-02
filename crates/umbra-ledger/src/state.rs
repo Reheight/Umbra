@@ -5,19 +5,32 @@ use thiserror::Error;
 use umbra_crypto::sig::HybridVerifyingKey;
 
 use crate::{
-    Action, ChannelId, ChannelKind, EVERYONE_ROLE, FOUNDER_ROLE, GovModel, Impact, MemberId, MessageId, OpHash,
-    OpKind, Perms, RoleId, SignedOp, VoteChoice,
+    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, MAX_ICON, MemberId, MessageId, OpHash, OpKind, Perms,
+    RoleId, Scope, SignedOp, Target,
 };
+
+/// Most pinned messages per channel.
+pub const MAX_PINS: usize = 50;
+/// Longest slowmode, in seconds (6 hours).
+pub const MAX_SLOWMODE: u32 = 21_600;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Member {
     pub id: MemberId,
     pub vk: HybridVerifyingKey,
     pub display_name: String,
+    /// Community-specific name set by the member or a moderator.
+    pub nick: Option<String>,
     pub roles: BTreeSet<RoleId>,
     pub joined_ts: u64,
     pub timeout_until: u64,
-    pub delegate: Option<MemberId>,
+}
+
+impl Member {
+    /// The name shown in this community.
+    pub fn shown_name(&self) -> &str {
+        self.nick.as_deref().unwrap_or(&self.display_name)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,7 +39,27 @@ pub struct Role {
     pub name: String,
     pub color: u32,
     pub perms: Perms,
+    /// 0 is @everyone; higher outranks lower.
     pub position: u32,
+    /// Shown as its own group in the member list.
+    pub hoist: bool,
+    pub mentionable: bool,
+    /// An emoji shown next to members' names.
+    pub icon: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overwrite {
+    pub allow: Perms,
+    pub deny: Perms,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Category {
+    pub id: CategoryId,
+    pub name: String,
+    pub position: u32,
+    pub overwrites: BTreeMap<Target, Overwrite>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,8 +68,14 @@ pub struct Channel {
     pub name: String,
     pub kind: ChannelKind,
     pub topic: String,
-    pub category: String,
+    pub category: Option<CategoryId>,
+    /// Position among the channels of the same category.
     pub position: u32,
+    /// Uses its category's overwrites instead of its own.
+    pub synced: bool,
+    pub overwrites: BTreeMap<Target, Overwrite>,
+    pub slowmode_secs: u32,
+    pub pins: Vec<MessageId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,33 +89,11 @@ pub struct Invite {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Proposal {
-    pub hash: OpHash,
-    pub author: MemberId,
-    pub action: Action,
-    pub rationale: String,
-    pub created_ts: u64,
-    pub expires_ts: u64,
-    pub votes: BTreeMap<MemberId, VoteChoice>,
-    pub enacted: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModLogEntry {
     pub op: OpHash,
     pub ts: u64,
     pub actor: MemberId,
     pub action: Action,
-    pub via_proposal: Option<OpHash>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Tally {
-    pub yes: u64,
-    pub no: u64,
-    pub abstain: u64,
-    pub eligible: u64,
-    pub passes: bool,
 }
 
 /// Side effects the application layer must carry out (such as MLS membership changes).
@@ -88,7 +105,9 @@ pub enum Effect {
     MemberRemoved(MemberId),
     MessageDeleted(ChannelId, MessageId),
     MessageRestored(ChannelId, MessageId),
-    ProposalEnacted(OpHash),
+    /// Who may view some channel may have changed (roles, overwrites,
+    /// channels or categories). Private channel groups must be reconciled.
+    AccessChanged,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -97,8 +116,8 @@ pub enum Reject {
     NotMember,
     #[error("missing permission {0:?}")]
     MissingPerm(Perms),
-    #[error("governance model requires a passed proposal for this action")]
-    NeedsProposal,
+    #[error("community voting was removed")]
+    VotingRemoved,
     #[error("author is timed out")]
     TimedOut,
     #[error("target not found")]
@@ -109,10 +128,8 @@ pub enum Reject {
     Banned,
     #[error("invite invalid, expired or exhausted")]
     BadInvite,
-    #[error("proposal expired")]
-    Expired,
-    #[error("proposal has not passed")]
-    NotPassed,
+    #[error("only the owner can do that")]
+    NotOwner,
     #[error("already done")]
     Duplicate,
     #[error("unexpected genesis")]
@@ -125,21 +142,22 @@ pub enum Reject {
 pub struct State {
     pub id: [u8; 32],
     pub name: String,
-    pub model: GovModel,
     pub rules: String,
-    pub founder: MemberId,
+    /// Holds every permission, outranks everyone and cannot be removed.
+    pub owner: MemberId,
     pub members: BTreeMap<MemberId, Member>,
     pub banned: BTreeMap<MemberId, String>,
     /// Members who left or were kicked (they may rejoin with a new invite).
     pub departed: BTreeSet<MemberId>,
     pub roles: BTreeMap<RoleId, Role>,
+    pub categories: BTreeMap<CategoryId, Category>,
     pub channels: BTreeMap<ChannelId, Channel>,
     pub invites: BTreeMap<[u8; 16], Invite>,
-    pub proposals: BTreeMap<OpHash, Proposal>,
     pub deleted_messages: BTreeSet<(ChannelId, MessageId)>,
     pub relays: Vec<String>,
     pub is_dm: bool,
     pub blocklists: Vec<String>,
+    pub icon: Vec<u8>,
     pub mod_log: Vec<ModLogEntry>,
     pub op_count: u64,
 }
@@ -150,80 +168,95 @@ pub fn derived_id(community: &[u8; 32], label: &str) -> [u8; 16] {
     h[..16].try_into().expect("16 bytes")
 }
 
+fn apply_ow(p: &mut Perms, o: Overwrite) {
+    *p = p.difference(o.deny).union(o.allow);
+}
+
 impl State {
     pub fn genesis(op: &SignedOp) -> Result<Self, Reject> {
-        let OpKind::Genesis { name, model, founder_name, relays, is_dm } = &op.op.kind else {
+        let OpKind::Genesis { name, founder_name, relays, is_dm, .. } = &op.op.kind else {
             return Err(Reject::Genesis);
         };
         if !op.op.parents.is_empty() || op.op.lamport != 0 {
             return Err(Reject::Genesis);
         }
         let id = op.op.community;
-        let founder = op.author_id();
+        let owner = op.author_id();
         let mut roles = BTreeMap::new();
         roles.insert(
             EVERYONE_ROLE,
-            Role { id: EVERYONE_ROLE, name: "everyone".into(), color: 0x99aab5, perms: Perms::default_everyone(), position: 0 },
-        );
-        roles.insert(
-            FOUNDER_ROLE,
             Role {
-                id: FOUNDER_ROLE,
-                name: "Founder".into(),
-                color: 0xf0b232,
-                perms: Perms::ADMIN | Perms::COUNCIL,
-                position: u32::MAX,
+                id: EVERYONE_ROLE,
+                name: "everyone".into(),
+                color: 0x99aab5,
+                perms: Perms::default_everyone(),
+                position: 0,
+                hoist: false,
+                mentionable: false,
+                icon: String::new(),
             },
         );
+        let mut categories = BTreeMap::new();
         let mut channels = BTreeMap::new();
-        for (i, (label, kind)) in
-            [("general", ChannelKind::Text), ("governance", ChannelKind::Text), ("Lounge", ChannelKind::Voice)]
-                .into_iter()
-                .enumerate()
+        for (pos, (cat_label, cat_name, ch_label, kind)) in [
+            ("category:text", "Text Channels", "general", ChannelKind::Text),
+            ("category:voice", "Voice Channels", "Lounge", ChannelKind::Voice),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let cid = derived_id(&id, label);
+            let cat = derived_id(&id, cat_label);
+            categories.insert(
+                cat,
+                Category { id: cat, name: cat_name.into(), position: pos as u32, overwrites: BTreeMap::new() },
+            );
+            let cid = derived_id(&id, ch_label);
             channels.insert(
                 cid,
                 Channel {
                     id: cid,
-                    name: label.into(),
+                    name: ch_label.into(),
                     kind,
                     topic: String::new(),
-                    category: if kind == ChannelKind::Voice { "Voice".into() } else { "Text".into() },
-                    position: i as u32,
+                    category: Some(cat),
+                    position: 0,
+                    synced: true,
+                    overwrites: BTreeMap::new(),
+                    slowmode_secs: 0,
+                    pins: Vec::new(),
                 },
             );
         }
         let mut members = BTreeMap::new();
         members.insert(
-            founder,
+            owner,
             Member {
-                id: founder,
+                id: owner,
                 vk: op.op.author.clone(),
-                display_name: founder_name.clone(),
-                roles: [FOUNDER_ROLE].into(),
+                display_name: sanitize_name(founder_name),
+                nick: None,
+                roles: BTreeSet::new(),
                 joined_ts: op.op.ts,
                 timeout_until: 0,
-                delegate: None,
             },
         );
         Ok(Self {
             id,
-            name: name.clone(),
-            model: *model,
+            name: sanitize_name(name),
             rules: String::new(),
-            founder,
+            owner,
             members,
             banned: BTreeMap::new(),
             departed: BTreeSet::new(),
             roles,
+            categories,
             channels,
             invites: BTreeMap::new(),
-            proposals: BTreeMap::new(),
             deleted_messages: BTreeSet::new(),
             relays: relays.iter().take(16).cloned().collect(),
             is_dm: *is_dm,
             blocklists: Vec::new(),
+            icon: Vec::new(),
             mod_log: Vec::new(),
             op_count: 1,
         })
@@ -235,19 +268,88 @@ impl State {
         !self.members.contains_key(member) && (self.banned.contains_key(member) || self.departed.contains(member))
     }
 
+    pub fn is_owner(&self, member: &MemberId) -> bool {
+        self.owner == *member
+    }
+
+    /// Community-wide permissions: @everyone plus the member's roles.
     pub fn perms(&self, member: &MemberId) -> Perms {
         let Some(m) = self.members.get(member) else { return Perms::empty() };
+        if self.is_owner(member) {
+            return Perms::all();
+        }
         let mut p = self.roles.get(&EVERYONE_ROLE).map(|r| r.perms).unwrap_or_default();
         for r in &m.roles {
             if let Some(role) = self.roles.get(r) {
                 p |= role.perms;
             }
         }
-        p
+        if p.contains(Perms::ADMIN) { Perms::all() } else { p }
     }
 
-    /// Highest role position, used for hierarchy checks on direct actions.
+    /// The overwrites that apply to a channel: its category's while synced.
+    pub fn overwrites<'a>(&'a self, ch: &'a Channel) -> &'a BTreeMap<Target, Overwrite> {
+        match (ch.synced, ch.category.and_then(|c| self.categories.get(&c))) {
+            (true, Some(cat)) => &cat.overwrites,
+            _ => &ch.overwrites,
+        }
+    }
+
+    /// Permissions in one channel, the way Discord computes them: base
+    /// permissions, then the @everyone overwrite, then all role overwrites
+    /// (denies, then allows), then the member's own. Owners and ADMIN skip
+    /// overwrites. Without VIEW_CHANNEL a member has nothing in the channel.
+    pub fn channel_perms(&self, member: &MemberId, channel: &ChannelId) -> Perms {
+        let Some(ch) = self.channels.get(channel) else { return Perms::empty() };
+        let base = self.perms(member);
+        if base.contains(Perms::ADMIN) {
+            return base;
+        }
+        let Some(m) = self.members.get(member) else { return Perms::empty() };
+        let ows = self.overwrites(ch);
+        let mut p = base;
+        if let Some(o) = ows.get(&Target::Role(EVERYONE_ROLE)) {
+            apply_ow(&mut p, *o);
+        }
+        let mut agg = Overwrite::default();
+        for r in &m.roles {
+            if let Some(o) = ows.get(&Target::Role(*r)) {
+                agg.allow |= o.allow;
+                agg.deny |= o.deny;
+            }
+        }
+        apply_ow(&mut p, agg);
+        if let Some(o) = ows.get(&Target::Member(*member)) {
+            apply_ow(&mut p, *o);
+        }
+        if !p.contains(Perms::VIEW_CHANNEL) { Perms::empty() } else { p }
+    }
+
+    /// Whether a member without any roles could see the channel. A channel
+    /// that @everyone cannot see is private and gets its own key group.
+    pub fn is_private(&self, channel: &ChannelId) -> bool {
+        let Some(ch) = self.channels.get(channel) else { return false };
+        let mut p = self.roles.get(&EVERYONE_ROLE).map(|r| r.perms).unwrap_or_default();
+        if let Some(o) = self.overwrites(ch).get(&Target::Role(EVERYONE_ROLE)) {
+            apply_ow(&mut p, *o);
+        }
+        !p.contains(Perms::VIEW_CHANNEL)
+    }
+
+    /// Members who can see a channel, sorted.
+    pub fn viewers(&self, channel: &ChannelId) -> Vec<MemberId> {
+        self.members.keys().filter(|m| self.can_view(m, channel)).copied().collect()
+    }
+
+    pub fn can_view(&self, member: &MemberId, channel: &ChannelId) -> bool {
+        self.channel_perms(member, channel).contains(Perms::VIEW_CHANNEL)
+    }
+
+    /// Highest role position, used for hierarchy checks. The owner outranks all.
     pub fn rank(&self, member: &MemberId) -> u32 {
+        if self.is_owner(member) {
+            return u32::MAX;
+        }
         self.members
             .get(member)
             .map(|m| m.roles.iter().filter_map(|r| self.roles.get(r)).map(|r| r.position).max().unwrap_or(0))
@@ -262,92 +364,121 @@ impl State {
     /// drop messages from banned, timed-out or unauthorized senders.
     pub fn can_send(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
         let Some(ch) = self.channels.get(channel) else { return false };
-        let p = self.perms(member);
-        if !p.allows(Perms::SEND_MESSAGES) || self.is_timed_out(member, ts) {
+        let p = self.channel_perms(member, channel);
+        if !p.contains(Perms::SEND_MESSAGES) || self.is_timed_out(member, ts) {
             return false;
         }
-        ch.kind != ChannelKind::Announcement || p.allows(Perms::MANAGE_CHANNELS)
+        ch.kind != ChannelKind::Announcement || p.contains(Perms::MANAGE_CHANNELS)
     }
 
-    pub fn may_act_directly(&self, author: &MemberId, action: &Action) -> Result<(), Reject> {
-        let p = self.perms(author);
-        if !p.allows(action.required_perm()) {
-            return Err(Reject::MissingPerm(action.required_perm()));
-        }
-        match (self.model, action.impact()) {
-            (GovModel::FounderLed, _) | (_, Impact::Low) => Ok(()),
-            (GovModel::Council { threshold }, Impact::High) if threshold <= 1 && p.contains(Perms::COUNCIL) => Ok(()),
-            _ => Err(Reject::NeedsProposal),
-        }
+    pub fn can_react(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
+        self.channel_perms(member, channel).contains(Perms::ADD_REACTIONS) && !self.is_timed_out(member, ts)
     }
 
-    pub fn tally(&self, p: &Proposal) -> Tally {
-        let mut t = Tally::default();
-        match self.model {
-            GovModel::FounderLed => {
-                let needed = p.action.required_perm();
-                let holders: Vec<_> = self.members.keys().filter(|m| self.perms(m).allows(needed)).collect();
-                t.eligible = holders.len() as u64;
-                for h in holders {
-                    match p.votes.get(h) {
-                        Some(VoteChoice::Yes) => t.yes += 1,
-                        Some(VoteChoice::No) => t.no += 1,
-                        Some(VoteChoice::Abstain) => t.abstain += 1,
-                        None => {}
-                    }
-                }
-                t.passes = t.yes > 0 && t.no == 0;
-            }
-            GovModel::Council { threshold } => {
-                for m in self.members.keys().filter(|m| self.perms(m).contains(Perms::COUNCIL)) {
-                    t.eligible += 1;
-                    match p.votes.get(m) {
-                        Some(VoteChoice::Yes) => t.yes += 1,
-                        Some(VoteChoice::No) => t.no += 1,
-                        Some(VoteChoice::Abstain) => t.abstain += 1,
-                        None => {}
-                    }
-                }
-                t.passes = t.yes >= threshold.max(1) as u64 && t.yes > t.no;
-            }
-            GovModel::Democracy { quorum_pct, pass_pct } | GovModel::Liquid { quorum_pct, pass_pct } => {
-                let liquid = matches!(self.model, GovModel::Liquid { .. });
-                let eligible: Vec<&MemberId> =
-                    self.members.keys().filter(|m| self.perms(m).allows(Perms::VOTE)).collect();
-                t.eligible = eligible.len() as u64;
-                for m in &eligible {
-                    let choice = if liquid { self.resolve_delegated_vote(m, p) } else { p.votes.get(*m).copied() };
-                    match choice {
-                        Some(VoteChoice::Yes) => t.yes += 1,
-                        Some(VoteChoice::No) => t.no += 1,
-                        Some(VoteChoice::Abstain) => t.abstain += 1,
-                        None => {}
-                    }
-                }
-                let turnout = t.yes + t.no + t.abstain;
-                let quorum_ok = t.eligible > 0 && turnout * 100 >= quorum_pct as u64 * t.eligible;
-                let pass_ok = t.yes > 0 && t.yes * 100 >= pass_pct as u64 * (t.yes + t.no);
-                t.passes = quorum_ok && pass_ok;
-            }
-        }
-        t
+    pub fn can_attach(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
+        self.can_send(member, channel, ts) && self.channel_perms(member, channel).contains(Perms::ATTACH_FILES)
     }
 
-    /// Follow a member's delegation chain to the first member who voted.
-    /// Cycles and chains longer than 32 hops count as no vote.
-    fn resolve_delegated_vote(&self, m: &MemberId, p: &Proposal) -> Option<VoteChoice> {
-        let mut cur = *m;
-        let mut seen = BTreeSet::new();
-        for _ in 0..32 {
-            if let Some(c) = p.votes.get(&cur) {
-                return Some(*c);
+    /// Joining a voice channel's call.
+    pub fn can_connect(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
+        self.channel_perms(member, channel).contains(Perms::CONNECT_VOICE) && !self.is_timed_out(member, ts)
+    }
+
+    /// Members who skip a channel's slowmode.
+    pub fn slowmode_exempt(&self, member: &MemberId, channel: &ChannelId) -> bool {
+        self.channel_perms(member, channel).intersects(Perms::MANAGE_MESSAGES | Perms::MANAGE_CHANNELS)
+    }
+
+    /// Channel ids of one category (or uncategorized), in display order.
+    pub fn siblings(&self, category: Option<CategoryId>) -> Vec<ChannelId> {
+        let mut v: Vec<&Channel> = self.channels.values().filter(|c| c.category == category).collect();
+        v.sort_by_key(|c| (c.position, c.id));
+        v.into_iter().map(|c| c.id).collect()
+    }
+
+    fn may_act_directly(&self, author: &MemberId, action: &Action) -> Result<(), Reject> {
+        match action {
+            Action::SetGovernance { .. } => return Err(Reject::VotingRemoved),
+            Action::TransferOwnership { .. } => {
+                return if self.is_owner(author) { Ok(()) } else { Err(Reject::NotOwner) };
             }
-            if !seen.insert(cur) {
-                return None;
+            Action::SetNickname { member, .. } if member == author => {
+                let p = self.perms(author);
+                return if p.intersects(Perms::CHANGE_NICKNAME | Perms::MANAGE_NICKNAMES) {
+                    Ok(())
+                } else {
+                    Err(Reject::MissingPerm(Perms::CHANGE_NICKNAME))
+                };
             }
-            cur = self.members.get(&cur)?.delegate?;
+            _ => {}
         }
-        None
+        let p = match action.channel() {
+            Some(ch) => self.channel_perms(author, &ch),
+            None => self.perms(author),
+        };
+        let needed = action.required_perm();
+        if p.contains(needed) { Ok(()) } else { Err(Reject::MissingPerm(needed)) }
+    }
+
+    /// Discord's hierarchy: nobody but the owner may act on a member whose
+    /// highest role is at or above their own, touch a role at or above it,
+    /// or hand out permissions they do not hold. ADMIN does not bypass this.
+    fn check_hierarchy(&self, author: &MemberId, action: &Action) -> Result<(), Reject> {
+        if self.is_owner(author) {
+            return Ok(());
+        }
+        let my_rank = self.rank(author);
+        let my_perms = self.perms(author);
+        let target_member = match action {
+            Action::Kick { member, .. }
+            | Action::Ban { member, .. }
+            | Action::Timeout { member, .. }
+            | Action::AssignRole { member, .. }
+            | Action::UnassignRole { member, .. }
+            | Action::SetNickname { member, .. } => Some(member),
+            Action::SetOverwrite { target: Target::Member(member), .. }
+            | Action::ClearOverwrite { target: Target::Member(member), .. } => Some(member),
+            _ => None,
+        };
+        if let Some(t) = target_member
+            && t != author
+            && (self.is_owner(t) || (self.members.contains_key(t) && self.rank(t) >= my_rank))
+        {
+            return Err(Reject::Outranked);
+        }
+        let role = match action {
+            Action::AssignRole { role, .. }
+            | Action::UnassignRole { role, .. }
+            | Action::EditRole { id: role, .. }
+            | Action::DeleteRole { id: role }
+            | Action::SetRoleStyle { id: role, .. } => Some(role),
+            Action::SetOverwrite { target: Target::Role(role), .. }
+            | Action::ClearOverwrite { target: Target::Role(role), .. }
+                if *role != EVERYONE_ROLE =>
+            {
+                Some(role)
+            }
+            _ => None,
+        };
+        if let Some(r) = role
+            && self.roles.get(r).is_some_and(|r| r.position >= my_rank)
+        {
+            return Err(Reject::Outranked);
+        }
+        if let Action::ReorderRoles { order } = action
+            && order.iter().any(|r| self.roles.get(r).is_some_and(|r| r.position >= my_rank))
+        {
+            return Err(Reject::Outranked);
+        }
+        let granted = match action {
+            Action::CreateRole { perms, .. } | Action::EditRole { perms, .. } => *perms,
+            Action::SetOverwrite { allow, deny, .. } => *allow | *deny,
+            _ => Perms::empty(),
+        };
+        if !my_perms.contains(granted) {
+            return Err(Reject::MissingPerm(granted.difference(my_perms)));
+        }
+        Ok(())
     }
 
     /// Apply one op that has already been checked structurally (signature,
@@ -366,8 +497,7 @@ impl State {
         match &sop.op.kind {
             OpKind::Genesis { .. } => unreachable!(),
             OpKind::Join { member, display_name, invite } => {
-                let p = self.perms(&author);
-                if !p.allows(Perms::INVITE) {
+                if !self.perms(&author).contains(Perms::INVITE) {
                     return Err(Reject::MissingPerm(Perms::INVITE));
                 }
                 let mid = member.id();
@@ -389,24 +519,29 @@ impl State {
                         id: mid,
                         vk: member.clone(),
                         display_name: sanitize_name(display_name),
+                        nick: None,
                         roles: BTreeSet::new(),
                         joined_ts: ts,
                         timeout_until: 0,
-                        delegate: None,
                     },
                 );
                 effects.push(Effect::MemberJoined(mid));
+                effects.push(Effect::AccessChanged);
             }
             OpKind::Leave => {
+                if self.is_owner(&author) && self.members.len() > 1 {
+                    return Err(Reject::Invalid("the owner must transfer ownership before leaving"));
+                }
                 self.members.remove(&author);
                 self.departed.insert(author);
                 effects.push(Effect::MemberRemoved(author));
+                effects.push(Effect::AccessChanged);
             }
             OpKind::SetProfile { display_name } => {
                 self.members.get_mut(&author).ok_or(Reject::NotMember)?.display_name = sanitize_name(display_name);
             }
             OpKind::CreateInvite { id, secret, max_uses, expires_ts } => {
-                if !self.perms(&author).allows(Perms::INVITE) {
+                if !self.perms(&author).contains(Perms::INVITE) {
                     return Err(Reject::MissingPerm(Perms::INVITE));
                 }
                 if self.is_timed_out(&author, ts) {
@@ -422,7 +557,7 @@ impl State {
             }
             OpKind::RevokeInvite { id } => {
                 let inv = self.invites.get(id).ok_or(Reject::NotFound)?;
-                if inv.creator != author && !self.perms(&author).allows(Perms::MANAGE_COMMUNITY) {
+                if inv.creator != author && !self.perms(&author).contains(Perms::MANAGE_COMMUNITY) {
                     return Err(Reject::MissingPerm(Perms::MANAGE_COMMUNITY));
                 }
                 self.invites.remove(id);
@@ -433,159 +568,269 @@ impl State {
                 }
                 self.may_act_directly(&author, action)?;
                 self.check_hierarchy(&author, action)?;
-                effects.extend(self.exec(action, author, ts, hash, None)?);
+                effects.extend(self.exec(action, author, ts, hash)?);
             }
-            OpKind::Propose { action, expires_ts, rationale } => {
-                if !self.perms(&author).allows(Perms::PROPOSE) {
-                    return Err(Reject::MissingPerm(Perms::PROPOSE));
-                }
-                if self.is_timed_out(&author, ts) {
-                    return Err(Reject::TimedOut);
-                }
-                if *expires_ts <= ts {
-                    return Err(Reject::Invalid("expiry in the past"));
-                }
-                let mut votes = BTreeMap::new();
-                votes.insert(author, VoteChoice::Yes);
-                self.proposals.insert(
-                    hash,
-                    Proposal {
-                        hash,
-                        author,
-                        action: action.clone(),
-                        rationale: rationale.chars().take(4000).collect(),
-                        created_ts: ts,
-                        expires_ts: *expires_ts,
-                        votes,
-                        enacted: false,
-                    },
-                );
-            }
-            OpKind::Vote { proposal, choice } => {
-                if !self.perms(&author).allows(Perms::VOTE) {
-                    return Err(Reject::MissingPerm(Perms::VOTE));
-                }
-                let p = self.proposals.get_mut(proposal).ok_or(Reject::NotFound)?;
-                if p.enacted {
-                    return Err(Reject::Duplicate);
-                }
-                if ts > p.expires_ts {
-                    return Err(Reject::Expired);
-                }
-                p.votes.insert(author, *choice);
-            }
-            OpKind::Enact { proposal } => {
-                let p = self.proposals.get(proposal).ok_or(Reject::NotFound)?.clone();
-                if p.enacted {
-                    return Err(Reject::Duplicate);
-                }
-                if ts > p.expires_ts {
-                    return Err(Reject::Expired);
-                }
-                if !self.tally(&p).passes {
-                    return Err(Reject::NotPassed);
-                }
-                effects.extend(self.exec(&p.action, p.author, ts, hash, Some(*proposal))?);
-                self.proposals.get_mut(proposal).expect("exists").enacted = true;
-                effects.push(Effect::ProposalEnacted(*proposal));
-            }
-            OpKind::Delegate { to } => {
-                if !matches!(self.model, GovModel::Liquid { .. }) {
-                    return Err(Reject::Invalid("delegation requires liquid governance"));
-                }
-                if let Some(t) = to
-                    && (!self.members.contains_key(t) || *t == author) {
-                        return Err(Reject::NotFound);
-                    }
-                self.members.get_mut(&author).expect("member").delegate = *to;
+            OpKind::Propose { .. } | OpKind::Vote { .. } | OpKind::Enact { .. } | OpKind::Delegate { .. } => {
+                return Err(Reject::VotingRemoved);
             }
         }
         self.op_count += 1;
         Ok(effects)
     }
 
-    /// For direct actions: a member can't act against someone whose highest
-    /// role is equal or higher (unless the actor is ADMIN), and can't grant
-    /// or edit roles at or above their own rank.
-    fn check_hierarchy(&self, author: &MemberId, action: &Action) -> Result<(), Reject> {
-        if self.perms(author).contains(Perms::ADMIN) {
-            return Ok(());
+    /// A category for a v1/v2 string category name, created on first use.
+    fn legacy_category(&mut self, name: &str) -> Option<CategoryId> {
+        let name = sanitize_name(name);
+        if name.is_empty() {
+            return None;
         }
-        let my_rank = self.rank(author);
-        let target_member = match action {
-            Action::Kick { member, .. }
-            | Action::Ban { member, .. }
-            | Action::Timeout { member, .. }
-            | Action::AssignRole { member, .. }
-            | Action::UnassignRole { member, .. } => Some(member),
-            _ => None,
-        };
-        if let Some(t) = target_member
-            && self.members.contains_key(t) && self.rank(t) >= my_rank && t != author {
-                return Err(Reject::Outranked);
+        if let Some(c) = self.categories.values().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+            return Some(c.id);
+        }
+        let id = derived_id(&self.id, &format!("category:{}", name.to_lowercase()));
+        let position = self.categories.values().map(|c| c.position + 1).max().unwrap_or(0);
+        self.categories.insert(id, Category { id, name, position, overwrites: BTreeMap::new() });
+        Some(id)
+    }
+
+    fn renumber(&mut self, category: Option<CategoryId>, order: Vec<ChannelId>) {
+        for (i, id) in order.into_iter().enumerate() {
+            if let Some(c) = self.channels.get_mut(&id) {
+                c.category = category;
+                c.position = i as u32;
             }
-        let role = match action {
-            Action::AssignRole { role, .. }
-            | Action::UnassignRole { role, .. }
-            | Action::EditRole { id: role, .. }
-            | Action::DeleteRole { id: role } => self.roles.get(role).map(|r| r.position),
-            Action::CreateRole { perms, .. } if perms.contains(Perms::ADMIN) => Some(u32::MAX),
-            _ => None,
-        };
-        if role.is_some_and(|pos| pos >= my_rank) {
-            return Err(Reject::Outranked);
+        }
+    }
+
+    fn insert_channel(&mut self, id: ChannelId, name: &str, kind: ChannelKind, topic: &str, category: Option<CategoryId>) -> Result<(), Reject> {
+        if self.channels.contains_key(&id) {
+            return Err(Reject::Duplicate);
+        }
+        if category.is_some_and(|c| !self.categories.contains_key(&c)) {
+            return Err(Reject::NotFound);
+        }
+        let position = self.siblings(category).len() as u32;
+        self.channels.insert(
+            id,
+            Channel {
+                id,
+                name: sanitize_channel(name),
+                kind,
+                topic: topic.chars().take(1024).collect(),
+                category,
+                position,
+                synced: category.is_some(),
+                overwrites: BTreeMap::new(),
+                slowmode_secs: 0,
+                pins: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn move_channel(&mut self, id: ChannelId, category: Option<CategoryId>, position: u32, sync: bool) -> Result<(), Reject> {
+        let ch = self.channels.get(&id).ok_or(Reject::NotFound)?;
+        if category.is_some_and(|c| !self.categories.contains_key(&c)) {
+            return Err(Reject::NotFound);
+        }
+        let old = ch.category;
+        // Leaving a synced category without syncing keeps its permissions.
+        if !(sync && category.is_some()) {
+            self.unsync(&id);
+        }
+        let mut from: Vec<ChannelId> = self.siblings(old).into_iter().filter(|c| *c != id).collect();
+        if old == category {
+            from.insert((position as usize).min(from.len()), id);
+            self.renumber(category, from);
+        } else {
+            self.renumber(old, from);
+            let mut to = self.siblings(category);
+            to.insert((position as usize).min(to.len()), id);
+            self.renumber(category, to);
+        }
+        if sync && category.is_some() {
+            let c = self.channels.get_mut(&id).expect("exists");
+            c.synced = true;
+            c.overwrites.clear();
         }
         Ok(())
     }
 
-    fn exec(
-        &mut self,
-        action: &Action,
-        actor: MemberId,
-        ts: u64,
-        op: OpHash,
-        via: Option<OpHash>,
-    ) -> Result<Vec<Effect>, Reject> {
+    /// Give a synced channel its own copy of the category's overwrites.
+    fn unsync(&mut self, id: &ChannelId) {
+        let Some(ch) = self.channels.get(id) else { return };
+        if !ch.synced {
+            return;
+        }
+        let ows = self.overwrites(ch).clone();
+        let c = self.channels.get_mut(id).expect("exists");
+        c.overwrites = ows;
+        c.synced = false;
+    }
+
+    fn overwrite_map(&mut self, scope: &Scope) -> Result<&mut BTreeMap<Target, Overwrite>, Reject> {
+        match scope {
+            Scope::Channel(id) => {
+                self.unsync(id);
+                Ok(&mut self.channels.get_mut(id).ok_or(Reject::NotFound)?.overwrites)
+            }
+            Scope::Category(id) => Ok(&mut self.categories.get_mut(id).ok_or(Reject::NotFound)?.overwrites),
+        }
+    }
+
+    fn exec(&mut self, action: &Action, actor: MemberId, ts: u64, op: OpHash) -> Result<Vec<Effect>, Reject> {
         let mut fx = Vec::new();
         match action {
             Action::CreateChannel { id, name, kind, topic, category } => {
-                if self.channels.contains_key(id) {
-                    return Err(Reject::Duplicate);
-                }
-                let position = self.channels.len() as u32;
-                self.channels.insert(
-                    *id,
-                    Channel {
-                        id: *id,
-                        name: sanitize_channel(name),
-                        kind: *kind,
-                        topic: topic.chars().take(1024).collect(),
-                        category: sanitize_name(category),
-                        position,
-                    },
-                );
+                let cat = self.legacy_category(category);
+                self.insert_channel(*id, name, *kind, topic, cat)?;
+                fx.push(Effect::AccessChanged);
+            }
+            Action::CreateChannelIn { id, name, kind, topic, category } => {
+                self.insert_channel(*id, name, *kind, topic, *category)?;
+                fx.push(Effect::AccessChanged);
             }
             Action::EditChannel { id, name, topic, category } => {
                 let c = self.channels.get_mut(id).ok_or(Reject::NotFound)?;
                 c.name = sanitize_channel(name);
                 c.topic = topic.chars().take(1024).collect();
-                c.category = sanitize_name(category);
+                let old = c.category;
+                let cat = self.legacy_category(category);
+                if cat != old {
+                    let end = self.siblings(cat).len() as u32;
+                    self.move_channel(*id, cat, end, cat.is_some())?;
+                    fx.push(Effect::AccessChanged);
+                }
+            }
+            Action::EditChannelInfo { id, name, topic } => {
+                let c = self.channels.get_mut(id).ok_or(Reject::NotFound)?;
+                c.name = sanitize_channel(name);
+                c.topic = topic.chars().take(1024).collect();
+            }
+            Action::MoveChannel { id, category, position, sync } => {
+                self.move_channel(*id, *category, *position, *sync)?;
+                fx.push(Effect::AccessChanged);
             }
             Action::DeleteChannel { id } => {
-                self.channels.remove(id).ok_or(Reject::NotFound)?;
+                let c = self.channels.remove(id).ok_or(Reject::NotFound)?;
+                let rest = self.siblings(c.category);
+                self.renumber(c.category, rest);
+                fx.push(Effect::AccessChanged);
+            }
+            Action::SetSlowmode { channel, secs } => {
+                if *secs > MAX_SLOWMODE {
+                    return Err(Reject::Invalid("slowmode is at most 6 hours"));
+                }
+                self.channels.get_mut(channel).ok_or(Reject::NotFound)?.slowmode_secs = *secs;
+            }
+            Action::CreateCategory { id, name } => {
+                if self.categories.contains_key(id) {
+                    return Err(Reject::Duplicate);
+                }
+                let position = self.categories.values().map(|c| c.position + 1).max().unwrap_or(0);
+                self.categories.insert(*id, Category { id: *id, name: sanitize_name(name), position, overwrites: BTreeMap::new() });
+            }
+            Action::EditCategory { id, name } => {
+                self.categories.get_mut(id).ok_or(Reject::NotFound)?.name = sanitize_name(name);
+            }
+            Action::DeleteCategory { id } => {
+                if !self.categories.contains_key(id) {
+                    return Err(Reject::NotFound);
+                }
+                let inside = self.siblings(Some(*id));
+                for c in &inside {
+                    self.unsync(c);
+                }
+                self.categories.remove(id);
+                let mut loose = self.siblings(None);
+                loose.extend(inside);
+                self.renumber(None, loose);
+                let mut cats: Vec<&Category> = self.categories.values().collect();
+                cats.sort_by_key(|c| (c.position, c.id));
+                let order: Vec<CategoryId> = cats.into_iter().map(|c| c.id).collect();
+                for (i, c) in order.iter().enumerate() {
+                    self.categories.get_mut(c).expect("exists").position = i as u32;
+                }
+                fx.push(Effect::AccessChanged);
+            }
+            Action::ReorderCategories { order } => {
+                let given: BTreeSet<&CategoryId> = order.iter().collect();
+                if given.len() != order.len() || given.len() != self.categories.len() || order.iter().any(|c| !self.categories.contains_key(c)) {
+                    return Err(Reject::Invalid("the order must list every category once"));
+                }
+                for (i, c) in order.iter().enumerate() {
+                    self.categories.get_mut(c).expect("exists").position = i as u32;
+                }
+            }
+            Action::SetOverwrite { scope, target, allow, deny } => {
+                if !Perms::channel_scoped().contains(*allow | *deny) {
+                    return Err(Reject::Invalid("that permission cannot be set per channel"));
+                }
+                if allow.intersects(*deny) {
+                    return Err(Reject::Invalid("a permission cannot be both allowed and denied"));
+                }
+                match target {
+                    Target::Role(r) if !self.roles.contains_key(r) => return Err(Reject::NotFound),
+                    Target::Member(m) if !self.members.contains_key(m) => return Err(Reject::NotFound),
+                    _ => {}
+                }
+                let map = self.overwrite_map(scope)?;
+                if allow.is_empty() && deny.is_empty() {
+                    map.remove(target);
+                } else {
+                    map.insert(*target, Overwrite { allow: *allow, deny: *deny });
+                }
+                fx.push(Effect::AccessChanged);
+            }
+            Action::ClearOverwrite { scope, target } => {
+                self.overwrite_map(scope)?.remove(target).ok_or(Reject::NotFound)?;
+                fx.push(Effect::AccessChanged);
             }
             Action::CreateRole { id, name, color, perms } => {
                 if self.roles.contains_key(id) {
                     return Err(Reject::Duplicate);
                 }
-                let position = self.roles.values().filter(|r| r.position != u32::MAX).map(|r| r.position).max().unwrap_or(0) + 1;
-                self.roles.insert(*id, Role { id: *id, name: sanitize_name(name), color: *color, perms: *perms, position });
+                let position = self.roles.values().map(|r| r.position).filter(|p| *p != u32::MAX).max().unwrap_or(0) + 1;
+                self.roles.insert(
+                    *id,
+                    Role {
+                        id: *id,
+                        name: sanitize_name(name),
+                        color: *color,
+                        perms: *perms,
+                        position,
+                        hoist: false,
+                        mentionable: false,
+                        icon: String::new(),
+                    },
+                );
             }
             Action::EditRole { id, name, color, perms } => {
                 let r = self.roles.get_mut(id).ok_or(Reject::NotFound)?;
-                r.name = sanitize_name(name);
+                r.name = if *id == EVERYONE_ROLE { "everyone".into() } else { sanitize_name(name) };
                 r.color = *color;
-                r.perms = *perms;
+                r.perms = if *id == EVERYONE_ROLE { perms.upgrade_legacy() } else { *perms };
+                fx.push(Effect::AccessChanged);
+            }
+            Action::SetRoleStyle { id, hoist, mentionable, icon } => {
+                if *id == EVERYONE_ROLE {
+                    return Err(Reject::Invalid("@everyone has no display settings"));
+                }
+                let r = self.roles.get_mut(id).ok_or(Reject::NotFound)?;
+                r.hoist = *hoist;
+                r.mentionable = *mentionable;
+                r.icon = icon.chars().filter(|c| !c.is_control()).take(8).collect();
+            }
+            Action::ReorderRoles { order } => {
+                let given: BTreeSet<&RoleId> = order.iter().collect();
+                if given.len() != order.len() || order.iter().any(|r| *r == EVERYONE_ROLE || !self.roles.contains_key(r)) {
+                    return Err(Reject::Invalid("the order must list existing roles once"));
+                }
+                let mut slots: Vec<u32> = order.iter().map(|r| self.roles[r].position).collect();
+                slots.sort_unstable();
+                for (r, pos) in order.iter().zip(slots) {
+                    self.roles.get_mut(r).expect("exists").position = pos;
+                }
             }
             Action::DeleteRole { id } => {
                 if *id == EVERYONE_ROLE {
@@ -595,20 +840,44 @@ impl State {
                 for m in self.members.values_mut() {
                     m.roles.remove(id);
                 }
+                for c in self.channels.values_mut() {
+                    c.overwrites.remove(&Target::Role(*id));
+                }
+                for c in self.categories.values_mut() {
+                    c.overwrites.remove(&Target::Role(*id));
+                }
+                fx.push(Effect::AccessChanged);
             }
             Action::AssignRole { member, role } => {
                 if !self.roles.contains_key(role) || *role == EVERYONE_ROLE {
                     return Err(Reject::NotFound);
                 }
                 self.members.get_mut(member).ok_or(Reject::NotFound)?.roles.insert(*role);
+                fx.push(Effect::AccessChanged);
             }
             Action::UnassignRole { member, role } => {
                 self.members.get_mut(member).ok_or(Reject::NotFound)?.roles.remove(role);
+                fx.push(Effect::AccessChanged);
+            }
+            Action::SetNickname { member, nick } => {
+                let n = sanitize_name(nick);
+                self.members.get_mut(member).ok_or(Reject::NotFound)?.nick = if n.is_empty() { None } else { Some(n) };
+            }
+            Action::TransferOwnership { to } => {
+                if !self.members.contains_key(to) {
+                    return Err(Reject::NotFound);
+                }
+                if *to == self.owner {
+                    return Err(Reject::Duplicate);
+                }
+                self.owner = *to;
+                fx.push(Effect::AccessChanged);
             }
             Action::Kick { member, .. } => {
                 self.members.remove(member).ok_or(Reject::NotFound)?;
                 self.departed.insert(*member);
                 fx.push(Effect::MemberRemoved(*member));
+                fx.push(Effect::AccessChanged);
             }
             Action::Ban { member, reason } => {
                 if self.banned.contains_key(member) {
@@ -616,6 +885,7 @@ impl State {
                 }
                 if self.members.remove(member).is_some() {
                     fx.push(Effect::MemberRemoved(*member));
+                    fx.push(Effect::AccessChanged);
                 }
                 self.banned.insert(*member, reason.chars().take(512).collect());
             }
@@ -629,6 +899,9 @@ impl State {
                 if !self.deleted_messages.insert((*channel, *message)) {
                     return Err(Reject::Duplicate);
                 }
+                if let Some(c) = self.channels.get_mut(channel) {
+                    c.pins.retain(|m| m != message);
+                }
                 fx.push(Effect::MessageDeleted(*channel, *message));
             }
             Action::RestoreMessage { channel, message } => {
@@ -637,19 +910,40 @@ impl State {
                 }
                 fx.push(Effect::MessageRestored(*channel, *message));
             }
-            Action::SetGovernance { model } => {
-                if let GovModel::Democracy { quorum_pct, pass_pct } | GovModel::Liquid { quorum_pct, pass_pct } = model
-                    && (*quorum_pct > 100 || *pass_pct > 100 || *pass_pct < 50) {
-                        return Err(Reject::Invalid("thresholds out of range"));
-                    }
-                self.model = *model;
+            Action::Pin { channel, message } => {
+                if self.deleted_messages.contains(&(*channel, *message)) {
+                    return Err(Reject::NotFound);
+                }
+                let c = self.channels.get_mut(channel).ok_or(Reject::NotFound)?;
+                if c.pins.contains(message) {
+                    return Err(Reject::Duplicate);
+                }
+                if c.pins.len() >= MAX_PINS {
+                    return Err(Reject::Invalid("a channel holds at most 50 pins"));
+                }
+                c.pins.push(*message);
             }
+            Action::Unpin { channel, message } => {
+                let c = self.channels.get_mut(channel).ok_or(Reject::NotFound)?;
+                let before = c.pins.len();
+                c.pins.retain(|m| m != message);
+                if c.pins.len() == before {
+                    return Err(Reject::NotFound);
+                }
+            }
+            Action::SetGovernance { .. } => return Err(Reject::VotingRemoved),
             Action::SetRelays { relays } => self.relays = relays.iter().take(16).cloned().collect(),
             Action::SetBlocklists { lists } => self.blocklists = lists.iter().take(32).cloned().collect(),
             Action::SetRules { rules } => self.rules = rules.chars().take(8000).collect(),
             Action::Rename { name } => self.name = sanitize_name(name),
+            Action::SetIcon { icon } => {
+                if icon.len() > MAX_ICON {
+                    return Err(Reject::Invalid("the icon is larger than 64 KB"));
+                }
+                self.icon = icon.clone();
+            }
         }
-        self.mod_log.push(ModLogEntry { op, ts, actor, action: action.clone(), via_proposal: via });
+        self.mod_log.push(ModLogEntry { op, ts, actor, action: action.clone() });
         Ok(fx)
     }
 }

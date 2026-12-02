@@ -1,6 +1,6 @@
 //! Call infrastructure seen from a client: what the community's relays offer.
 
-use umbra_core::{Anonymity, CallSignalDto, Core, GovModelInput, Settings};
+use umbra_core::{Anonymity, CallSignalDto, Core, Settings};
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_relay::{
     Relay, RelayConfig,
@@ -38,7 +38,7 @@ async fn a_relay_with_media_offers_turn_and_forwarding() {
     let (url, relay) = spawn_relay(true).await;
     let dir = tempfile::tempdir().unwrap();
     let alice = client(&dir, "alice", &url).await;
-    let conv = alice.create_community("Night Owls", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Night Owls").await.unwrap();
 
     let s = alice.call_servers(&conv).await.unwrap();
     let port = relay.turn_port().unwrap();
@@ -75,7 +75,7 @@ async fn a_plain_relay_offers_nothing() {
     let (url, _relay) = spawn_relay(false).await;
     let dir = tempfile::tempdir().unwrap();
     let alice = client(&dir, "alice", &url).await;
-    let conv = alice.create_community("Quiet", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Quiet").await.unwrap();
     let s = alice.call_servers(&conv).await.unwrap();
     assert!(s.ice.is_empty() && s.sfu.is_empty());
     assert!(alice.sfu_join(&conv, &url, &"11".repeat(32), "v=0").await.is_err());

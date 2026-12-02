@@ -16,13 +16,12 @@ import type {
 	Profile,
 	Settings,
 	Status,
-	UnlockInfo,
-	VoteChoice
+	UnlockInfo
 } from './types';
-import { isLowImpact, mayActDirectly } from './types';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
-export type View = 'chat' | 'governance';
+export type View = 'chat';
+export type ServerTab = 'overview' | 'roles' | 'members' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
 export type ModalKind =
 	| null
 	| 'settings'
@@ -31,8 +30,13 @@ export type ModalKind =
 	| 'invite'
 	| 'dm'
 	| 'channel'
+	| 'category'
+	| { kind: 'channel'; category: string | null }
+	| { kind: 'server'; tab?: ServerTab; role?: string }
+	| { kind: 'channelSettings'; channel: string; tab?: 'overview' | 'permissions' }
+	| { kind: 'categorySettings'; category: string }
 	| { kind: 'member'; member: string }
-	| { kind: 'action'; action: ActionInput; title: string; detail?: string }
+	| { kind: 'prompt'; title: string; label: string; value: string; max?: number; ok: string; run: (v: string) => Promise<void> | void }
 	| { kind: 'confirm'; title: string; body: string; danger?: boolean; run: () => Promise<void> | void };
 
 export interface Toast {
@@ -669,7 +673,7 @@ export class App {
 
 	highlight = $state<string | null>(null);
 
-	/** Perform a governance action directly, or propose it if the model requires. */
+	/** Apply a community action. Every client checks it against the ledger. */
 	async act(action: ActionInput, ok?: string) {
 		const conv = this.activeConv;
 		if (!conv) return;
@@ -679,26 +683,6 @@ export class App {
 		}, ok);
 		if (r) this.scheduleRefresh();
 		return r;
-	}
-
-	async propose(action: ActionInput, rationale: string, expiresHours = 48) {
-		const conv = this.activeConv;
-		if (!conv) return;
-		const r = await this.try(() => this.call<string>('propose', { conv, action, rationale, expiresHours }), 'Proposal created');
-		this.scheduleRefresh();
-		return r;
-	}
-
-	vote(proposal: string, choice: VoteChoice) {
-		return this.try(() => this.call('vote', { conv: this.activeConv, proposal, choice }));
-	}
-
-	enact(proposal: string) {
-		return this.try(() => this.call('enact', { conv: this.activeConv, proposal }), 'Enacted');
-	}
-
-	delegate(to: string | null) {
-		return this.try(() => this.call('delegate', { conv: this.activeConv, to }), to ? 'Vote delegated' : 'Delegation cleared');
 	}
 
 	async leave(conv: string) {
@@ -713,15 +697,14 @@ export class App {
 		if (first) await this.openConv(first.id);
 	}
 
-	/**
-	 * Apply a governance action: low-impact actions we may take directly run
-	 * at once; anything else opens the action dialog (apply or propose).
-	 */
-	perform(action: ActionInput, title: string, detail?: string, ok?: string) {
-		const c = this.community;
-		if (!c) return;
-		if (isLowImpact(action) && mayActDirectly(c, action)) return this.act(action, ok ?? title);
-		this.modal = { kind: 'action', action, title, detail };
+	/** Apply an action, with `title` as the success message. */
+	perform(action: ActionInput, title: string, _detail?: string, ok?: string) {
+		return this.act(action, ok ?? title);
+	}
+
+	/** Ask for one line of text, then run `run` with it. */
+	prompt(title: string, label: string, value: string, ok: string, run: (v: string) => Promise<void> | void, max = 64) {
+		this.modal = { kind: 'prompt', title, label, value, max, ok, run };
 	}
 
 	confirm(title: string, body: string, run: () => Promise<void> | void, danger = true) {

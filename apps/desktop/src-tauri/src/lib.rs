@@ -15,11 +15,10 @@ use tauri::{
 };
 use tokio::sync::RwLock;
 use umbra_core::{
-    ActionInput, CallKeyDto, CallSignalDto, CommunityDto, ConvSummary, Core, CoreEvent, DmRequestDto, GovModelInput,
+    ActionInput, CallKeyDto, CallSignalDto, CommunityDto, ConvSummary, Core, CoreEvent, DmRequestDto,
     MessageDto, PendingJoinDto, ProfileDto, Settings, StatusDto,
 };
 use umbra_crypto::kdf::PassphraseParams;
-use umbra_ledger::VoteChoice;
 use zeroize::Zeroizing;
 
 pub(crate) struct AppState {
@@ -162,8 +161,8 @@ async fn community(s: State<'_, AppState>, conv: String) -> R<CommunityDto> {
 }
 
 #[tauri::command]
-async fn create_community(s: State<'_, AppState>, name: String, model: GovModelInput) -> R<String> {
-    core(&s).await?.create_community(&name, model).await.map_err(e)
+async fn create_community(s: State<'_, AppState>, name: String) -> R<String> {
+    core(&s).await?.create_community(&name).await.map_err(e)
 }
 
 #[tauri::command]
@@ -265,26 +264,6 @@ async fn attachment(s: State<'_, AppState>, conv: String, message: String, index
 #[tauri::command]
 async fn act(s: State<'_, AppState>, conv: String, action: ActionInput) -> R<()> {
     core(&s).await?.act(&conv, action).await.map_err(e)
-}
-
-#[tauri::command]
-async fn propose(s: State<'_, AppState>, conv: String, action: ActionInput, rationale: String, expires_hours: u64) -> R<String> {
-    core(&s).await?.propose(&conv, action, &rationale, expires_hours).await.map_err(e)
-}
-
-#[tauri::command]
-async fn vote(s: State<'_, AppState>, conv: String, proposal: String, choice: VoteChoice) -> R<()> {
-    core(&s).await?.vote(&conv, &proposal, choice).await.map_err(e)
-}
-
-#[tauri::command]
-async fn enact(s: State<'_, AppState>, conv: String, proposal: String) -> R<()> {
-    core(&s).await?.enact(&conv, &proposal).await.map_err(e)
-}
-
-#[tauri::command]
-async fn delegate(s: State<'_, AppState>, conv: String, to: Option<String>) -> R<()> {
-    core(&s).await?.delegate(&conv, to.as_deref()).await.map_err(e)
 }
 
 #[tauri::command]
@@ -404,10 +383,6 @@ pub fn run() {
             send_file,
             attachment,
             act,
-            propose,
-            vote,
-            enact,
-            delegate,
             set_nickname,
             start_dm,
             accept_dm,

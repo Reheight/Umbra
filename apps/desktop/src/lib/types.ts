@@ -67,13 +67,40 @@ export interface Profile {
 
 export type ChannelKind = 'text' | 'voice' | 'announcement';
 
+export interface Overwrite {
+	kind: 'role' | 'member';
+	id: string;
+	allow: number;
+	deny: number;
+}
+
 export interface Channel {
 	id: string;
 	name: string;
 	kind: ChannelKind;
 	topic: string;
-	category: string;
+	/** Category id, or null when uncategorized. */
+	category: string | null;
+	categoryName: string;
 	position: number;
+	/** Uses its category's permissions. */
+	synced: boolean;
+	/** Only some members can see it; it has its own key group. */
+	private: boolean;
+	/** Seconds between messages per member; 0 = off. */
+	slowmode: number;
+	pins: string[];
+	/** The overwrites in effect (the category's while synced). */
+	overwrites: Overwrite[];
+	/** What you may do in this channel. */
+	myPerms: number;
+}
+
+export interface Category {
+	id: string;
+	name: string;
+	position: number;
+	overwrites: Overwrite[];
 }
 
 export interface ConvSummary {
@@ -86,6 +113,8 @@ export interface ConvSummary {
 	channels: Channel[];
 	/** Notifications are silenced for this conversation on this device. */
 	muted: boolean;
+	/** Community icon as a data: URL. */
+	icon: string | null;
 }
 
 export interface PendingJoin {
@@ -110,12 +139,19 @@ export interface ConvList {
 
 export interface Member {
 	id: string;
+	/** Nickname if set, else display name. */
 	name: string;
+	displayName: string;
+	nick: string | null;
+	/** Role ids, highest first. */
 	roles: string[];
 	color: number | null;
+	/** Highest hoisted role: groups the member list. */
+	hoist: string | null;
+	icon: string;
+	owner: boolean;
 	timeoutUntil: number;
 	fingerprint: string;
-	delegate: string | null;
 	joined: number;
 }
 
@@ -125,23 +161,10 @@ export interface Role {
 	color: number;
 	perms: number;
 	position: number;
-}
-
-export type VoteChoice = 'Yes' | 'No' | 'Abstain';
-
-export interface Proposal {
-	id: string;
-	author: string;
-	authorName: string;
-	summary: string;
-	rationale: string;
-	created: number;
-	expires: number;
-	enacted: boolean;
-	expired: boolean;
-	myVote: VoteChoice | null;
-	tally: { yes: number; no: number; abstain: number; eligible: number; passes: boolean };
-	votes: [string, string, VoteChoice][];
+	hoist: boolean;
+	mentionable: boolean;
+	icon: string;
+	members: number;
 }
 
 export interface ModLog {
@@ -149,8 +172,8 @@ export interface ModLog {
 	ts: number;
 	actor: string;
 	actorName: string;
+	kind: string;
 	summary: string;
-	viaProposal: string | null;
 }
 
 export interface InviteInfo {
@@ -162,32 +185,31 @@ export interface InviteInfo {
 	link: string | null;
 }
 
-export type GovModel =
-	| { type: 'founderLed' }
-	| { type: 'council'; threshold: number }
-	| { type: 'democracy'; quorum: number; pass: number }
-	| { type: 'liquid'; quorum: number; pass: number };
-
 export interface Community {
 	id: string;
 	name: string;
 	isDm: boolean;
 	status: 'active' | 'removed';
 	myId: string;
+	/** Community-wide permissions of the local member. */
 	myPerms: number;
-	model: { type: GovModel['type']; threshold: number | null; quorum: number | null; pass: number | null };
+	/** Your highest role position (OWNER_RANK for the owner). */
+	myRank: number;
 	rules: string;
+	icon: string | null;
 	members: Member[];
+	/** Highest first. */
 	roles: Role[];
+	categories: Category[];
+	/** Only channels you can see, in display order. */
 	channels: Channel[];
-	proposals: Proposal[];
 	modLog: ModLog[];
 	invites: InviteInfo[];
 	banned: [string, string][];
 	relays: string[];
 	epoch: number;
 	ledgerOps: number;
-	founder: string;
+	owner: string;
 	blocklists: string[];
 	/** Hashes this device loaded from the community's shared blocklists. */
 	blockedHashes: number;
@@ -225,6 +247,7 @@ export interface Message {
 	mine: boolean;
 	/** Someone else's message that mentions or replies to the local user. */
 	mentionsMe: boolean;
+	pinned: boolean;
 }
 
 export type CallSignal =
@@ -272,25 +295,50 @@ export interface CallKey {
 }
 
 export type ActionInput =
-	| { type: 'createChannel'; name: string; kind: ChannelKind; topic: string; category: string }
-	| { type: 'editChannel'; id: string; name: string; topic: string; category: string }
+	| { type: 'createChannel'; name: string; kind: ChannelKind; topic: string; category: string | null }
+	| { type: 'editChannel'; id: string; name: string; topic: string }
 	| { type: 'deleteChannel'; id: string }
+	| { type: 'moveChannel'; id: string; category: string | null; position: number; sync: boolean }
+	| { type: 'setSlowmode'; channel: string; secs: number }
+	| { type: 'createCategory'; name: string }
+	| { type: 'editCategory'; id: string; name: string }
+	| { type: 'deleteCategory'; id: string }
+	| { type: 'reorderCategories'; order: string[] }
+	| {
+			type: 'setOverwrite';
+			scope: 'channel' | 'category';
+			scopeId: string;
+			target: 'role' | 'member';
+			targetId: string;
+			allow: number;
+			deny: number;
+	  }
+	| { type: 'clearOverwrite'; scope: 'channel' | 'category'; scopeId: string; target: 'role' | 'member'; targetId: string }
 	| { type: 'createRole'; name: string; color: number; perms: number }
 	| { type: 'editRole'; id: string; name: string; color: number; perms: number }
+	| { type: 'setRoleStyle'; id: string; hoist: boolean; mentionable: boolean; icon: string }
+	/** Roles bottom to top. */
+	| { type: 'reorderRoles'; order: string[] }
 	| { type: 'deleteRole'; id: string }
 	| { type: 'assignRole'; member: string; role: string }
 	| { type: 'unassignRole'; member: string; role: string }
+	| { type: 'setNickname'; member: string; nick: string }
+	| { type: 'transferOwnership'; to: string }
 	| { type: 'kick'; member: string; reason: string }
 	| { type: 'ban'; member: string; reason: string }
 	| { type: 'unban'; member: string }
-	| { type: 'timeout'; member: string; minutes: number; reason: string }
+	/** 0 seconds lifts a timeout. */
+	| { type: 'timeout'; member: string; seconds: number; reason: string }
 	| { type: 'deleteMessage'; channel: string; message: string; reason: string }
 	| { type: 'restoreMessage'; channel: string; message: string }
-	| { type: 'setGovernance'; model: GovModel }
+	| { type: 'pin'; channel: string; message: string }
+	| { type: 'unpin'; channel: string; message: string }
 	| { type: 'setRelays'; relays: string[] }
 	| { type: 'setBlocklists'; lists: string[] }
 	| { type: 'setRules'; rules: string }
-	| { type: 'rename'; name: string };
+	| { type: 'rename'; name: string }
+	/** Base64 image; empty removes it. */
+	| { type: 'setIcon'; icon: string };
 
 /** Permission bits (umbra-ledger `Perms`). */
 export const P = {
@@ -301,33 +349,111 @@ export const P = {
 	KICK: 1 << 4,
 	BAN: 1 << 5,
 	TIMEOUT: 1 << 6,
-	DELETE_MESSAGES: 1 << 7,
-	PROPOSE: 1 << 8,
-	VOTE: 1 << 9,
+	MANAGE_MESSAGES: 1 << 7,
 	MANAGE_COMMUNITY: 1 << 10,
 	CONNECT_VOICE: 1 << 11,
 	ATTACH_FILES: 1 << 12,
-	COUNCIL: 1 << 20,
+	VIEW_CHANNEL: 1 << 13,
+	READ_HISTORY: 1 << 14,
+	MENTION_EVERYONE: 1 << 15,
+	CHANGE_NICKNAME: 1 << 16,
+	MANAGE_NICKNAMES: 1 << 17,
+	ADD_REACTIONS: 1 << 18,
+	SPEAK: 1 << 19,
+	VIDEO: 1 << 21,
+	MUTE_MEMBERS: 1 << 22,
+	MOVE_MEMBERS: 1 << 23,
+	VIEW_AUDIT_LOG: 1 << 24,
 	ADMIN: 2 ** 62
 } as const;
 
-export const PERM_LABELS: [keyof typeof P, string][] = [
-	['SEND_MESSAGES', 'Send messages'],
-	['ATTACH_FILES', 'Attach files'],
-	['CONNECT_VOICE', 'Join voice'],
-	['INVITE', 'Create invites'],
-	['PROPOSE', 'Create proposals'],
-	['VOTE', 'Vote'],
-	['MANAGE_CHANNELS', 'Manage channels'],
-	['DELETE_MESSAGES', 'Remove messages'],
-	['TIMEOUT', 'Time out members'],
-	['KICK', 'Kick members'],
-	['BAN', 'Ban members'],
-	['MANAGE_ROLES', 'Manage roles'],
-	['MANAGE_COMMUNITY', 'Manage community'],
-	['COUNCIL', 'Council seat'],
-	['ADMIN', 'Administrator']
+export type PermKey = keyof typeof P;
+
+/** Permission groups as shown in role and channel settings. */
+export const PERM_GROUPS: { title: string; perms: [PermKey, string, string][] }[] = [
+	{
+		title: 'General',
+		perms: [
+			['VIEW_CHANNEL', 'View channels', 'See channels and receive their messages.'],
+			['MANAGE_CHANNELS', 'Manage channels', 'Create, edit, move and delete channels and categories, and change their permissions.'],
+			['MANAGE_ROLES', 'Manage roles', 'Create and edit roles below their own highest role, and give them to members.'],
+			['MANAGE_COMMUNITY', 'Manage community', 'Change the name, icon, rules, relays and blocklists, and revoke any invite.'],
+			['VIEW_AUDIT_LOG', 'View audit log', 'See who changed what.']
+		]
+	},
+	{
+		title: 'Membership',
+		perms: [
+			['INVITE', 'Create invites', 'Invite people, and admit those who join with an invite.'],
+			['CHANGE_NICKNAME', 'Change nickname', 'Change their own nickname in this community.'],
+			['MANAGE_NICKNAMES', 'Manage nicknames', 'Change the nicknames of other members.'],
+			['KICK', 'Kick members', 'Remove members; they can rejoin with a new invite.'],
+			['BAN', 'Ban members', 'Remove members for good, and lift bans.'],
+			['TIMEOUT', 'Time out members', 'Stop members from posting, reacting and talking for a while.']
+		]
+	},
+	{
+		title: 'Text',
+		perms: [
+			['SEND_MESSAGES', 'Send messages', 'Post in text channels.'],
+			['ATTACH_FILES', 'Attach files', 'Upload files and images.'],
+			['ADD_REACTIONS', 'Add reactions', 'React to messages.'],
+			['MENTION_EVERYONE', 'Mention @everyone and all roles', 'Notify everyone, or roles that are not mentionable.'],
+			['MANAGE_MESSAGES', 'Manage messages', 'Remove messages by others, and pin messages.'],
+			['READ_HISTORY', 'Read message history', 'Load earlier messages.']
+		]
+	},
+	{
+		title: 'Voice',
+		perms: [
+			['CONNECT_VOICE', 'Connect', 'Join voice channels.'],
+			['SPEAK', 'Speak', 'Talk in voice channels.'],
+			['VIDEO', 'Video', 'Share camera and screen.'],
+			['MUTE_MEMBERS', 'Mute members', 'Mute others in calls.'],
+			['MOVE_MEMBERS', 'Move members', 'Disconnect others from calls.']
+		]
+	},
+	{
+		title: 'Advanced',
+		perms: [
+			[
+				'ADMIN',
+				'Administrator',
+				'Every permission, and channel permissions do not apply. Still cannot act on higher roles or the owner.'
+			]
+		]
+	}
 ];
+
+/** Permissions a channel or category overwrite may set. */
+export const CHANNEL_PERMS: PermKey[] = [
+	'VIEW_CHANNEL',
+	'MANAGE_CHANNELS',
+	'INVITE',
+	'SEND_MESSAGES',
+	'ATTACH_FILES',
+	'ADD_REACTIONS',
+	'MENTION_EVERYONE',
+	'MANAGE_MESSAGES',
+	'READ_HISTORY',
+	'CONNECT_VOICE',
+	'SPEAK',
+	'VIDEO',
+	'MUTE_MEMBERS',
+	'MOVE_MEMBERS'
+];
+
+/** The label and description of a permission. */
+export function permInfo(k: PermKey): [string, string] {
+	for (const g of PERM_GROUPS) {
+		const f = g.perms.find((p) => p[0] === k);
+		if (f) return [f[1], f[2]];
+	}
+	return [k, ''];
+}
+
+/** The owner's rank. */
+export const OWNER_RANK = 4294967295;
 
 /** JS bitwise ops are 32-bit; ADMIN is bit 62, so test with arithmetic. */
 export function hasPerm(perms: number, bit: number): boolean {
@@ -335,24 +461,26 @@ export function hasPerm(perms: number, bit: number): boolean {
 	return Math.floor(perms / bit) % 2 === 1;
 }
 
+/** Like hasPerm, without the Administrator shortcut. */
+export function hasBit(perms: number, bit: number): boolean {
+	return Math.floor(perms / bit) % 2 === 1;
+}
+
 export function togglePerm(perms: number, bit: number, on: boolean): number {
-	const has = Math.floor(perms / bit) % 2 === 1;
-	if (has === on) return perms;
+	if (hasBit(perms, bit) === on) return perms;
 	return on ? perms + bit : perms - bit;
 }
 
 /** Mirrors `Action::required_perm` in umbra-ledger. */
 export function requiredPerm(a: ActionInput): number {
 	switch (a.type) {
-		case 'createChannel':
-		case 'editChannel':
-		case 'deleteChannel':
-			return P.MANAGE_CHANNELS;
 		case 'createRole':
 		case 'editRole':
 		case 'deleteRole':
 		case 'assignRole':
 		case 'unassignRole':
+		case 'reorderRoles':
+		case 'setRoleStyle':
 			return P.MANAGE_ROLES;
 		case 'kick':
 			return P.KICK;
@@ -363,33 +491,19 @@ export function requiredPerm(a: ActionInput): number {
 			return P.TIMEOUT;
 		case 'deleteMessage':
 		case 'restoreMessage':
-			return P.DELETE_MESSAGES;
-		default:
+		case 'pin':
+		case 'unpin':
+			return P.MANAGE_MESSAGES;
+		case 'setNickname':
+			return P.MANAGE_NICKNAMES;
+		case 'setRelays':
+		case 'setBlocklists':
+		case 'setRules':
+		case 'rename':
+		case 'setIcon':
+		case 'transferOwnership':
 			return P.MANAGE_COMMUNITY;
-	}
-}
-
-/** Mirrors `Action::impact`: low-impact actions never need a vote. */
-export function isLowImpact(a: ActionInput): boolean {
-	return ['createChannel', 'editChannel', 'kick', 'timeout', 'deleteMessage', 'restoreMessage'].includes(a.type);
-}
-
-/** Mirrors `State::may_act_directly`. */
-export function mayActDirectly(c: Community, a: ActionInput): boolean {
-	if (!hasPerm(c.myPerms, requiredPerm(a))) return false;
-	if (c.model.type === 'founderLed' || isLowImpact(a)) return true;
-	return c.model.type === 'council' && (c.model.threshold ?? 2) <= 1 && hasPerm(c.myPerms, P.COUNCIL);
-}
-
-export function modelLabel(m: Community['model']): string {
-	switch (m.type) {
-		case 'founderLed':
-			return 'Founder-led';
-		case 'council':
-			return `Council (${m.threshold} approvals)`;
-		case 'democracy':
-			return `Direct democracy (${m.quorum}% quorum, ${m.pass}% to pass)`;
-		case 'liquid':
-			return `Liquid democracy (${m.quorum}% quorum, ${m.pass}% to pass)`;
+		default:
+			return P.MANAGE_CHANNELS;
 	}
 }

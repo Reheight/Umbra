@@ -7,7 +7,6 @@
 	import ServerRail from '#lib/components/ServerRail.svelte';
 	import ChannelSidebar from '#lib/components/ChannelSidebar.svelte';
 	import ChatView from '#lib/components/ChatView.svelte';
-	import Governance from '#lib/components/Governance.svelte';
 	import Modals from '#lib/components/Modals.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import CallView from '#lib/components/CallView.svelte';
@@ -48,7 +47,7 @@
 		// Alt+Up/Down: move between text channels.
 		if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && app.community) {
 			e.preventDefault();
-			const list = app.community.channels.filter((c) => c.kind !== 'voice').sort((a, b) => a.position - b.position);
+			const list = app.community.channels.filter((c) => c.kind !== 'voice');
 			const i = list.findIndex((c) => c.id === app.activeChannel);
 			const next = list[(i + (e.key === 'ArrowUp' ? -1 : 1) + list.length) % list.length];
 			if (next) app.openChannel(next.id);
@@ -97,7 +96,7 @@
 						<h1 class="text-2xl font-semibold tracking-tight">You are not in any community yet</h1>
 						<p class="mx-auto mt-2 max-w-md text-muted">There is no directory. Communities are found only through invite links, and people only through contact cards.</p>
 						<div class="mt-6 grid gap-3 text-left sm:grid-cols-3">
-							{#each [['create', 'plus', 'Create', 'Start a community and pick how it governs itself.'], ['join', 'link', 'Join', 'Paste an invite link someone gave you.'], ['dm', 'message', 'Message', 'Start a private conversation from a contact card.']] as [m, icon, t, d] (m)}
+							{#each [['create', 'plus', 'Create', 'Start a community with your own roles and channels.'], ['join', 'link', 'Join', 'Paste an invite link someone gave you.'], ['dm', 'message', 'Message', 'Start a private conversation from a contact card.']] as [m, icon, t, d] (m)}
 								<button class="rounded-xl border border-line p-4 transition hover:border-accent hover:bg-accent/5" onclick={() => (app.modal = m as 'create' | 'join' | 'dm')}>
 									<Icon name={icon} size={20} class="text-accent" />
 									<div class="mt-2 font-semibold">{t}</div>
@@ -111,11 +110,7 @@
 			{:else}
 				<ChannelSidebar />
 				<div class="sheet my-2 mr-2 flex min-w-0 flex-1">
-					{#if app.view === 'governance' && app.community && !app.community.isDm}
-						<Governance />
-					{:else}
-						<ChatView />
-					{/if}
+					<ChatView />
 				</div>
 			{/if}
 		</div>

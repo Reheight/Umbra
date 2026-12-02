@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { P, hasPerm, type ActionInput, type Member } from '#lib/types.ts';
+	import { P, OWNER_RANK, hasPerm, type Member } from '#lib/types.ts';
 	import { fmtDay, inkColor } from '#lib/util.ts';
 	import Modal from './Modal.svelte';
 	import Avatar from './Avatar.svelte';
@@ -8,29 +8,61 @@
 
 	let { member, onclose }: { member: string; onclose: () => void } = $props();
 
+	const EVERYONE = '00'.repeat(16);
 	const c = $derived(app.community);
 	const m = $derived(c?.members.find((x) => x.id === member));
 	const perms = $derived(c?.myPerms ?? 0);
 	const self = $derived(member === c?.myId);
+	const iOwn = $derived(!!c && c.owner === c.myId);
+	/** Their rank: the owner outranks everyone, otherwise their highest role. */
+	const theirRank = $derived(m ? (m.owner ? OWNER_RANK : Math.max(0, ...m.roles.map((id) => c?.roles.find((r) => r.id === id)?.position ?? 0))) : 0);
+	/** Discord's rule: you can only act on members below you. */
+	const above = $derived(!!c && !self && !m?.owner && (iOwn || c.myRank > theirRank));
+	const assignable = $derived(c?.roles.filter((r) => r.id !== EVERYONE) ?? []);
 	let reason = $state('');
-	let minutes = $state(10);
+	let seconds = $state(600);
 	let nick = $state('');
+	let name = $state('');
+	const TIMEOUTS: [number, string][] = [
+		[60, '60 seconds'],
+		[300, '5 minutes'],
+		[600, '10 minutes'],
+		[3600, '1 hour'],
+		[86400, '1 day'],
+		[604800, '1 week']
+	];
 
 	function act(kind: 'kick' | 'ban' | 'timeout') {
 		// Capture before closing: closing unmounts this component.
 		const t = m;
 		if (!t) return;
-		const mins = minutes;
+		const secs = seconds;
 		const why = reason;
 		onclose();
-		perform(kind, t, mins, why);
+		perform(kind, t, secs, why);
 	}
 
-	function perform(kind: 'kick' | 'ban' | 'timeout', m: Member, minutes: number, reason: string) {
-		if (kind === 'timeout') app.perform({ type: 'timeout', member: m.id, minutes, reason }, `Time out ${m.name} for ${minutes} min`);
-		else if (kind === 'kick') app.perform({ type: 'kick', member: m.id, reason }, `Kick ${m.name}`, 'They are removed from the encryption group and can rejoin with a new invite.');
-		else app.perform({ type: 'ban', member: m.id, reason }, `Ban ${m.name}`, 'They are cryptographically removed (MLS remove commit) and cannot rejoin with this identity.');
+	function perform(kind: 'kick' | 'ban' | 'timeout', m: Member, seconds: number, reason: string) {
+		const label = TIMEOUTS.find(([s]) => s === seconds)?.[1] ?? `${seconds} s`;
+		if (kind === 'timeout') app.act({ type: 'timeout', member: m.id, seconds, reason }, `${m.name} timed out for ${label}`);
+		else if (kind === 'kick')
+			app.confirm(`Kick ${m.name}?`, 'They are removed from the encryption group and can rejoin with a new invite.', () => {
+				app.act({ type: 'kick', member: m.id, reason }, `${m.name} kicked`);
+			});
+		else
+			app.confirm(`Ban ${m.name}?`, 'They are removed from the encryption group (an MLS remove commit) and cannot rejoin with this identity.', () => {
+				app.act({ type: 'ban', member: m.id, reason }, `${m.name} banned`);
+			});
 	}
+
+	const canNick = $derived(self ? hasPerm(perms, P.CHANGE_NICKNAME) || hasPerm(perms, P.MANAGE_NICKNAMES) : above && hasPerm(perms, P.MANAGE_NICKNAMES));
+	let seeded = false;
+	$effect.pre(() => {
+		if (m && !seeded) {
+			seeded = true;
+			nick = m.nick ?? '';
+		}
+	});
 </script>
 
 <Modal title={m?.name ?? 'Member'} onclose={onclose} width={480}>
@@ -38,9 +70,18 @@
 		<div class="mb-4 flex items-center gap-4">
 			<Avatar id={m.id} name={m.name} size={64} color={m.color} />
 			<div class="min-w-0">
-				<div class="text-lg font-bold">{m.name}</div>
-				<div class="text-xs text-faint">Joined {fmtDay(m.joined)}{m.id === c.founder ? ' · founder' : ''}</div>
-				{#if m.timeoutUntil > Date.now()}<div class="text-xs text-warn">Timed out until {new Date(m.timeoutUntil).toLocaleTimeString()}</div>{/if}
+				<div class="flex items-center gap-1.5 text-lg font-bold" style:color={inkColor(m.color)}>
+					{m.name}
+					{#if m.owner}<span title="Community owner"><Icon name="crown" size={16} class="text-warn" /></span>{/if}
+				</div>
+				{#if m.nick}<div class="text-sm text-muted">{m.displayName}</div>{/if}
+				<div class="text-xs text-faint">Joined {fmtDay(m.joined)}{m.owner ? ' · owner' : ''}</div>
+				{#if m.timeoutUntil > Date.now()}
+					<div class="flex items-center gap-2 text-xs text-warn">
+						Timed out until {new Date(m.timeoutUntil).toLocaleTimeString()}
+						{#if above && hasPerm(perms, P.TIMEOUT)}<button class="underline" onclick={() => app.act({ type: 'timeout', member: m.id, seconds: 0, reason: '' }, 'Timeout lifted')}>Lift</button>{/if}
+					</div>
+				{/if}
 			</div>
 		</div>
 
@@ -51,60 +92,61 @@
 		</div>
 
 		{#if self}
-			<label class="label" for="nick">Your name in this community</label>
-			<div class="flex gap-2">
-				<input id="nick" class="input" bind:value={nick} placeholder={m.name} maxlength="32" />
-				<button
-					class="btn"
-					disabled={!nick.trim()}
-					onclick={() => app.try(() => app.call('set_nickname', { conv: app.activeConv, name: nick.trim() }), 'Name updated').then(onclose)}>Save</button
-				>
+			<label class="label" for="dname">Your display name in this community</label>
+			<div class="mb-4 flex gap-2">
+				<input id="dname" class="input" bind:value={name} placeholder={m.displayName} maxlength="32" />
+				<button class="btn" disabled={!name.trim()} onclick={() => app.try(() => app.call('set_nickname', { conv: app.activeConv, name: name.trim() }), 'Name updated').then(onclose)}>Save</button>
 			</div>
-		{:else}
-			{#if c.roles.length > 1}
-				<div class="label">Roles</div>
-				<div class="mb-4 flex flex-wrap gap-1.5">
-					{#each c.roles.filter((r) => r.id !== '00'.repeat(16) && r.id !== 'ff'.repeat(16)) as r (r.id)}
-						{@const has = m.roles.includes(r.id)}
+		{/if}
+		{#if canNick}
+			<label class="label" for="nick">Nickname</label>
+			<div class="mb-4 flex gap-2">
+				<input id="nick" class="input" bind:value={nick} placeholder="No nickname" maxlength="32" />
+				<button class="btn" disabled={nick.trim() === (m.nick ?? '')} onclick={() => app.act({ type: 'setNickname', member: m.id, nick: nick.trim() }, nick.trim() ? 'Nickname set' : 'Nickname cleared')}>Save</button>
+			</div>
+		{/if}
+
+		{#if assignable.length}
+			<div class="label">Roles</div>
+			<div class="mb-4 flex flex-wrap gap-1.5">
+				{#each assignable as r (r.id)}
+					{@const has = m.roles.includes(r.id)}
+					{@const may = hasPerm(perms, P.MANAGE_ROLES) && (iOwn || (r.position < c.myRank && (self || above)))}
+					{#if has || may}
 						<button
 							class="chip border transition {has ? 'border-current' : 'border-transparent opacity-60 hover:opacity-100'}"
 							style:color={inkColor(r.color)}
-							disabled={!hasPerm(perms, P.MANAGE_ROLES)}
-							onclick={() => {
-								const action: ActionInput = { type: has ? 'unassignRole' : 'assignRole', member: m.id, role: r.id };
-								const title = `${has ? 'Remove' : 'Give'} role “${r.name}” ${has ? 'from' : 'to'} ${m.name}`;
-								onclose();
-								app.perform(action, title);
-							}}
+							disabled={!may}
+							title={may ? (has ? 'Remove role' : 'Give role') : 'You cannot change this role'}
+							onclick={() => app.act({ type: has ? 'unassignRole' : 'assignRole', member: m.id, role: r.id }, `${has ? 'Removed' : 'Gave'} ${r.name}`)}
 						>
-							{#if has}<Icon name="check" size={11} stroke={3} />{/if}
+							{#if has}<Icon name="check" size={11} stroke={3} />{:else}<Icon name="plus" size={11} />{/if}
+							{r.icon}
 							{r.name}
 						</button>
-					{/each}
-				</div>
-			{/if}
+					{/if}
+				{/each}
+			</div>
+		{/if}
 
-			{#if c.model.type === 'liquid'}
-				<button class="btn mb-4 w-full" onclick={() => app.delegate(m.id).then(onclose)}><Icon name="users" size={15} /> Delegate my vote to {m.name}</button>
-			{/if}
-
-			{#if hasPerm(perms, P.KICK) || hasPerm(perms, P.BAN) || hasPerm(perms, P.TIMEOUT) || hasPerm(perms, P.PROPOSE)}
-				<div class="label">Moderation</div>
-				<input class="input mb-2" bind:value={reason} placeholder="Reason (goes in the public audit log)" maxlength="200" />
-				<div class="flex flex-wrap gap-2">
+		{#if above && (hasPerm(perms, P.KICK) || hasPerm(perms, P.BAN) || hasPerm(perms, P.TIMEOUT))}
+			<div class="label">Moderation</div>
+			<input class="input mb-2" bind:value={reason} placeholder="Reason (goes in the audit log)" maxlength="200" />
+			<div class="flex flex-wrap gap-2">
+				{#if hasPerm(perms, P.TIMEOUT)}
 					<div class="flex">
-						<select class="input w-24 rounded-r-none" bind:value={minutes}>
-							<option value={10}>10 min</option>
-							<option value={60}>1 hour</option>
-							<option value={1440}>1 day</option>
-							<option value={10080}>1 week</option>
+						<select class="input w-32 rounded-r-none" bind:value={seconds} aria-label="Timeout length">
+							{#each TIMEOUTS as [s, l] (s)}<option value={s}>{l}</option>{/each}
 						</select>
 						<button class="btn rounded-l-none" onclick={() => act('timeout')}>Time out</button>
 					</div>
-					<button class="btn" onclick={() => act('kick')}>Kick</button>
-					<button class="btn btn-danger" onclick={() => act('ban')}><Icon name="shield" size={15} /> Ban</button>
-				</div>
-			{/if}
+				{/if}
+				{#if hasPerm(perms, P.KICK)}<button class="btn" onclick={() => act('kick')}>Kick</button>{/if}
+				{#if hasPerm(perms, P.BAN)}<button class="btn btn-danger" onclick={() => act('ban')}><Icon name="shield" size={15} /> Ban</button>{/if}
+			</div>
+		{/if}
+		{#if iOwn && !self}
+			<button class="btn btn-ghost mt-4 w-full text-warn" onclick={() => (app.modal = { kind: 'server', tab: 'danger' })}><Icon name="crown" size={15} /> Transfer ownership…</button>
 		{/if}
 	{:else}
 		<p class="text-sm text-muted">This member is no longer in the community.</p>

@@ -2,9 +2,8 @@
 
 use std::{future::Future, time::Duration};
 
-use umbra_core::{ActionInput, Anonymity, Core, GovModelInput, Settings};
+use umbra_core::{ActionInput, Anonymity, Core, Settings};
 use umbra_crypto::kdf::PassphraseParams;
-use umbra_ledger::VoteChoice;
 use umbra_relay::{Relay, RelayConfig, router};
 
 async fn spawn_relay() -> String {
@@ -63,7 +62,7 @@ async fn community_lifecycle() {
     let carol = client(&dir, "carol", &relay).await;
 
     // --- Alice founds a community -------------------------------------------
-    let conv = alice.create_community("Night Owls", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Night Owls").await.unwrap();
     let com = alice.community(&conv).await.unwrap();
     let general = com.channels.iter().find(|c| c.name == "general").unwrap().id.clone();
     let link = alice.create_invite(&conv, 10, 24).await.unwrap();
@@ -115,21 +114,56 @@ async fn community_lifecycle() {
     // Carol's posting is refused locally
     assert!(carol.send_message(&conv, &general, "let me back", None).await.is_err());
 
-    // --- Governance: switch to democracy by proposal + vote ---------------------------
-    let prop = bob
-        .propose(&conv, ActionInput::Rename { name: "Owl Parliament".into() }, "more fitting", 24)
-        .await
-        .unwrap();
-    eventually("alice sees proposal", || async { alice.community(&conv).await.unwrap().proposals.iter().any(|p| p.id == prop) }).await;
-    // founder-led: needs someone with MANAGE_COMMUNITY to vote yes
-    assert!(bob.enact(&conv, &prop).await.is_err());
-    alice.vote(&conv, &prop, VoteChoice::Yes).await.unwrap();
-    eventually("bob sees alice's vote", || async {
-        bob.community(&conv).await.unwrap().proposals.iter().any(|p| p.id == prop && p.tally.passes)
+    // --- Roles: the owner gives Bob a role that may manage the community -----------
+    assert!(bob.act(&conv, ActionInput::Rename { name: "Owl Parliament".into() }).await.is_err(), "no permission yet");
+    let bob_id = bob.community(&conv).await.unwrap().my_id;
+    alice.act(&conv, ActionInput::CreateRole { name: "Steward".into(), color: 0x3366ff, perms: (1 << 10) | (1 << 2) }).await.unwrap();
+    let role = alice.community(&conv).await.unwrap().roles.iter().find(|r| r.name == "Steward").unwrap().id.clone();
+    alice.act(&conv, ActionInput::AssignRole { member: bob_id.clone(), role: role.clone() }).await.unwrap();
+    eventually("bob holds the role", || async {
+        bob.community(&conv).await.unwrap().members.iter().any(|m| m.id == bob_id && m.roles.contains(&role))
     })
     .await;
-    bob.enact(&conv, &prop).await.unwrap();
+    bob.act(&conv, ActionInput::Rename { name: "Owl Parliament".into() }).await.unwrap();
     eventually("rename everywhere", || async { alice.community(&conv).await.unwrap().name == "Owl Parliament" }).await;
+    // Bob cannot act against the owner, even holding a role.
+    let alice_id = alice.community(&conv).await.unwrap().my_id;
+    assert!(bob.act(&conv, ActionInput::Kick { member: alice_id, reason: String::new() }).await.is_err());
+
+    // --- Channel overwrites: Bob may no longer post in #general --------------------
+    alice
+        .act(&conv, ActionInput::SetOverwrite {
+            scope: "channel".into(),
+            scope_id: general.clone(),
+            target: "member".into(),
+            target_id: bob_id.clone(),
+            allow: 0,
+            deny: 1,
+        })
+        .await
+        .unwrap();
+    // Whether Bob's client has heard yet or not, the message never reaches Alice.
+    let _ = bob.send_message(&conv, &general, "should be dropped", None).await;
+    eventually("bob sees the overwrite", || async {
+        bob.community(&conv).await.unwrap().channels.iter().any(|c| c.id == general && c.my_perms & 1 == 0)
+    })
+    .await;
+    assert!(bob.send_message(&conv, &general, "refused locally", None).await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!texts(&alice, &conv, &general).await.contains(&"should be dropped".to_string()));
+    alice
+        .act(&conv, ActionInput::ClearOverwrite {
+            scope: "channel".into(),
+            scope_id: general.clone(),
+            target: "member".into(),
+            target_id: bob_id.clone(),
+        })
+        .await
+        .unwrap();
+    eventually("bob may post again", || async {
+        bob.community(&conv).await.unwrap().channels.iter().any(|c| c.id == general && c.my_perms & 1 == 1)
+    })
+    .await;
 
     // --- Voice key agreement: both derive the same SFrame key -------------------------
     let voice = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.kind == "voice").unwrap().id.clone();
@@ -211,7 +245,7 @@ async fn kicked_member_can_rejoin() {
     let alice = client(&dir, "alice", &relay).await;
     let bob = client(&dir, "bob", &relay).await;
 
-    let conv = alice.create_community("Rejoin Test", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Rejoin Test").await.unwrap();
     let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
     bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
     eventually("bob joined", || async { conv_ids(&bob).await.contains(&conv) }).await;

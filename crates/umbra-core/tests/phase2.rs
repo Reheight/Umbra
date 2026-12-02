@@ -3,7 +3,7 @@
 
 use std::{future::Future, time::Duration};
 
-use umbra_core::{ActionInput, Anonymity, Core, CoreError, GovModelInput, NotifyMode, Prefs, Settings};
+use umbra_core::{ActionInput, Anonymity, Core, CoreError, NotifyMode, Prefs, Settings};
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_relay::{Relay, RelayConfig, router};
 
@@ -49,7 +49,7 @@ async fn has(c: &Core, conv: &str, channel: &str, text: &str) -> bool {
 
 /// Alice founds a community and Bob joins. Returns (conv, #general).
 async fn pair(alice: &Core, bob: &Core) -> (String, String) {
-    let conv = alice.create_community("Night Owls", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Night Owls").await.unwrap();
     let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
     let link = alice.create_invite(&conv, 10, 24).await.unwrap();
     bob.join(&link).await.unwrap();
@@ -173,7 +173,7 @@ async fn prefs_and_mute_survive_a_restart() {
     let relay = spawn_relay().await;
     let dir = tempfile::tempdir().unwrap();
     let alice = client(&dir, "alice", &relay).await;
-    let conv = alice.create_community("Solo", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Solo").await.unwrap();
 
     assert_eq!(alice.prefs(), Prefs::default());
     assert_eq!((Prefs::default().auto_lock_minutes, Prefs::default().lock_with_system), (15, true));

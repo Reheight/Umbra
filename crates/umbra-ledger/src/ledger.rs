@@ -381,7 +381,7 @@ mod tests {
         assert!(matches!(out.rejected[0].1, Reject::MissingPerm(_)));
         // founder can
         let (_, out) = s.ledger.author(&s.founder, OpKind::Act(Action::Ban { member: m0, reason: "spam".into() }), T0 + 101);
-        assert_eq!(out.effects, vec![Effect::MemberRemoved(m0)]);
+        assert_eq!(out.effects, vec![Effect::MemberRemoved(m0), Effect::AccessChanged]);
         let st = s.ledger.state().unwrap();
         assert!(st.banned.contains_key(&m0));
         assert!(!st.members.contains_key(&m0));
@@ -391,75 +391,22 @@ mod tests {
     }
 
     #[test]
-    fn democracy_requires_vote() {
-        let mut s = setup(GovModel::Democracy { quorum_pct: 50, pass_pct: 60 }, 4);
-        let target = s.others[3].verifying_key().id();
-        let ban = Action::Ban { member: target, reason: "abuse".into() };
-        // even the founder (ADMIN) can't ban directly
-        let (_, out) = s.ledger.author(&s.founder, OpKind::Act(ban.clone()), T0 + 100);
-        assert_eq!(out.rejected[0].1, Reject::NeedsProposal);
-        // but low-impact moderation is direct
-        let (_, out) = s.ledger.author(
-            &s.founder,
-            OpKind::Act(Action::DeleteMessage { channel: [1; 16], message: [2; 16], reason: "spam".into() }),
-            T0 + 100,
-        );
-        assert!(out.rejected.is_empty());
-
-        let (prop, _) = s.ledger.author(
+    fn voting_ops_are_rejected() {
+        let mut s = setup(GovModel::Democracy { quorum_pct: 50, pass_pct: 60 }, 2);
+        let target = s.others[1].verifying_key().id();
+        // An old democratic genesis now works as owner plus roles.
+        let (_, out) = s.ledger.author(&s.founder, OpKind::Act(Action::Ban { member: target, reason: "x".into() }), T0 + 100);
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        let (prop, out) = s.ledger.author(
             &s.others[0],
-            OpKind::Propose { action: ban, expires_ts: T0 + DAY, rationale: "harassment".into() },
+            OpKind::Propose { action: Action::Rename { name: "New".into() }, expires_ts: T0 + DAY, rationale: String::new() },
             T0 + 200,
         );
-        let ph = prop.hash();
-        // 1 of 5 yes (proposer): quorum not met
-        let (_, out) = s.ledger.author(&s.others[1], OpKind::Enact { proposal: ph }, T0 + 300);
-        assert_eq!(out.rejected[0].1, Reject::NotPassed);
-        s.ledger.author(&s.others[1], OpKind::Vote { proposal: ph, choice: VoteChoice::Yes }, T0 + 301);
-        s.ledger.author(&s.others[2], OpKind::Vote { proposal: ph, choice: VoteChoice::Yes }, T0 + 302);
-        s.ledger.author(&s.founder, OpKind::Vote { proposal: ph, choice: VoteChoice::No }, T0 + 303);
-        let t = s.ledger.state().unwrap().tally(&s.ledger.state().unwrap().proposals[&ph]);
-        assert_eq!((t.yes, t.no, t.eligible), (3, 1, 5));
-        assert!(t.passes);
-        let (_, out) = s.ledger.author(&s.others[1], OpKind::Enact { proposal: ph }, T0 + 400);
-        assert!(out.effects.contains(&Effect::MemberRemoved(target)));
-        // can't enact twice
-        let (_, out) = s.ledger.author(&s.others[1], OpKind::Enact { proposal: ph }, T0 + 401);
-        assert_eq!(out.rejected[0].1, Reject::Duplicate);
-        // expired proposals can't be enacted
-        let (p2, _) = s.ledger.author(
-            &s.others[0],
-            OpKind::Propose { action: Action::Rename { name: "New".into() }, expires_ts: T0 + 500, rationale: String::new() },
-            T0 + 450,
-        );
-        for k in &s.others[1..3] {
-            s.ledger.author(k, OpKind::Vote { proposal: p2.hash(), choice: VoteChoice::Yes }, T0 + 460);
-        }
-        let (_, out) = s.ledger.author(&s.others[1], OpKind::Enact { proposal: p2.hash() }, T0 + DAY * 2);
-        assert_eq!(out.rejected[0].1, Reject::Expired);
-    }
-
-    #[test]
-    fn liquid_delegation() {
-        let mut s = setup(GovModel::Liquid { quorum_pct: 60, pass_pct: 50 }, 4);
-        let m0 = s.others[0].verifying_key().id();
-        // m1, m2 delegate to m0; m3 delegates to m1 (transitive)
-        for (i, k) in s.others[1..].iter().enumerate() {
-            let to = if i == 2 { s.others[1].verifying_key().id() } else { m0 };
-            let (_, out) = s.ledger.author(k, OpKind::Delegate { to: Some(to) }, T0 + 50);
-            assert!(out.rejected.is_empty());
-        }
-        let (p, _) = s.ledger.author(
-            &s.others[0],
-            OpKind::Propose { action: Action::Rename { name: "Liquid".into() }, expires_ts: T0 + DAY, rationale: String::new() },
-            T0 + 100,
-        );
-        let st = s.ledger.state().unwrap();
-        let t = st.tally(&st.proposals[&p.hash()]);
-        assert_eq!(t.yes, 4); // m0 + 3 delegators
-        let (_, out) = s.ledger.author(&s.founder, OpKind::Enact { proposal: p.hash() }, T0 + 200);
-        assert!(out.rejected.is_empty());
-        assert_eq!(s.ledger.state().unwrap().name, "Liquid");
+        assert_eq!(out.rejected[0].1, Reject::VotingRemoved);
+        let (_, out) = s.ledger.author(&s.others[0], OpKind::Vote { proposal: prop.hash(), choice: VoteChoice::Yes }, T0 + 201);
+        assert_eq!(out.rejected[0].1, Reject::VotingRemoved);
+        let (_, out) = s.ledger.author(&s.founder, OpKind::Act(Action::SetGovernance { model: GovModel::FounderLed }), T0 + 202);
+        assert_eq!(out.rejected[0].1, Reject::VotingRemoved);
     }
 
     #[test]
@@ -554,19 +501,24 @@ mod tests {
             /// Any delivery order of the same op set yields an identical state.
             #[test]
             fn order_independence(seed in any::<u64>()) {
-                let s = setup(GovModel::Democracy { quorum_pct: 40, pass_pct: 50 }, 3);
+                let s = setup(GovModel::FounderLed, 3);
                 let mut l = s.ledger;
                 let mut ops = s.all_ops.clone();
                 let target = s.others[2].verifying_key().id();
-                let (p, _) = l.author(&s.others[0], OpKind::Propose {
-                    action: Action::Ban { member: target, reason: String::new() },
-                    expires_ts: T0 + DAY, rationale: String::new() }, T0 + 100);
-                ops.push(p.clone());
-                ops.push(l.author(&s.others[1], OpKind::Vote { proposal: p.hash(), choice: VoteChoice::Yes }, T0 + 110).0);
+                let mod_role = [7; 16];
+                ops.push(l.author(&s.founder, OpKind::Act(Action::CreateRole {
+                    id: mod_role, name: "Mod".into(), color: 1, perms: Perms::KICK | Perms::MANAGE_CHANNELS }), T0 + 100).0);
+                ops.push(l.author(&s.founder, OpKind::Act(Action::AssignRole {
+                    member: s.others[0].verifying_key().id(), role: mod_role }), T0 + 105).0);
                 ops.push(l.author(&s.founder, OpKind::Act(Action::CreateChannel {
                     id: [5; 16], name: "memes".into(), kind: ChannelKind::Text, topic: String::new(), category: "Text".into() }), T0 + 111).0);
-                ops.push(l.author(&s.others[2], OpKind::SetProfile { display_name: "z".into() }, T0 + 112).0);
-                ops.push(l.author(&s.others[0], OpKind::Enact { proposal: p.hash() }, T0 + 120).0);
+                ops.push(l.author(&s.others[0], OpKind::Act(Action::SetOverwrite {
+                    scope: Scope::Channel([5; 16]), target: Target::Role(EVERYONE_ROLE),
+                    allow: Perms::empty(), deny: Perms::VIEW_CHANNEL }), T0 + 112).0);
+                ops.push(l.author(&s.others[0], OpKind::Act(Action::MoveChannel {
+                    id: [5; 16], category: None, position: 0, sync: false }), T0 + 113).0);
+                ops.push(l.author(&s.others[2], OpKind::SetProfile { display_name: "z".into() }, T0 + 114).0);
+                ops.push(l.author(&s.founder, OpKind::Act(Action::Ban { member: target, reason: String::new() }), T0 + 120).0);
                 ops.push(l.author(&s.others[2], OpKind::SetProfile { display_name: "after-ban".into() }, T0 + 130).0);
                 let reference = postcard::to_stdvec(l.state().unwrap()).unwrap();
 
@@ -580,6 +532,7 @@ mod tests {
                 for op in ops { r.insert(op).unwrap(); }
                 prop_assert_eq!(postcard::to_stdvec(r.state().unwrap()).unwrap(), reference);
                 prop_assert!(r.state().unwrap().banned.contains_key(&target));
+                prop_assert!(r.state().unwrap().is_private(&[5; 16]));
             }
         }
     }

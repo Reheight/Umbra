@@ -1,32 +1,63 @@
 // In-browser demo backend. It mimics umbra-core's API with in-memory data, so
 // the UI can be developed and previewed without the Rust core. No crypto or
-// networking happens here.
+// networking happens here, but roles and channel permissions follow the same
+// rules as umbra-ledger so the settings screens behave realistically.
 
 import type { Backend } from './backend';
-import type {
-	ActionInput,
-	Channel,
-	Community,
-	ConvList,
-	CoreEvent,
-	Device,
-	Member,
-	Message,
-	Profile,
-	Proposal,
-	Settings,
-	VoteChoice
-} from './types';
-import { P } from './types';
+import type { ActionInput, Category, Channel, ChannelKind, Community, ConvList, CoreEvent, Device, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
+import { P, OWNER_RANK } from './types';
 import { randomHex } from './util';
 
 const WORDS =
 	'abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual'.split(
 		' '
 	);
+const EVERYONE = '00'.repeat(16);
 
+// Permission maths with BigInt: Administrator is bit 62.
+const B = (n: number) => BigInt(n);
+const N = (b: bigint) => Number(b);
+const has = (p: bigint, bit: number) => (p & B(bit)) !== 0n;
+const ALL = (1n << 25n) - 1n + B(P.ADMIN);
+const DEFAULT_EVERYONE =
+	P.SEND_MESSAGES + P.INVITE + P.CONNECT_VOICE + P.ATTACH_FILES + P.VIEW_CHANNEL + P.READ_HISTORY + P.CHANGE_NICKNAME + P.ADD_REACTIONS + P.SPEAK + P.VIDEO;
+
+interface RawMember {
+	id: string;
+	displayName: string;
+	nick: string | null;
+	roles: string[];
+	timeoutUntil: number;
+	fingerprint: string;
+	joined: number;
+}
+interface RawChannel {
+	id: string;
+	name: string;
+	kind: ChannelKind;
+	topic: string;
+	category: string | null;
+	position: number;
+	synced: boolean;
+	overwrites: Overwrite[];
+	slowmode: number;
+	pins: string[];
+}
 interface Conv {
-	c: Community;
+	id: string;
+	name: string;
+	owner: string;
+	rules: string;
+	icon: string | null;
+	members: RawMember[];
+	roles: Omit<Role, 'members'>[];
+	categories: Category[];
+	channels: RawChannel[];
+	modLog: ModLog[];
+	banned: [string, string][];
+	relays: string[];
+	blocklists: string[];
+	ops: number;
 	msgs: Map<string, Message[]>;
 }
 
@@ -41,13 +72,128 @@ function mention(h: string): string {
 function md(s: string): string {
 	return mention(
 		'<p>' +
-		esc(s)
-			.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-			.replace(/\*(.+?)\*/g, '<em>$1</em>')
-			.replace(/`(.+?)`/g, '<code>$1</code>')
-			.replace(/\n/g, '<br>') +
-		'</p>'
+			esc(s)
+				.replace(/\|\|(.+?)\|\|/g, '<span class="spoiler">$1</span>')
+				.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+				.replace(/\*(.+?)\*/g, '<em>$1</em>')
+				.replace(/`(.+?)`/g, '<code>$1</code>')
+				.replace(/\n/g, '<br>') +
+			'</p>'
 	);
+}
+
+// ---- the permission model, mirroring umbra-ledger's State
+
+function basePerms(c: Conv, member: string): bigint {
+	if (member === c.owner) return ALL;
+	const m = c.members.find((x) => x.id === member);
+	if (!m) return 0n;
+	let p = B(c.roles.find((r) => r.id === EVERYONE)?.perms ?? 0);
+	for (const id of m.roles) p |= B(c.roles.find((r) => r.id === id)?.perms ?? 0);
+	return has(p, P.ADMIN) ? ALL : p;
+}
+
+function rank(c: Conv, member: string): number {
+	if (member === c.owner) return OWNER_RANK;
+	const m = c.members.find((x) => x.id === member);
+	return Math.max(0, ...(m?.roles.map((id) => c.roles.find((r) => r.id === id)?.position ?? 0) ?? []));
+}
+
+function owsOf(c: Conv, ch: RawChannel): Overwrite[] {
+	if (ch.synced && ch.category) return c.categories.find((k) => k.id === ch.category)?.overwrites ?? [];
+	return ch.overwrites;
+}
+
+function apply(p: bigint, o: { allow: number; deny: number }): bigint {
+	return (p & ~B(o.deny)) | B(o.allow);
+}
+
+function channelPerms(c: Conv, member: string, ch: RawChannel): bigint {
+	const base = basePerms(c, member);
+	if (has(base, P.ADMIN)) return base;
+	const m = c.members.find((x) => x.id === member);
+	if (!m) return 0n;
+	const ows = owsOf(c, ch);
+	let p = base;
+	const ev = ows.find((o) => o.kind === 'role' && o.id === EVERYONE);
+	if (ev) p = apply(p, ev);
+	let allow = 0n;
+	let deny = 0n;
+	for (const o of ows) {
+		if (o.kind === 'role' && o.id !== EVERYONE && m.roles.includes(o.id)) {
+			allow |= B(o.allow);
+			deny |= B(o.deny);
+		}
+	}
+	p = (p & ~deny) | allow;
+	const mo = ows.find((o) => o.kind === 'member' && o.id === member);
+	if (mo) p = apply(p, mo);
+	return has(p, P.VIEW_CHANNEL) ? p : 0n;
+}
+
+function isPrivate(c: Conv, ch: RawChannel): boolean {
+	const ev = owsOf(c, ch).find((o) => o.kind === 'role' && o.id === EVERYONE);
+	const base = B(c.roles.find((r) => r.id === EVERYONE)?.perms ?? 0);
+	return !has(ev ? apply(base, ev) : base, P.VIEW_CHANNEL);
+}
+
+function memberDto(c: Conv, m: RawMember): Member {
+	const roles = m.roles
+		.map((id) => c.roles.find((r) => r.id === id))
+		.filter((r): r is Omit<Role, 'members'> => !!r)
+		.sort((a, b) => b.position - a.position);
+	return {
+		id: m.id,
+		name: m.nick ?? m.displayName,
+		displayName: m.displayName,
+		nick: m.nick,
+		roles: m.roles,
+		color: roles.find((r) => r.color && r.color !== 0x99aab5)?.color ?? null,
+		hoist: roles.find((r) => r.hoist)?.id ?? null,
+		icon: roles.find((r) => r.icon)?.icon ?? '',
+		owner: m.id === c.owner,
+		timeoutUntil: m.timeoutUntil,
+		fingerprint: m.fingerprint,
+		joined: m.joined
+	};
+}
+
+function channelDto(c: Conv, ch: RawChannel, me: string): Channel {
+	return {
+		...structuredClone(ch),
+		overwrites: structuredClone(owsOf(c, ch)),
+		categoryName: c.categories.find((k) => k.id === ch.category)?.name ?? '',
+		private: isPrivate(c, ch),
+		myPerms: N(channelPerms(c, me, ch))
+	};
+}
+
+function view(c: Conv, me: string): Community {
+	const mine = basePerms(c, me);
+	return {
+		id: c.id,
+		name: c.name,
+		isDm: false,
+		status: 'active',
+		myId: me,
+		myPerms: N(mine),
+		myRank: rank(c, me),
+		rules: c.rules,
+		icon: c.icon,
+		members: c.members.map((m) => memberDto(c, m)),
+		roles: [...c.roles].sort((a, b) => b.position - a.position).map((r) => ({ ...r, members: c.members.filter((m) => m.roles.includes(r.id)).length || (r.id === EVERYONE ? c.members.length : 0) })),
+		categories: structuredClone([...c.categories].sort((a, b) => a.position - b.position)),
+		channels: c.channels.filter((ch) => channelPerms(c, me, ch) !== 0n).map((ch) => channelDto(c, ch, me)),
+		modLog: has(mine, P.VIEW_AUDIT_LOG) ? structuredClone(c.modLog) : [],
+		invites: [],
+		banned: structuredClone(c.banned),
+		relays: [...c.relays],
+		epoch: 42,
+		ledgerOps: c.ops,
+		owner: c.owner,
+		blocklists: [...c.blocklists],
+		blockedHashes: 0
+	};
 }
 
 export function mockBackend(): Backend {
@@ -77,110 +223,106 @@ export function mockBackend(): Backend {
 	};
 	const muted = new Set<string>();
 
-	const people: Member[] = [
-		['ada', 0x8b7cf6],
-		['bashō', null],
-		['cypher', 0x5eead4],
-		['dot', null],
-		['echo', null],
-		['ferris', 0xf59e0b]
-	].map(([name, color], i) => ({
+	const people: RawMember[] = ['ada', 'bashō', 'cypher', 'dot', 'echo', 'ferris'].map((name, i) => ({
 		id: randomHex(32),
-		name: name as string,
-		roles: i === 0 ? ['ff'.repeat(16)] : i === 2 ? ['mod'] : [],
-		color: color as number | null,
+		displayName: name,
+		nick: i === 5 ? 'ferris 🦀' : null,
+		roles: i === 0 ? ['admin'] : i === 2 ? ['mod'] : i === 4 ? ['crew'] : [],
 		timeoutUntil: 0,
 		fingerprint: randomHex(16).match(/.{4}/g)!.join('-'),
-		delegate: null,
 		joined: Date.now() - 86400000 * (30 - i)
 	}));
 
-	function mkCommunity(name: string, model: Community['model'], founderIsMe: boolean): Conv {
+	function mkCommunity(name: string, ownedByMe: boolean): Conv {
 		const id = randomHex(32);
-		const ch = (n: string, kind: Channel['kind'], category: string, position: number, topic = ''): Channel => ({
+		const text = randomHex(16);
+		const voice = randomHex(16);
+		const staff = randomHex(16);
+		const ch = (n: string, kind: ChannelKind, category: string | null, position: number, topic = '', overwrites: Overwrite[] = []): RawChannel => ({
 			id: randomHex(16),
 			name: n,
 			kind,
 			topic,
 			category,
-			position
+			position,
+			synced: overwrites.length === 0,
+			overwrites,
+			slowmode: 0,
+			pins: []
 		});
-		const channels = [
-			ch('welcome', 'announcement', 'Info', 0, 'Read the rules. Be kind.'),
-			ch('general', 'text', 'Text', 1, 'Anything goes (within the rules)'),
-			ch('crypto-talk', 'text', 'Text', 2, 'Post-quantum nerdery'),
-			ch('governance', 'text', 'Text', 3, 'Discuss proposals before voting'),
-			ch('Lounge', 'voice', 'Voice', 4),
-			ch('Study Hall', 'voice', 'Voice', 5)
-		];
-		const self: Member = {
+		const self: RawMember = {
 			id: me,
-			name: profile.displayName,
-			roles: founderIsMe ? ['ff'.repeat(16)] : [],
-			color: founderIsMe ? 0xf0b232 : null,
+			displayName: profile.displayName,
+			nick: null,
+			roles: ownedByMe ? [] : ['crew'],
 			timeoutUntil: 0,
 			fingerprint: profile.fingerprint,
-			delegate: null,
 			joined: Date.now() - 86400000 * 40
 		};
-		const members = [self, ...people];
-		const c: Community = {
+		const members = [self, ...people.map((p) => structuredClone(p))];
+		const owner = ownedByMe ? me : people[0].id;
+		const c: Conv = {
 			id,
 			name,
-			isDm: false,
-			status: 'active',
-			myId: me,
-			myPerms: founderIsMe ? P.ADMIN : P.SEND_MESSAGES + P.INVITE + P.PROPOSE + P.VOTE + P.CONNECT_VOICE + P.ATTACH_FILES,
-			model,
+			owner,
 			rules: '1. No doxxing.\n2. No illegal content.\n3. Disagree with ideas, not people.',
+			icon: null,
 			members,
 			roles: [
-				{ id: 'ff'.repeat(16), name: 'Founder', color: 0xf0b232, perms: P.ADMIN, position: 2 ** 32 - 1 },
-				{ id: 'mod', name: 'Moderator', color: 0x5eead4, perms: P.DELETE_MESSAGES + P.TIMEOUT + P.KICK, position: 1 },
-				{ id: '00'.repeat(16), name: 'everyone', color: 0x99aab5, perms: P.SEND_MESSAGES + P.VOTE + P.PROPOSE, position: 0 }
+				{ id: 'admin', name: 'Admin', color: 0xf0b232, perms: P.ADMIN, position: 3, hoist: true, mentionable: false, icon: '' },
+				{ id: 'mod', name: 'Moderator', color: 0x5eead4, perms: P.MANAGE_MESSAGES + P.TIMEOUT + P.KICK + P.VIEW_AUDIT_LOG + P.MANAGE_NICKNAMES, position: 2, hoist: true, mentionable: true, icon: '🛡️' },
+				{ id: 'crew', name: 'Crew', color: 0x8b7cf6, perms: 0, position: 1, hoist: false, mentionable: true, icon: '' },
+				{ id: EVERYONE, name: 'everyone', color: 0, perms: DEFAULT_EVERYONE, position: 0, hoist: false, mentionable: false, icon: '' }
 			],
-			channels,
-			proposals: [],
+			categories: [
+				{ id: text, name: 'Text Channels', position: 0, overwrites: [] },
+				{ id: staff, name: 'Staff', position: 1, overwrites: [{ kind: 'role', id: EVERYONE, allow: 0, deny: P.VIEW_CHANNEL }, { kind: 'role', id: 'mod', allow: P.VIEW_CHANNEL, deny: 0 }] },
+				{ id: voice, name: 'Voice Channels', position: 2, overwrites: [] }
+			],
+			channels: [
+				ch('welcome', 'announcement', null, 0, 'Read the rules. Be kind.'),
+				ch('general', 'text', text, 1, 'Anything goes (within the rules)'),
+				ch('crypto-talk', 'text', text, 2, 'Post-quantum nerdery'),
+				ch('mod-chat', 'text', staff, 3, 'Moderators only'),
+				ch('Lounge', 'voice', voice, 4),
+				ch('Study Hall', 'voice', voice, 5)
+			],
 			modLog: [],
-			invites: [],
 			banned: [],
 			relays: settings.relays,
-			epoch: 42,
-			ledgerOps: 318,
-			founder: founderIsMe ? me : people[0].id,
 			blocklists: [],
-			blockedHashes: 0
+			ops: 318,
+			msgs: new Map()
 		};
-		const msgs = new Map<string, Message[]>();
 		const lines = [
 			'has anyone benchmarked ML-KEM-768 encaps on ARM yet?',
 			'about **40µs** on an M-series, X25519 is still the cheap half',
 			'the hybrid combiner is basically free compared to the network round trip',
-			'reminder: proposal to add a #art channel closes tomorrow, go vote',
-			'voted yes. we need somewhere for the generative stuff',
+			'can we get an #art channel? somewhere for the generative stuff',
+			'+1, ||and a place to dump screenshots||',
 			'does the relay see who is talking to whom?',
 			'no, it only sees rotating mailbox IDs and padded blobs. even MLS commit metadata is inside the envelope',
 			'and with Tor on, it does not see your IP either',
 			'nice. what happens if a relay goes down?',
 			'clients write to every relay in the community list, so the others keep working'
 		];
-		const general = channels[1].id;
+		const general = c.channels[1];
 		const list: Message[] = [];
 		let t = Date.now() - 1000 * 60 * 60 * 30;
 		for (let i = 0; i < 160; i++) {
-			const a = members[(i * 7 + (i % 3)) % members.length];
+			const a = memberDto(c, members[(i * 7 + (i % 3)) % members.length]);
 			t += 1000 * (30 + ((i * 97) % 900));
-			const text = lines[i % lines.length];
+			const body = lines[i % lines.length];
 			list.push({
 				id: randomHex(16),
-				channel: general,
+				channel: general.id,
 				author: a.id,
 				authorName: a.name,
 				authorColor: a.color,
 				ts: t,
 				lamport: i + 1,
-				text,
-				html: md(text),
+				text: body,
+				html: md(body),
 				replyTo: null,
 				attachments: [],
 				edited: null,
@@ -188,68 +330,32 @@ export function mockBackend(): Backend {
 				removedByMods: i === 40,
 				retracted: false,
 				mine: a.id === me,
-				mentionsMe: a.id !== me && /@you\b/.test(text)
+				mentionsMe: a.id !== me && /@you\b/.test(body),
+				pinned: i === 12
 			});
 		}
-		msgs.set(general, list);
-		const prop = (summary: string, yes: number, no: number, rationale: string): Proposal => ({
-			id: randomHex(32),
-			author: people[1].id,
-			authorName: people[1].name,
-			summary,
-			rationale,
-			created: Date.now() - 3600_000 * 20,
-			expires: Date.now() + 3600_000 * 28,
-			enacted: false,
-			expired: false,
-			myVote: null,
-			tally: { yes, no, abstain: 0, eligible: members.length, passes: yes * 2 > members.length },
-			votes: []
-		});
-		c.proposals = [
-			prop('Create text channel #art', 3, 1, 'A home for generative art and screenshots.'),
-			prop('Change governance to liquid democracy (40% quorum, 60% to pass)', 2, 2, 'Lets people delegate when they are busy.')
-		];
+		general.pins = [list[12].id];
+		c.msgs.set(general.id, list);
 		c.modLog = [
-			{
-				op: randomHex(32),
-				ts: Date.now() - 7200_000,
-				actor: people[2].id,
-				actorName: people[2].name,
-				summary: 'Remove a message in #general (spam link)',
-				viaProposal: null
-			},
-			{
-				op: randomHex(32),
-				ts: Date.now() - 86400_000 * 2,
-				actor: people[0].id,
-				actorName: people[0].name,
-				summary: 'Ban mallory (doxxing)',
-				viaProposal: randomHex(32)
-			}
+			{ op: randomHex(32), ts: Date.now() - 7200_000, actor: people[2].id, actorName: 'cypher', kind: 'message', summary: 'Removed a message in #general (spam link)' },
+			{ op: randomHex(32), ts: Date.now() - 86400_000 * 2, actor: people[0].id, actorName: 'ada', kind: 'ban', summary: 'Banned mallory (doxxing)' }
 		];
-		return { c, msgs };
+		return c;
 	}
 
 	const convs = new Map<string, Conv>();
 	if (created) {
-		const a = mkCommunity('Umbra Commons', { type: 'liquid', threshold: null, quorum: 40, pass: 60 }, false);
-		const b = mkCommunity('Lattice Lab', { type: 'founderLed', threshold: null, quorum: null, pass: null }, true);
-		convs.set(a.c.id, a);
-		convs.set(b.c.id, b);
+		const a = mkCommunity('Umbra Commons', false);
+		const b = mkCommunity('Lattice Lab', true);
+		convs.set(a.id, a);
+		convs.set(b.id, b);
 	}
 
 	const list = (): ConvList => ({
-		convs: [...convs.values()].map(({ c }) => ({
-			id: c.id,
-			name: c.name,
-			isDm: c.isDm,
-			status: c.status,
-			myId: c.myId,
-			memberCount: c.members.length,
-			channels: c.channels,
-			muted: muted.has(c.id)
-		})),
+		convs: [...convs.values()].map((c) => {
+			const v = view(c, me);
+			return { id: c.id, name: c.name, isDm: false, status: 'active', myId: me, memberCount: c.members.length, channels: v.channels, muted: muted.has(c.id), icon: c.icon };
+		}),
 		pending: [],
 		dmRequests: []
 	});
@@ -260,14 +366,16 @@ export function mockBackend(): Backend {
 		return c;
 	}
 
-	function mkMsg(conv: Conv, channel: string, author: Member, text: string, replyTo: string | null = null): Message {
+	function mkMsg(conv: Conv, channel: string, author: string, text: string, replyTo: string | null = null): Message {
 		const arr = conv.msgs.get(channel) ?? [];
+		const raw = conv.members.find((m) => m.id === author)!;
+		const a = memberDto(conv, raw);
 		const m: Message = {
 			id: randomHex(16),
 			channel,
-			author: author.id,
-			authorName: author.name,
-			authorColor: author.color,
+			author: a.id,
+			authorName: a.name,
+			authorColor: a.color,
 			ts: Date.now(),
 			lamport: (arr.at(-1)?.lamport ?? 0) + 1,
 			text,
@@ -278,8 +386,9 @@ export function mockBackend(): Backend {
 			reactions: [],
 			removedByMods: false,
 			retracted: false,
-			mine: author.id === me,
-			mentionsMe: author.id !== me && /@you\b/.test(text)
+			mine: a.id === me,
+			mentionsMe: a.id !== me && /@you\b/.test(text),
+			pinned: false
 		};
 		arr.push(m);
 		conv.msgs.set(channel, arr);
@@ -290,6 +399,206 @@ export function mockBackend(): Backend {
 		for (const arr of conv.msgs.values()) {
 			const m = arr.find((x) => x.id === id);
 			if (m) return m;
+		}
+	}
+
+	/** Rejects what umbra-ledger would reject, with the same wording. */
+	function check(c: Conv, ok: boolean, why = 'not allowed: missing permission') {
+		if (!ok) throw why;
+	}
+
+	function perform(c: Conv, act: ActionInput): string {
+		const p = basePerms(c, me);
+		const can = (bit: number) => has(p, bit);
+		const myRank = rank(c, me);
+		const owner = c.owner === me;
+		const roleBelow = (id: string) => owner || (c.roles.find((r) => r.id === id)?.position ?? OWNER_RANK) < myRank;
+		const memberBelow = (id: string) => id !== c.owner && (owner || rank(c, id) < myRank);
+		const chan = (id: string) => c.channels.find((x) => x.id === id) ?? (() => { throw 'not found: channel'; })();
+		const mem = (id: string) => c.members.find((x) => x.id === id) ?? (() => { throw 'not found: member'; })();
+		const nameOf = (id: string) => {
+			const m = c.members.find((x) => x.id === id);
+			return m ? (m.nick ?? m.displayName) : id.slice(0, 8);
+		};
+		switch (act.type) {
+			case 'createChannel': {
+				check(c, can(P.MANAGE_CHANNELS));
+				c.channels.push({ id: randomHex(16), name: act.name, kind: act.kind, topic: act.topic, category: act.category, position: c.channels.length, synced: !!act.category, overwrites: [], slowmode: 0, pins: [] });
+				return `Created ${act.kind === 'voice' ? '' : '#'}${act.name}|createChannel`;
+			}
+			case 'editChannel': {
+				check(c, can(P.MANAGE_CHANNELS));
+				const ch = chan(act.id);
+				ch.name = act.name;
+				ch.topic = act.topic;
+				return `Edited #${act.name}|editChannel`;
+			}
+			case 'deleteChannel': {
+				check(c, can(P.MANAGE_CHANNELS));
+				const ch = chan(act.id);
+				c.channels = c.channels.filter((x) => x !== ch);
+				return `Deleted #${ch.name}|deleteChannel`;
+			}
+			case 'moveChannel': {
+				check(c, can(P.MANAGE_CHANNELS));
+				const ch = chan(act.id);
+				if (act.category !== ch.category && !act.sync) ch.overwrites = structuredClone(owsOf(c, ch));
+				ch.category = act.category;
+				ch.synced = act.sync && !!act.category;
+				const sib = c.channels.filter((x) => x.category === act.category && x !== ch).sort((a, b) => a.position - b.position);
+				sib.splice(Math.min(act.position, sib.length), 0, ch);
+				sib.forEach((x, i) => (x.position = i));
+				return `Moved #${ch.name}|moveChannel`;
+			}
+			case 'setSlowmode': {
+				check(c, can(P.MANAGE_CHANNELS));
+				chan(act.channel).slowmode = act.secs;
+				return `Set slowmode in #${chan(act.channel).name} to ${act.secs}s|editChannel`;
+			}
+			case 'createCategory':
+				check(c, can(P.MANAGE_CHANNELS));
+				c.categories.push({ id: randomHex(16), name: act.name, position: c.categories.length, overwrites: [] });
+				return `Created category ${act.name}|category`;
+			case 'editCategory': {
+				check(c, can(P.MANAGE_CHANNELS));
+				const k = c.categories.find((x) => x.id === act.id)!;
+				k.name = act.name;
+				return `Renamed category to ${act.name}|category`;
+			}
+			case 'deleteCategory':
+				check(c, can(P.MANAGE_CHANNELS));
+				for (const ch of c.channels) if (ch.category === act.id) {
+					if (ch.synced) ch.overwrites = structuredClone(owsOf(c, ch));
+					ch.category = null;
+					ch.synced = false;
+				}
+				c.categories = c.categories.filter((x) => x.id !== act.id);
+				return 'Deleted a category|category';
+			case 'reorderCategories':
+				check(c, can(P.MANAGE_CHANNELS));
+				act.order.forEach((id, i) => {
+					const k = c.categories.find((x) => x.id === id);
+					if (k) k.position = i;
+				});
+				return 'Reordered categories|category';
+			case 'setOverwrite':
+			case 'clearOverwrite': {
+				check(c, can(P.MANAGE_CHANNELS) || can(P.MANAGE_ROLES));
+				let list: Overwrite[];
+				if (act.scope === 'category') list = c.categories.find((k) => k.id === act.scopeId)!.overwrites;
+				else {
+					const ch = chan(act.scopeId);
+					if (ch.synced) {
+						ch.overwrites = structuredClone(owsOf(c, ch));
+						ch.synced = false;
+					}
+					list = ch.overwrites;
+				}
+				if (act.type === 'setOverwrite') check(c, ((B(act.allow) | B(act.deny)) & ~p) === 0n, 'not allowed: you cannot grant permissions you lack');
+				const i = list.findIndex((o) => o.kind === act.target && o.id === act.targetId);
+				if (i >= 0) list.splice(i, 1);
+				if (act.type === 'setOverwrite') list.push({ kind: act.target, id: act.targetId, allow: act.allow, deny: act.deny });
+				return `Changed permissions|permissions`;
+			}
+			case 'createRole':
+				check(c, can(P.MANAGE_ROLES));
+				check(c, (B(act.perms) & ~p) === 0n, 'not allowed: you cannot grant permissions you lack');
+				for (const r of c.roles) if (r.id !== EVERYONE) r.position++;
+				c.roles.push({ id: randomHex(16), name: act.name, color: act.color, perms: act.perms, position: 1, hoist: false, mentionable: false, icon: '' });
+				return `Created role ${act.name}|role`;
+			case 'editRole': {
+				check(c, can(P.MANAGE_ROLES) && (act.id === EVERYONE || roleBelow(act.id)), 'not allowed: role is above yours');
+				const r = c.roles.find((x) => x.id === act.id)!;
+				check(c, ((B(act.perms) ^ B(r.perms)) & ~p) === 0n, 'not allowed: you cannot grant permissions you lack');
+				Object.assign(r, { name: act.name, color: act.color, perms: act.perms });
+				return `Edited role ${act.name}|role`;
+			}
+			case 'setRoleStyle': {
+				check(c, can(P.MANAGE_ROLES) && roleBelow(act.id), 'not allowed: role is above yours');
+				Object.assign(c.roles.find((x) => x.id === act.id)!, { hoist: act.hoist, mentionable: act.mentionable, icon: act.icon });
+				return 'Changed a role style|role';
+			}
+			case 'reorderRoles':
+				check(c, can(P.MANAGE_ROLES));
+				act.order.forEach((id, i) => {
+					const r = c.roles.find((x) => x.id === id);
+					if (r && roleBelow(id)) r.position = i + 1;
+				});
+				return 'Reordered roles|role';
+			case 'deleteRole':
+				check(c, can(P.MANAGE_ROLES) && roleBelow(act.id), 'not allowed: role is above yours');
+				c.roles = c.roles.filter((r) => r.id !== act.id);
+				for (const m of c.members) m.roles = m.roles.filter((r) => r !== act.id);
+				return 'Deleted a role|role';
+			case 'assignRole':
+			case 'unassignRole': {
+				check(c, can(P.MANAGE_ROLES) && roleBelow(act.role) && (act.member === me || memberBelow(act.member)), 'not allowed: role or member is above yours');
+				const m = mem(act.member);
+				m.roles = m.roles.filter((r) => r !== act.role);
+				if (act.type === 'assignRole') m.roles.push(act.role);
+				return `${act.type === 'assignRole' ? 'Gave' : 'Took'} ${c.roles.find((r) => r.id === act.role)?.name} ${act.type === 'assignRole' ? 'to' : 'from'} ${nameOf(act.member)}|memberRoles`;
+			}
+			case 'setNickname':
+				check(c, act.member === me ? can(P.CHANGE_NICKNAME) || can(P.MANAGE_NICKNAMES) : can(P.MANAGE_NICKNAMES) && memberBelow(act.member));
+				mem(act.member).nick = act.nick || null;
+				return `Changed ${nameOf(act.member)}'s nickname|nickname`;
+			case 'transferOwnership':
+				check(c, owner, 'not allowed: only the owner can do this');
+				c.owner = mem(act.to).id;
+				return `Transferred ownership to ${nameOf(act.to)}|ownership`;
+			case 'kick':
+			case 'ban':
+				check(c, can(act.type === 'kick' ? P.KICK : P.BAN) && memberBelow(act.member), 'not allowed: member is above you');
+				c.members = c.members.filter((m) => m.id !== act.member);
+				if (act.type === 'ban') c.banned.push([act.member, act.reason]);
+				return `${act.type === 'kick' ? 'Kicked' : 'Banned'} ${act.member.slice(0, 8)}${act.reason ? ` (${act.reason})` : ''}|${act.type}`;
+			case 'unban':
+				check(c, can(P.BAN));
+				c.banned = c.banned.filter(([id]) => id !== act.member);
+				return 'Lifted a ban|ban';
+			case 'timeout':
+				check(c, can(P.TIMEOUT) && memberBelow(act.member), 'not allowed: member is above you');
+				mem(act.member).timeoutUntil = act.seconds ? Date.now() + act.seconds * 1000 : 0;
+				return `${act.seconds ? 'Timed out' : 'Lifted the timeout of'} ${nameOf(act.member)}|timeout`;
+			case 'deleteMessage':
+			case 'restoreMessage':
+			case 'pin':
+			case 'unpin': {
+				check(c, has(channelPerms(c, me, chan(act.channel)), P.MANAGE_MESSAGES));
+				const m = findMsg(c, act.message);
+				const ch = chan(act.channel);
+				if (m) {
+					if (act.type === 'deleteMessage') m.removedByMods = true;
+					else if (act.type === 'restoreMessage') m.removedByMods = false;
+					else {
+						m.pinned = act.type === 'pin';
+						ch.pins = ch.pins.filter((x) => x !== m.id);
+						if (m.pinned) ch.pins.unshift(m.id);
+					}
+					emit({ type: 'messageUpserted', conv: c.id, message: structuredClone(m) });
+				}
+				return act.type === 'pin' || act.type === 'unpin' ? `${act.type === 'pin' ? 'Pinned' : 'Unpinned'} a message in #${ch.name}|pin` : `Removed a message in #${ch.name}|message`;
+			}
+			case 'setRelays':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.relays = act.relays;
+				return 'Changed relays|community';
+			case 'setBlocklists':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.blocklists = act.lists;
+				return 'Changed blocklists|community';
+			case 'setRules':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.rules = act.rules;
+				return 'Changed the rules|community';
+			case 'rename':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.name = act.name;
+				return `Renamed the community to ${act.name}|community`;
+			case 'setIcon':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.icon = act.icon ? `data:image/webp;base64,${act.icon}` : null;
+				return 'Changed the icon|community';
 		}
 	}
 
@@ -306,8 +615,8 @@ export function mockBackend(): Backend {
 			localStorage.setItem('umbra-demo', '1');
 			profile.displayName = a.displayName;
 			Object.assign(settings, a.settings);
-			const x = mkCommunity('Umbra Commons', { type: 'liquid', threshold: null, quorum: 40, pass: 60 }, false);
-			convs.set(x.c.id, x);
+			const x = mkCommunity('Umbra Commons', false);
+			convs.set(x.id, x);
 			return Array.from({ length: 24 }, (_, i) => WORDS[(i * 7) % WORDS.length]).join(' ');
 		},
 		restore_profile: () => {
@@ -317,8 +626,8 @@ export function mockBackend(): Backend {
 		unlock: (a) => {
 			if (!a.passphrase) throw 'wrong passphrase';
 			if (convs.size === 0) {
-				const x = mkCommunity('Umbra Commons', { type: 'liquid', threshold: null, quorum: 40, pass: 60 }, false);
-				convs.set(x.c.id, x);
+				const x = mkCommunity('Umbra Commons', false);
+				convs.set(x.id, x);
 			}
 		},
 		lock: () => undefined,
@@ -383,13 +692,13 @@ export function mockBackend(): Backend {
 		},
 		status: () => ({ relays: settings.relays.map((r) => [r, true]), peers: 3, anonymity: settings.anonymity }),
 		conversations: list,
-		community: (a) => structuredClone(get(a.conv).c),
+		community: (a) => view(get(a.conv), me),
 		create_community: (a) => {
-			const x = mkCommunity(a.name, { type: a.model.type, threshold: a.model.threshold ?? null, quorum: a.model.quorum ?? null, pass: a.model.pass ?? null }, true);
+			const x = mkCommunity(a.name, true);
 			x.msgs.clear();
-			convs.set(x.c.id, x);
+			convs.set(x.id, x);
 			emit({ type: 'convListChanged' });
-			return x.c.id;
+			return x.id;
 		},
 		create_invite: () => 'umbra://join/DEMO' + randomHex(48),
 		revoke_invite: () => undefined,
@@ -398,6 +707,8 @@ export function mockBackend(): Backend {
 		},
 		cancel_join: () => undefined,
 		leave: (a) => {
+			const c = get(a.conv);
+			if (c.owner === me && c.members.length > 1) throw 'not allowed: transfer ownership before leaving';
 			convs.delete(a.conv);
 			emit({ type: 'convListChanged' });
 		},
@@ -412,14 +723,16 @@ export function mockBackend(): Backend {
 		},
 		send_message: (a) => {
 			const conv = get(a.conv);
-			const self = conv.c.members.find((m) => m.id === me)!;
-			const m = mkMsg(conv, a.channel, self, a.text, a.replyTo ?? null);
+			const ch = conv.channels.find((x) => x.id === a.channel);
+			if (ch && !has(channelPerms(conv, me, ch), P.SEND_MESSAGES)) throw 'not allowed: you cannot post in this channel';
+			const m = mkMsg(conv, a.channel, me, a.text, a.replyTo ?? null);
 			setTimeout(() => {
-				const who = people[Math.floor(Math.random() * people.length)];
-				emit({ type: 'typing', conv: a.conv, channel: a.channel, member: who.id, name: who.name });
+				const who = conv.members.filter((x) => x.id !== me)[Math.floor(Math.random() * (conv.members.length - 1))];
+				if (!who) return;
+				emit({ type: 'typing', conv: a.conv, channel: a.channel, member: who.id, name: who.nick ?? who.displayName });
 				setTimeout(() => {
 					const replies = ['agreed', 'interesting, say more?', '🔐 nice', 'source?', 'that tracks with the threat model'];
-					const r = mkMsg(conv, a.channel, who, replies[Math.floor(Math.random() * replies.length)]);
+					const r = mkMsg(conv, a.channel, who.id, replies[Math.floor(Math.random() * replies.length)]);
 					emit({ type: 'messageUpserted', conv: a.conv, message: structuredClone(r) });
 				}, 1600);
 			}, 600);
@@ -473,71 +786,17 @@ export function mockBackend(): Backend {
 		},
 		act: (a) => {
 			const conv = get(a.conv);
-			const act: ActionInput = a.action;
-			const self = conv.c.members.find((m) => m.id === me)!;
-			if (act.type === 'createChannel') {
-				conv.c.channels.push({ id: randomHex(16), name: act.name.replace(/\s+/g, '-'), kind: act.kind, topic: act.topic, category: act.category || (act.kind === 'voice' ? 'Voice' : 'Text'), position: conv.c.channels.length });
-			} else if (act.type === 'deleteMessage') {
-				const m = findMsg(conv, act.message);
-				if (m) {
-					m.removedByMods = true;
-					emit({ type: 'messageUpserted', conv: a.conv, message: structuredClone(m) });
-				}
-			} else if (act.type === 'ban') {
-				conv.c.members = conv.c.members.filter((m) => m.id !== act.member);
-				conv.c.banned.push([act.member, act.reason]);
-			} else if (act.type === 'rename') {
-				conv.c.name = act.name;
-			} else if (act.type === 'setRules') {
-				conv.c.rules = act.rules;
-			}
-			conv.c.modLog.unshift({ op: randomHex(32), ts: Date.now(), actor: me, actorName: self.name, summary: act.type, viaProposal: null });
+			const [summary, kind] = perform(conv, a.action as ActionInput).split('|');
+			const self = conv.members.find((m) => m.id === me);
+			conv.ops++;
+			conv.modLog.unshift({ op: randomHex(32), ts: Date.now(), actor: me, actorName: self ? (self.nick ?? self.displayName) : 'you', kind, summary });
 			emit({ type: 'convUpdated', conv: a.conv }, { type: 'convListChanged' });
 		},
-		propose: (a) => {
-			const conv = get(a.conv);
-			const p: Proposal = {
-				id: randomHex(32),
-				author: me,
-				authorName: profile.displayName,
-				summary: `${a.action.type}${a.action.name ? ' “' + a.action.name + '”' : ''}`,
-				rationale: a.rationale,
-				created: Date.now(),
-				expires: Date.now() + a.expiresHours * 3600_000,
-				enacted: false,
-				expired: false,
-				myVote: 'Yes',
-				tally: { yes: 1, no: 0, abstain: 0, eligible: conv.c.members.length, passes: false },
-				votes: [[me, profile.displayName, 'Yes']]
-			};
-			conv.c.proposals.unshift(p);
-			emit({ type: 'convUpdated', conv: a.conv });
-			return p.id;
-		},
-		vote: (a) => {
-			const conv = get(a.conv);
-			const p = conv.c.proposals.find((x) => x.id === a.proposal)!;
-			const prev = p.myVote;
-			const key = (v: VoteChoice) => (v === 'Yes' ? 'yes' : v === 'No' ? 'no' : 'abstain') as 'yes' | 'no' | 'abstain';
-			if (prev) p.tally[key(prev)]--;
-			p.tally[key(a.choice)]++;
-			p.myVote = a.choice;
-			p.tally.passes = p.tally.yes * 2 > p.tally.eligible;
+		set_nickname: (a) => {
+			const m = get(a.conv).members.find((x) => x.id === me);
+			if (m) m.displayName = a.name;
 			emit({ type: 'convUpdated', conv: a.conv });
 		},
-		enact: (a) => {
-			const conv = get(a.conv);
-			const p = conv.c.proposals.find((x) => x.id === a.proposal)!;
-			if (!p.tally.passes) throw 'not allowed: proposal has not passed';
-			p.enacted = true;
-			emit({ type: 'convUpdated', conv: a.conv });
-		},
-		delegate: (a) => {
-			const conv = get(a.conv);
-			conv.c.members.find((m) => m.id === me)!.delegate = a.to;
-			emit({ type: 'convUpdated', conv: a.conv });
-		},
-		set_nickname: () => undefined,
 		start_dm: () => {
 			throw 'demo mode: DMs need the desktop app and a relay';
 		},
@@ -565,8 +824,7 @@ export function mockBackend(): Backend {
 		},
 		async sendFile(meta, bytes) {
 			const conv = get(meta.conv);
-			const self = conv.c.members.find((m) => m.id === me)!;
-			const m = mkMsg(conv, meta.channel, self, meta.caption);
+			const m = mkMsg(conv, meta.channel, me, meta.caption);
 			m.attachments = [{ index: 0, name: meta.name, mime: meta.mime, size: bytes.length }];
 			(m as any)._bytes = bytes;
 			return structuredClone({ ...m, _bytes: undefined });

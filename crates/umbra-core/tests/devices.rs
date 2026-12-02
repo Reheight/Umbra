@@ -3,7 +3,7 @@
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
 use tokio::sync::Mutex;
-use umbra_core::{ActionInput, Anonymity, Core, CoreEvent, GovModelInput, Settings};
+use umbra_core::{ActionInput, Anonymity, Core, CoreEvent, Settings};
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_relay::{Relay, RelayConfig, router};
 
@@ -49,7 +49,7 @@ async fn active(c: &Core, conv: &str) -> bool {
 
 /// Alice founds a community and Bob joins. Returns (conv, #general).
 async fn pair(alice: &Core, bob: &Core) -> (String, String) {
-    let conv = alice.create_community("Night Owls", GovModelInput::FounderLed).await.unwrap();
+    let conv = alice.create_community("Night Owls").await.unwrap();
     let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
     let link = alice.create_invite(&conv, 10, 24).await.unwrap();
     bob.join(&link).await.unwrap();
@@ -135,7 +135,7 @@ async fn a_linked_device_gets_conversations_history_and_new_messages() {
     assert!(pos("before the laptop") < pos("from the laptop"));
 
     // A community created later on one device shows up on the other.
-    let later = alice.create_community("Later", GovModelInput::FounderLed).await.unwrap();
+    let later = alice.create_community("Later").await.unwrap();
     eventually("laptop joins the later community", || async { active(&laptop, &later).await }).await;
     let later_general =
         laptop.community(&later).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();

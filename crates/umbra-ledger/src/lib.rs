@@ -1,7 +1,7 @@
 //! # umbra-ledger
 //!
-//! Every community has an append-only **DAG of signed operations**: proposals,
-//! votes, role changes, bans, channel edits and policy. Each op names its
+//! Every community has an append-only **DAG of signed operations**: role
+//! changes, bans, channel and permission edits, ownership and policy. Each op names its
 //! parent hashes and carries a Lamport clock. Every client folds the ops in the
 //! same order, sorted by `(lamport, hash)`, which is a valid topological order.
 //! Each op is checked against the state at that point, so every honest client
@@ -24,9 +24,11 @@ pub type MemberId = [u8; 32];
 pub type OpHash = [u8; 32];
 pub type ChannelId = [u8; 16];
 pub type RoleId = [u8; 16];
+pub type CategoryId = [u8; 16];
 pub type MessageId = [u8; 16];
 
 /// ID of the implicit role every member has.
 pub const EVERYONE_ROLE: RoleId = [0; 16];
-/// ID of the role granted to the community founder at genesis.
+/// ID of the role v1/v2 genesis gave the founder. v3 genesis does not create
+/// it: the founder is the owner instead.
 pub const FOUNDER_ROLE: RoleId = [0xff; 16];

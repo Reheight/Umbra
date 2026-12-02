@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { P, hasPerm, isLowImpact, mayActDirectly, type ChannelKind, type GovModel } from '#lib/types.ts';
+	import { type ChannelKind } from '#lib/types.ts';
 	import { copy } from '#lib/util.ts';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
 	import SettingsPage from './SettingsPage.svelte';
 	import MemberModal from './MemberModal.svelte';
+	import ServerSettings from './ServerSettings.svelte';
+	import ChannelSettings from './ChannelSettings.svelte';
 
 	const close = () => (app.modal = null);
 	const m = $derived(app.modal);
@@ -23,13 +25,10 @@
 
 	// create community
 	let cName = $state('');
-	let cModel = $state<GovModel['type']>('founderLed');
 
 	async function create() {
-		const model: GovModel =
-			cModel === 'founderLed' ? { type: 'founderLed' } : cModel === 'council' ? { type: 'council', threshold: 2 } : { type: cModel, quorum: 40, pass: 60 };
 		await run(async () => {
-			const id = await app.try(() => app.call<string>('create_community', { name: cName.trim(), model }));
+			const id = await app.try(() => app.call<string>('create_community', { name: cName.trim() }));
 			if (id) {
 				close();
 				cName = '';
@@ -84,38 +83,57 @@
 	let chKind = $state<ChannelKind>('text');
 	let chTopic = $state('');
 	let chCategory = $state('');
-	function createChannel() {
+	let chPrivate = $state(false);
+	let seeded: unknown = null;
+	$effect.pre(() => {
+		// Preselect the category the dialog was opened from.
+		if (m === seeded) return;
+		seeded = m;
+		if (m && typeof m === 'object' && m.kind === 'channel') chCategory = m.category ?? '';
+		else if (m === 'channel') chCategory = app.channel?.category ?? app.community?.categories[0]?.id ?? '';
+	});
+	async function createChannel() {
 		const name = chKind === 'voice' ? chName.trim() : chName.trim().toLowerCase().replace(/\s+/g, '-');
+		const priv = chPrivate;
 		close();
-		app.perform({ type: 'createChannel', name, kind: chKind, topic: chTopic, category: chCategory }, `Create channel ${chKind === 'voice' ? '' : '#'}${name}`);
-		chName = chTopic = chCategory = '';
+		const before = new Set(app.community?.channels.map((c) => c.id));
+		const ok = await app.act({ type: 'createChannel', name, kind: chKind, topic: chTopic, category: chCategory || null }, `Created ${chKind === 'voice' ? '' : '#'}${name}`);
+		chName = chTopic = '';
+		chPrivate = false;
+		if (ok && priv) {
+			await app.refreshCommunity();
+			const fresh = app.community?.channels.find((c) => !before.has(c.id));
+			if (fresh) app.modal = { kind: 'channelSettings', channel: fresh.id, tab: 'permissions' };
+		}
 	}
 
-	// action / proposal
-	let rationale = $state('');
-	let hours = $state(48);
-	const direct = $derived(m && typeof m === 'object' && m.kind === 'action' && app.community ? mayActDirectly(app.community, m.action) : false);
-	const canPropose = $derived(hasPerm(app.community?.myPerms ?? 0, P.PROPOSE));
+	// category
+	let catName = $state('');
+	function createCategory() {
+		const name = catName.trim();
+		close();
+		catName = '';
+		app.act({ type: 'createCategory', name }, `Created ${name}`);
+	}
+
+	// prompt
+	let pValue = $state('');
+	let pSeed: unknown = null;
+	$effect.pre(() => {
+		if (m === pSeed) return;
+		pSeed = m;
+		if (m && typeof m === 'object' && m.kind === 'prompt') pValue = m.value;
+	});
 </script>
 
 {#if m === 'settings'}
 	<SettingsPage onclose={close} />
 {:else if m === 'create'}
-	<Modal title="Create a community" subtitle="You become its founder. Its governance rules live in a signed ledger every member checks for themselves." onclose={close}>
+	<Modal title="Create a community" subtitle="You become its owner. Its roles and permissions live in a signed ledger every member checks for themselves." onclose={close}>
 		<label class="label" for="cn">Name</label>
 		<!-- svelte-ignore a11y_autofocus -->
 		<input id="cn" class="input mb-4" bind:value={cName} maxlength="64" autofocus />
-		<span class="label">Governance</span>
-		<div class="grid grid-cols-2 gap-2">
-			{#each [['founderLed', 'Founder-led', 'Roles and permissions decide'], ['council', 'Council', '2 council approvals for big changes'], ['democracy', 'Democracy', 'Members vote on big changes'], ['liquid', 'Liquid', 'Vote or delegate your vote']] as [v, t, d] (v)}
-				<label class="cursor-pointer rounded-lg border p-3 text-sm transition {cModel === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
-					<input type="radio" class="sr-only" bind:group={cModel} value={v} />
-					<div class="font-semibold">{t}</div>
-					<div class="text-xs text-muted">{d}</div>
-				</label>
-			{/each}
-		</div>
-		<p class="mt-3 text-xs text-faint">The model can be changed later by proposal. Content rules and relays are set by the community, not by any platform.</p>
+		<p class="text-xs text-faint">You can add roles, channels and an icon afterwards. Content rules and relays are set by the community, not by any platform.</p>
 		{#snippet footer()}
 			<button class="btn btn-ghost" onclick={close}>Cancel</button>
 			<button class="btn btn-primary" disabled={!cName.trim() || busy} onclick={create}>Create</button>
@@ -193,7 +211,7 @@
 			<button class="btn btn-primary" disabled={!card.trim().startsWith('umbra-card:') || busy} onclick={startDm}>Send request</button>
 		{/snippet}
 	</Modal>
-{:else if m === 'channel'}
+{:else if m === 'channel' || (m && typeof m === 'object' && m.kind === 'channel')}
 	<Modal title="Create channel" onclose={close}>
 		<span class="label">Type</span>
 		<div class="mb-4 grid grid-cols-3 gap-2">
@@ -214,71 +232,56 @@
 			</label>
 			<label
 				><span class="label">Category</span>
-				<input class="input" bind:value={chCategory} placeholder={chKind === 'voice' ? 'Voice' : 'Text'} maxlength="32" />
+				<select class="input" bind:value={chCategory}>
+					<option value="">No category</option>
+					{#each app.community?.categories ?? [] as k (k.id)}<option value={k.id}>{k.name}</option>{/each}
+				</select>
 			</label>
 		</div>
+		<label class="mt-4 flex cursor-pointer items-center gap-3 rounded-lg border border-line p-3 text-sm">
+			<Icon name="lock" size={16} class="text-muted" />
+			<span class="flex-1"><span class="font-medium">Private channel</span><span class="block text-xs text-muted">Only roles and members you pick can see it. You choose them next.</span></span>
+			<input type="checkbox" bind:checked={chPrivate} class="size-4 accent-[var(--color-accent)]" />
+		</label>
 		{#snippet footer()}
 			<button class="btn btn-ghost" onclick={close}>Cancel</button>
-			<button class="btn btn-primary" disabled={!chName.trim()} onclick={createChannel}>Create</button>
+			<button class="btn btn-primary" disabled={!chName.trim()} onclick={createChannel}>Create channel</button>
+		{/snippet}
+	</Modal>
+{:else if m === 'category'}
+	<Modal title="Create category" width={420} onclose={close}>
+		<label class="label" for="catn">Name</label>
+		<!-- svelte-ignore a11y_autofocus -->
+		<input id="catn" class="input" bind:value={catName} maxlength="32" placeholder="New category" autofocus onkeydown={(e) => e.key === 'Enter' && catName.trim() && createCategory()} />
+		{#snippet footer()}
+			<button class="btn btn-ghost" onclick={close}>Cancel</button>
+			<button class="btn btn-primary" disabled={!catName.trim()} onclick={createCategory}>Create category</button>
 		{/snippet}
 	</Modal>
 {:else if memberId}
 	<MemberModal member={memberId} onclose={close} />
-{:else if m && typeof m === 'object' && m.kind === 'action'}
-	{@const a = m.action}
-	<Modal title={m.title} subtitle={m.detail ?? (isLowImpact(a) ? 'Low-impact action' : 'High-impact action')} onclose={close}>
-		{#if direct}
-			<p class="text-sm text-muted">You have permission to do this directly. It goes into the public audit log and can be reversed by a community vote.</p>
-		{:else if canPropose}
-			<p class="mb-3 text-sm text-muted">
-				Under this community’s governance model, this needs a vote. Explain why, and members will vote before anyone can enact it.
-			</p>
-			<label class="label" for="why">Rationale</label>
-			<textarea id="why" class="input h-24 resize-none" bind:value={rationale} placeholder="Why should the community do this?"></textarea>
-			<label class="mt-3 flex items-center gap-3 text-sm"
-				>Voting period
-				<select class="input w-40" bind:value={hours}>
-					<option value={24}>24 hours</option>
-					<option value={48}>2 days</option>
-					<option value={168}>7 days</option>
-				</select>
-			</label>
-		{:else}
-			<p class="text-sm text-danger">You don’t have permission to do this or to propose it.</p>
-		{/if}
+{:else if m && typeof m === 'object' && m.kind === 'server'}
+	<ServerSettings tab={m.tab} role={m.role} onclose={close} />
+{:else if m && typeof m === 'object' && m.kind === 'channelSettings'}
+	{#key m.channel}<ChannelSettings channel={m.channel} tab={m.tab} onclose={close} />{/key}
+{:else if m && typeof m === 'object' && m.kind === 'categorySettings'}
+	{#key m.category}<ChannelSettings category={m.category} onclose={close} />{/key}
+{:else if m && typeof m === 'object' && m.kind === 'prompt'}
+	{@const pm = m}
+	<Modal title={pm.title} width={420} onclose={close}>
+		<label class="label" for="pv">{pm.label}</label>
+		<!-- svelte-ignore a11y_autofocus -->
+		<input
+			id="pv"
+			class="input"
+			bind:value={pValue}
+			maxlength={pm.max}
+			autofocus
+			onkeydown={(e) => e.key === 'Enter' && run(async () => { await pm.run(pValue); close(); })}
+		/>
 		{#snippet footer()}
 			<button class="btn btn-ghost" onclick={close}>Cancel</button>
-			{#if direct}
-				{#if canPropose && !isLowImpact(a)}
-					<button
-						class="btn"
-						onclick={() => {
-							const x = a;
-							close();
-							app.propose(x, rationale, hours);
-						}}>Propose instead</button
-					>
-				{/if}
-				<button
-					class="btn btn-primary"
-					onclick={() => {
-						const x = a;
-						close();
-						app.act(x, 'Done');
-					}}>Apply now</button
-				>
-			{:else if canPropose}
-				<button
-					class="btn btn-primary"
-					onclick={() => {
-						const x = a;
-						close();
-						app.propose(x, rationale, hours);
-						rationale = '';
-						app.view = 'governance';
-					}}><Icon name="vote" size={15} /> Create proposal</button
-				>
-			{/if}
+			<button class="btn btn-primary" disabled={busy} onclick={() => run(async () => { await pm.run(pValue); close(); })}>{pm.ok}</button>
 		{/snippet}
 	</Modal>
 {:else if m && typeof m === 'object' && m.kind === 'confirm'}

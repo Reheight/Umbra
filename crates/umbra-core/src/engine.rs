@@ -16,7 +16,7 @@ use umbra_crypto::{
     sig::fingerprint,
 };
 use umbra_ledger::{
-    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, Perms, SignedOp, VoteChoice,
+    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, Perms, SignedOp,
 };
 use umbra_net::{NetConfig, NetEvent, NetHub, Source, hub::CursorFn};
 use umbra_proto::{
@@ -146,6 +146,8 @@ struct Inner {
     prefs: PMutex<Prefs>,
     muted: PMutex<HashSet<ConvId>>,
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
+    /// Last accepted message time per (conversation, channel, sender), for slowmode.
+    slowmode: PMutex<HashMap<(ConvId, ChannelId, MemberId), u64>>,
     /// This device, as created (its ID and leaf kind never change).
     device: DeviceEntry,
     /// Every device linked to this identity, this one included.
@@ -339,6 +341,7 @@ impl Core {
                 prefs: PMutex::new(prefs),
                 muted: PMutex::new(muted),
                 blocklists: PMutex::new(blocklists),
+                slowmode: PMutex::new(HashMap::new()),
                 device,
                 devices: PMutex::new(registry),
                 pairing: PMutex::new(None),
@@ -1059,10 +1062,25 @@ impl Core {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
                 }
-                if !state.can_send(&sender, &channel, msg.ts.min(now_ms())) {
+                let at = msg.ts.min(now_ms());
+                if !state.can_send(&sender, &channel, at)
+                    || (!attachments.is_empty() && !state.can_attach(&sender, &channel, at))
+                {
                     return Handled::Done;
                 }
-                let author_name = state.members[&sender].display_name.clone();
+                // Slowmode: each member's messages must be spaced by the
+                // channel's interval, by their own timestamps (which cannot
+                // run more than a minute ahead of ours).
+                let slow = state.channels.get(&channel).map(|c| c.slowmode_secs).unwrap_or(0);
+                if slow > 0 && !state.slowmode_exempt(&sender, &channel) {
+                    let key = (*id, channel, sender);
+                    let mut last = self.inner.slowmode.lock();
+                    if last.get(&key).is_some_and(|t| msg.ts < t + slow as u64 * 1000 && msg.ts + 60_000 > *t) {
+                        return Handled::Done;
+                    }
+                    last.insert(key, msg.ts);
+                }
+                let author_name = state.members[&sender].shown_name().to_owned();
                 let sm = StoredMessage {
                     id: msg.id,
                     channel,
@@ -1114,6 +1132,9 @@ impl Core {
                     return if banned { Handled::Done } else { Handled::Defer };
                 }
                 let emoji: String = emoji.chars().take(16).collect();
+                if add && !state.can_react(&sender, &channel, msg.ts.min(now_ms())) {
+                    return Handled::Done;
+                }
                 if let Some(mut sm) = self.get_message(id, &target) {
                     if sm.channel != channel {
                         return Handled::Done;
@@ -1138,7 +1159,7 @@ impl Core {
                         conv: hx(id),
                         channel: hx(&channel),
                         member: hx(&sender),
-                        name: state.members[&sender].display_name.clone(),
+                        name: state.members[&sender].shown_name().to_owned(),
                     });
                 }
             }
@@ -1172,18 +1193,18 @@ impl Core {
                     return Handled::Done;
                 }
                 let me = conv.my_id();
-                if sender != me && (sig.to.is_none() || sig.to == Some(me)) {
-                    let perms = state.perms(&sender);
-                    if perms.allows(Perms::CONNECT_VOICE) && !state.is_timed_out(&sender, now_ms()) {
-                        self.emit(CoreEvent::Call {
-                            conv: hx(id),
-                            channel: hx(&sig.channel),
-                            call_id: hx(&sig.call_id),
-                            from: hx(&sender),
-                            from_name: state.members[&sender].display_name.clone(),
-                            signal: sig.kind.into(),
-                        });
-                    }
+                if sender != me
+                    && (sig.to.is_none() || sig.to == Some(me))
+                    && state.can_connect(&sender, &sig.channel, now_ms())
+                {
+                    self.emit(CoreEvent::Call {
+                        conv: hx(id),
+                        channel: hx(&sig.channel),
+                        call_id: hx(&sig.call_id),
+                        from: hx(&sender),
+                        from_name: state.members[&sender].shown_name().to_owned(),
+                        signal: sig.kind.into(),
+                    });
                 }
             }
         }
@@ -1369,7 +1390,7 @@ impl Core {
         let removed = state.is_some_and(|s| s.deleted_messages.contains(&(m.channel, m.id)));
         // Moderators keep seeing removed content so the community can review
         // (and vote to restore) it; everyone else gets the tombstone only.
-        let moderator = state.is_some_and(|s| s.perms(&me).allows(umbra_ledger::Perms::DELETE_MESSAGES));
+        let moderator = state.is_some_and(|s| s.channel_perms(&me, &m.channel).contains(Perms::MANAGE_MESSAGES));
         let hidden = m.retracted || (removed && !moderator);
         let text = if hidden { String::new() } else { m.text.clone() };
         let mine = m.author == me;
@@ -1378,12 +1399,24 @@ impl Core {
         } else if !text.contains('@') {
             (markdown::render(&text), false)
         } else {
-            let mut names: Vec<markdown::Mention> = state
-                .map(|s| s.members.values().map(|x| markdown::Mention { name: x.display_name.clone(), me: x.id == me }).collect())
-                .unwrap_or_default();
-            // `@everyone` only counts from people who manage the community.
-            if state.is_some_and(|s| !s.is_dm && s.perms(&m.author).allows(umbra_ledger::Perms::MANAGE_COMMUNITY)) {
-                names.push(markdown::Mention { name: "everyone".into(), me: true });
+            let mut names: Vec<markdown::Mention> = Vec::new();
+            if let Some(s) = state {
+                for x in s.members.values() {
+                    names.push(markdown::Mention { name: x.shown_name().to_owned(), me: x.id == me });
+                    if x.nick.is_some() {
+                        names.push(markdown::Mention { name: x.display_name.clone(), me: x.id == me });
+                    }
+                }
+                // `@everyone` and unmentionable roles only count from people
+                // allowed to mention everyone in that channel.
+                let loud = !s.is_dm && s.channel_perms(&m.author, &m.channel).contains(Perms::MENTION_EVERYONE);
+                if loud {
+                    names.push(markdown::Mention { name: "everyone".into(), me: true });
+                }
+                let my_roles = s.members.get(&me).map(|x| x.roles.clone()).unwrap_or_default();
+                for r in s.roles.values().filter(|r| r.id != umbra_ledger::EVERYONE_ROLE && (r.mentionable || loud)) {
+                    names.push(markdown::Mention { name: r.name.clone(), me: my_roles.contains(&r.id) });
+                }
             }
             markdown::render_with(&text, &names)
         };
@@ -1397,7 +1430,7 @@ impl Core {
             id: hx(&m.id),
             channel: hx(&m.channel),
             author: hx(&m.author),
-            author_name: member.map(|x| x.display_name.clone()).unwrap_or_else(|| m.author_name.clone()),
+            author_name: member.map(|x| x.shown_name().to_owned()).unwrap_or_else(|| m.author_name.clone()),
             author_color: color,
             ts: m.ts,
             lamport: m.lamport,
@@ -1423,6 +1456,7 @@ impl Core {
             retracted: m.retracted,
             mine,
             mentions_me: mentions_me && !mine,
+            pinned: state.is_some_and(|s| s.channels.get(&m.channel).is_some_and(|c| c.pins.contains(&m.id))),
         }
     }
 
@@ -1651,12 +1685,8 @@ impl Core {
             .convs
             .values()
             .map(|c| {
-                let mut channels: Vec<ChannelDto> = c
-                    .ledger
-                    .state()
-                    .map(|s| s.channels.values().map(ChannelDto::from).collect())
-                    .unwrap_or_default();
-                channels.sort_by_key(|c| c.position);
+                let channels: Vec<ChannelDto> =
+                    c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
                 ConvSummary {
                     id: hx(&c.rec.id),
                     name: c.name(),
@@ -1666,6 +1696,7 @@ impl Core {
                     member_count: c.ledger.state().map(|s| s.members.len()).unwrap_or(0),
                     channels,
                     muted: muted.contains(&c.rec.id),
+                    icon: c.ledger.state().and_then(|s| icon_url(&s.icon)),
                 }
             })
             .collect();
@@ -1686,68 +1717,80 @@ impl Core {
         let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
         let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
         let me = c.my_id();
-        let now = now_ms();
-        let name_of = |m: &[u8; 32]| s.members.get(m).map(|x| x.display_name.clone()).unwrap_or_else(|| fingerprint(m)[..9].to_owned());
+        let name_of = |m: &[u8; 32]| s.members.get(m).map(|x| x.shown_name().to_owned()).unwrap_or_else(|| fingerprint(m)[..9].to_owned());
         let chan_of = |ch: &[u8; 16]| s.channels.get(ch).map(|x| x.name.clone()).unwrap_or_else(|| "deleted".into());
+        let role_of = |r: &[u8; 16]| s.roles.get(r).map(|x| x.name.clone()).unwrap_or_else(|| "deleted-role".into());
         let mut members: Vec<MemberDto> = s
             .members
             .values()
-            .map(|m| MemberDto {
-                id: hx(&m.id),
-                name: m.display_name.clone(),
-                roles: m.roles.iter().map(|r| hx(r)).collect(),
-                color: m.roles.iter().filter_map(|r| s.roles.get(r)).max_by_key(|r| r.position).map(|r| r.color),
-                timeout_until: m.timeout_until,
-                fingerprint: fingerprint(&m.id),
-                delegate: m.delegate.map(|d| hx(&d)),
-                joined: m.joined_ts,
+            .map(|m| {
+                let mut rs: Vec<&umbra_ledger::Role> = m.roles.iter().filter_map(|r| s.roles.get(r)).collect();
+                rs.sort_by_key(|r| std::cmp::Reverse(r.position));
+                MemberDto {
+                    id: hx(&m.id),
+                    name: m.shown_name().to_owned(),
+                    display_name: m.display_name.clone(),
+                    nick: m.nick.clone(),
+                    roles: rs.iter().map(|r| hx(&r.id)).collect(),
+                    color: rs.iter().find(|r| r.color != 0).map(|r| r.color),
+                    hoist: rs.iter().find(|r| r.hoist).map(|r| hx(&r.id)),
+                    icon: rs.iter().find(|r| !r.icon.is_empty()).map(|r| r.icon.clone()).unwrap_or_default(),
+                    owner: s.is_owner(&m.id),
+                    timeout_until: m.timeout_until,
+                    fingerprint: fingerprint(&m.id),
+                    joined: m.joined_ts,
+                }
             })
             .collect();
         members.sort_by_key(|a| a.name.to_lowercase());
         let mut roles: Vec<RoleDto> = s
             .roles
             .values()
-            .map(|r| RoleDto { id: hx(&r.id), name: r.name.clone(), color: r.color, perms: r.perms.bits(), position: r.position })
+            .map(|r| RoleDto {
+                id: hx(&r.id),
+                name: r.name.clone(),
+                color: r.color,
+                perms: r.perms.bits(),
+                position: r.position,
+                hoist: r.hoist,
+                mentionable: r.mentionable,
+                icon: r.icon.clone(),
+                members: if r.id == umbra_ledger::EVERYONE_ROLE {
+                    s.members.len()
+                } else {
+                    s.members.values().filter(|m| m.roles.contains(&r.id)).count()
+                },
+            })
             .collect();
         roles.sort_by_key(|r| std::cmp::Reverse(r.position));
-        let mut channels: Vec<ChannelDto> = s.channels.values().map(ChannelDto::from).collect();
-        channels.sort_by_key(|c| c.position);
-        let mut proposals: Vec<ProposalDto> = s
-            .proposals
+        let mut categories: Vec<CategoryDto> = s
+            .categories
             .values()
-            .map(|p| {
-                let t = s.tally(p);
-                ProposalDto {
-                    id: hx(&p.hash),
-                    author: hx(&p.author),
-                    author_name: name_of(&p.author),
-                    summary: describe(&p.action, &name_of, &chan_of),
-                    rationale: p.rationale.clone(),
-                    created: p.created_ts,
-                    expires: p.expires_ts,
-                    enacted: p.enacted,
-                    expired: !p.enacted && p.expires_ts < now,
-                    my_vote: p.votes.get(&me).copied(),
-                    tally: TallyDto { yes: t.yes, no: t.no, abstain: t.abstain, eligible: t.eligible, passes: t.passes },
-                    votes: p.votes.iter().map(|(m, v)| (hx(m), name_of(m), *v)).collect(),
-                }
-            })
+            .map(|c| CategoryDto { id: hx(&c.id), name: c.name.clone(), position: c.position, overwrites: Vec::new() })
             .collect();
-        proposals.sort_by_key(|p| std::cmp::Reverse(p.created));
-        let mod_log = s
-            .mod_log
-            .iter()
-            .rev()
-            .take(500)
-            .map(|e| ModLogDto {
-                op: hx(&e.op),
-                ts: e.ts,
-                actor: hx(&e.actor),
-                actor_name: name_of(&e.actor),
-                summary: describe(&e.action, &name_of, &chan_of),
-                via_proposal: e.via_proposal.map(|p| hx(&p)),
-            })
-            .collect();
+        for c in categories.iter_mut() {
+            let id: [u8; 16] = unhex(&c.id)?;
+            c.overwrites = ChannelDto::category_overwrites(s, &id);
+        }
+        categories.sort_by_key(|c| c.position);
+        let channels = ChannelDto::visible(s, &me);
+        let mod_log = if s.perms(&me).contains(Perms::VIEW_AUDIT_LOG) {
+            s.mod_log
+                .iter()
+                .rev()
+                .take(500)
+                .map(|e| ModLogDto {
+                    op: hx(&e.op),
+                    ts: e.ts,
+                    actor: hx(&e.actor),
+                    actor_name: name_of(&e.actor),
+                    kind: action_kind(&e.action),
+                    summary: describe(&e.action, &name_of, &chan_of, &role_of),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let invites = s
             .invites
             .values()
@@ -1767,19 +1810,20 @@ impl Core {
             status: status_str(c.rec.status),
             my_id: hx(&me),
             my_perms: s.perms(&me).bits(),
-            model: s.model.into(),
+            my_rank: s.rank(&me),
             rules: s.rules.clone(),
+            icon: icon_url(&s.icon),
             members,
             roles,
+            categories,
             channels,
-            proposals,
             mod_log,
             invites,
             banned: s.banned.iter().map(|(m, r)| (hx(m), r.clone())).collect(),
             relays: c.relays(),
             epoch: c.group.as_ref().map(|g| st.mls.epoch(g)).unwrap_or(0),
             ledger_ops: c.ledger.len(),
-            founder: hx(&s.founder),
+            owner: hx(&s.owner),
             blocklists: s.blocklists.clone(),
             blocked_hashes: self.inner.blocklists.lock().get(&id).map(|b| b.hashes.len()).unwrap_or(0),
         })
@@ -1798,8 +1842,8 @@ impl Core {
     }
 
     /// Found a new community. Returns its ID.
-    pub async fn create_community(&self, name: &str, model: GovModelInput) -> Result<String> {
-        self.found(name, model.into(), false).await.map(|id| hx(&id))
+    pub async fn create_community(&self, name: &str) -> Result<String> {
+        self.found(name, GovModel::FounderLed, false).await.map(|id| hx(&id))
     }
 
     async fn found(&self, name: &str, model: GovModel, is_dm: bool) -> Result<ConvId> {
@@ -2141,33 +2185,6 @@ impl Core {
     pub async fn act(&self, conv: &str, action: ActionInput) -> Result<()> {
         let action = action.into_action(now_ms())?;
         self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Act(action))?.1))).await
-    }
-
-    pub async fn propose(&self, conv: &str, action: ActionInput, rationale: &str, expires_hours: u64) -> Result<String> {
-        let action = action.into_action(now_ms())?;
-        let rationale = rationale.to_owned();
-        self.with_conv_out(conv, |core, st, id| {
-            let expires_ts = now_ms() + expires_hours.clamp(1, 24 * 30) * 3_600_000;
-            let (op, outs) = core.author_op(st, id, OpKind::Propose { action, expires_ts, rationale })?;
-            Ok((hx(&op.hash()), outs))
-        })
-        .await
-    }
-
-    pub async fn vote(&self, conv: &str, proposal: &str, choice: VoteChoice) -> Result<()> {
-        let p: OpHash = unhex(proposal)?;
-        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Vote { proposal: p, choice })?.1)))
-            .await
-    }
-
-    pub async fn enact(&self, conv: &str, proposal: &str) -> Result<()> {
-        let p: OpHash = unhex(proposal)?;
-        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Enact { proposal: p })?.1))).await
-    }
-
-    pub async fn delegate(&self, conv: &str, to: Option<&str>) -> Result<()> {
-        let to: Option<MemberId> = to.map(unhex).transpose()?;
-        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Delegate { to })?.1))).await
     }
 
     pub async fn set_nickname(&self, conv: &str, name: &str) -> Result<()> {

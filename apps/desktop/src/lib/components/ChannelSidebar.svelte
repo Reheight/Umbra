@@ -13,22 +13,25 @@
 	const isDm = $derived(app.conv?.isDm ?? false);
 	const me = $derived(c?.members.find((m) => m.id === c.myId));
 	const perms = $derived(c?.myPerms ?? 0);
-	const openProposals = $derived(c?.proposals.filter((p) => !p.enacted && !p.expired).length ?? 0);
+	const manage = $derived(hasPerm(perms, P.MANAGE_CHANNELS));
 
+	/** Uncategorised channels first, then each category in order (Discord's layout). */
 	const categories = $derived.by(() => {
-		const groups = new Map<string, Channel[]>();
-		for (const ch of [...(c?.channels ?? [])].sort((a, b) => a.position - b.position)) {
-			const k = ch.category || (ch.kind === 'voice' ? 'Voice' : 'Text');
-			groups.set(k, [...(groups.get(k) ?? []), ch]);
+		const chans = [...(c?.channels ?? [])].sort((a, b) => a.position - b.position);
+		const out: { id: string; name: string; chans: Channel[] }[] = [{ id: '', name: '', chans: chans.filter((ch) => !ch.category) }];
+		for (const k of [...(c?.categories ?? [])].sort((a, b) => a.position - b.position)) {
+			const inside = chans.filter((ch) => ch.category === k.id);
+			// Hide a category with no channels you can see, unless you can manage it.
+			if (inside.length || manage) out.push({ id: k.id, name: k.name, chans: inside });
 		}
-		return [...groups.entries()];
+		return out;
 	});
 
 	const icon = (ch: Channel) => (ch.kind === 'voice' ? 'volume' : ch.kind === 'announcement' ? 'megaphone' : 'hash');
 
 	function openChannel(ch: Channel) {
 		if (ch.kind === 'voice') {
-			if (!hasPerm(perms, P.CONNECT_VOICE)) return app.toast('warn', 'You do not have permission to join voice');
+			if (!hasPerm(ch.myPerms, P.CONNECT_VOICE)) return app.toast('warn', 'You do not have permission to join voice');
 			if (call.channel === ch.id) call.expanded = true;
 			else call.join(app.activeConv!, ch.id, ch.name);
 		} else app.openChannel(ch.id);
@@ -106,20 +109,31 @@
 							<Icon name="link" size={15} /> Invite people
 						</button>
 					{/if}
-					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.view = 'governance')}>
-						<Icon name="scale" size={15} /> Governance
+					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = { kind: 'server' })} data-testid="server-settings-open">
+						<Icon name="settings" size={15} /> Community settings
 					</button>
-					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'channel')}>
-						<Icon name="plus" size={15} /> Create channel
-					</button>
+					{#if manage}
+						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'channel')}>
+							<Icon name="plus" size={15} /> Create channel
+						</button>
+						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'category')}>
+							<Icon name="plus" size={15} /> Create category
+						</button>
+					{/if}
 					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => app.setMuted(c.id, !app.conv?.muted)}>
 						<Icon name={app.conv?.muted ? 'bell' : 'belloff'} size={15} />
 						{app.conv?.muted ? 'Unmute notifications' : 'Mute notifications'}
 					</button>
 					<div class="my-1 h-px bg-line"></div>
-					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger hover:text-white" onclick={leave}>
-						<Icon name="logout" size={15} /> Leave community
-					</button>
+					{#if c.owner !== c.myId || c.members.length === 1}
+						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger hover:text-white" onclick={leave}>
+							<Icon name="logout" size={15} /> Leave community
+						</button>
+					{:else}
+						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = { kind: 'server', tab: 'danger' })}>
+							<Icon name="crown" size={15} /> Transfer ownership
+						</button>
+					{/if}
 				</div>
 			{/if}
 		</header>
@@ -128,22 +142,21 @@
 			{#if c.status === 'removed'}
 				<p class="mb-3 rounded-lg bg-danger/10 p-2.5 text-xs text-danger">You were removed from this community. History stays readable on this device.</p>
 			{/if}
-			<button
-				class="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left {app.view === 'governance' ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
-				onclick={() => (app.view = 'governance')}
-			>
-				<Icon name="scale" size={17} />
-				<span class="flex-1">Governance</span>
-				{#if openProposals}<span class="chip bg-accent/20 text-accent-2">{openProposals} open</span>{/if}
-			</button>
-
-			{#each categories as [cat, chans] (cat)}
-				<button class="eyebrow flex w-full items-center gap-1 px-1 pt-4 pb-1 capitalize hover:text-muted" onclick={() => (collapsed[cat] = !collapsed[cat])}>
-					<Icon name="chevron" size={12} class="transition {collapsed[cat] ? '-rotate-90' : ''}" />
-					{cat}
-				</button>
+			{#each categories as { id: cat, name: catName, chans } (cat)}
+				{#if cat}
+					<div class="group/cat flex items-center pt-4 pb-1">
+						<button class="eyebrow flex min-w-0 flex-1 items-center gap-1 px-1 hover:text-muted" onclick={() => (collapsed[cat] = !collapsed[cat])} aria-expanded={!collapsed[cat]}>
+							<Icon name="chevron" size={12} class="shrink-0 transition {collapsed[cat] ? '-rotate-90' : ''}" />
+							<span class="truncate">{catName}</span>
+						</button>
+						{#if manage}
+							<button class="mr-1 text-faint opacity-0 group-hover/cat:opacity-100 hover:text-text focus:opacity-100" title="Edit category" aria-label="Edit {catName}" onclick={() => (app.modal = { kind: 'categorySettings', category: cat })}><Icon name="settings" size={13} /></button>
+							<button class="mr-1 text-faint hover:text-text" title="Create channel" aria-label="Create channel in {catName}" onclick={() => (app.modal = { kind: 'channel', category: cat })}><Icon name="plus" size={15} /></button>
+						{/if}
+					</div>
+				{/if}
 				{#each chans as ch (ch.id)}
-					{@const active = ch.id === app.activeChannel && app.view === 'chat'}
+					{@const active = ch.id === app.activeChannel}
 					{@const unread = app.unreadFor(c.id, ch.id)}
 					{@const inCall = ch.kind === 'voice' ? call.inChannel(c.id, ch.id) : []}
 					{#if !collapsed[cat] || active || unread}
@@ -156,8 +169,24 @@
 							onclick={() => openChannel(ch)}
 							title={ch.topic || ch.name}
 						>
-							<Icon name={icon(ch)} size={17} class="shrink-0 opacity-70" />
+							<span class="relative shrink-0">
+								<Icon name={icon(ch)} size={17} class="opacity-70" />
+								{#if ch.private}<Icon name="lock" size={9} class="absolute -right-1 -bottom-0.5 rounded-sm bg-bg-2 text-muted" />{/if}
+							</span>
 							<span class="flex-1 truncate">{ch.name}</span>
+							{#if manage}
+								<span
+									role="button"
+									tabindex="-1"
+									class="hidden text-faint group-hover:block hover:text-text"
+									title="Edit channel"
+									onclick={(e) => {
+										e.stopPropagation();
+										app.modal = { kind: 'channelSettings', channel: ch.id };
+									}}
+									onkeydown={() => {}}
+								><Icon name="settings" size={14} /></span>
+							{/if}
 							{#if app.mentionsFor(c.id, ch.id)}
 								<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.6rem] font-bold text-white" title="Mentions">{app.mentionsFor(c.id, ch.id)}</span>
 							{:else if unread}

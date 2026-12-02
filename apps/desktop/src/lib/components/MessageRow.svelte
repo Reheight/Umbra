@@ -13,7 +13,7 @@
 	let draft = $state('');
 
 	const editing = $derived(app.editing === msg.id);
-	const canModerate = $derived(hasPerm(app.community?.myPerms ?? 0, P.DELETE_MESSAGES));
+	const canModerate = $derived(hasPerm(app.channel?.myPerms ?? app.community?.myPerms ?? 0, P.MANAGE_MESSAGES));
 	const hidden = $derived(msg.retracted || msg.removedByMods);
 	const nameColor = $derived(inkColor(msg.authorColor));
 

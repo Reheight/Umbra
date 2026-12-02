@@ -1,7 +1,7 @@
 //! JSON-facing types shared with the UI (camelCase, hex-string IDs).
 
 use serde::{Deserialize, Serialize};
-use umbra_ledger::{Action, ChannelKind, GovModel, Perms, VoteChoice};
+use umbra_ledger::{Action, Channel, ChannelKind, Overwrite, Perms, Scope, State, Target};
 
 use crate::CoreError;
 
@@ -106,6 +106,29 @@ pub struct ProfileDto {
     pub prefs: Prefs,
 }
 
+/// A permission overwrite on a channel or category.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverwriteDto {
+    /// "role" or "member".
+    pub kind: &'static str,
+    pub id: String,
+    pub allow: u64,
+    pub deny: u64,
+}
+
+fn overwrite_dtos(m: &std::collections::BTreeMap<Target, Overwrite>) -> Vec<OverwriteDto> {
+    m.iter()
+        .map(|(t, o)| {
+            let (kind, id) = match t {
+                Target::Role(r) => ("role", hx(r)),
+                Target::Member(m) => ("member", hx(m)),
+            };
+            OverwriteDto { kind, id, allow: o.allow.bits(), deny: o.deny.bits() }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelDto {
@@ -113,12 +136,25 @@ pub struct ChannelDto {
     pub name: String,
     pub kind: &'static str,
     pub topic: String,
-    pub category: String,
+    /// Category id, or `None` when uncategorized.
+    pub category: Option<String>,
+    /// Name of the category, for display ("" when uncategorized).
+    pub category_name: String,
     pub position: u32,
+    pub synced: bool,
+    /// Only some members can see it; it has its own key group.
+    pub private: bool,
+    pub slowmode: u32,
+    pub pins: Vec<String>,
+    /// The overwrites in effect (the category's while synced).
+    pub overwrites: Vec<OverwriteDto>,
+    /// What the local member may do here.
+    pub my_perms: u64,
 }
 
 impl ChannelDto {
-    pub fn from(c: &umbra_ledger::Channel) -> Self {
+    pub fn new(s: &State, c: &Channel, me: &[u8; 32]) -> Self {
+        let cat = c.category.and_then(|id| s.categories.get(&id));
         Self {
             id: hx(&c.id),
             name: c.name.clone(),
@@ -128,10 +164,39 @@ impl ChannelDto {
                 ChannelKind::Announcement => "announcement",
             },
             topic: c.topic.clone(),
-            category: c.category.clone(),
+            category: c.category.map(|id| hx(&id)),
+            category_name: cat.map(|c| c.name.clone()).unwrap_or_default(),
             position: c.position,
+            synced: c.synced && cat.is_some(),
+            private: s.is_private(&c.id),
+            slowmode: c.slowmode_secs,
+            pins: c.pins.iter().map(|p| hx(p)).collect(),
+            overwrites: overwrite_dtos(s.overwrites(c)),
+            my_perms: s.channel_perms(me, &c.id).bits(),
         }
     }
+
+    pub fn category_overwrites(s: &State, id: &[u8; 16]) -> Vec<OverwriteDto> {
+        s.categories.get(id).map(|c| overwrite_dtos(&c.overwrites)).unwrap_or_default()
+    }
+
+    /// The channels `me` can see, in display order: categories by position,
+    /// uncategorized channels first, then by position within each.
+    pub fn visible(s: &State, me: &[u8; 32]) -> Vec<Self> {
+        let cat_pos = |c: &Channel| c.category.and_then(|id| s.categories.get(&id)).map(|c| (1u8, c.position, c.id)).unwrap_or((0, 0, [0; 16]));
+        let mut v: Vec<&Channel> = s.channels.values().filter(|c| s.can_view(me, &c.id)).collect();
+        v.sort_by_key(|c| (cat_pos(c), c.position, c.id));
+        v.into_iter().map(|c| Self::new(s, c, me)).collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDto {
+    pub id: String,
+    pub name: String,
+    pub position: u32,
+    pub overwrites: Vec<OverwriteDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,6 +211,8 @@ pub struct ConvSummary {
     pub channels: Vec<ChannelDto>,
     /// Notifications are silenced for this conversation on this device.
     pub muted: bool,
+    /// Community icon as a `data:` URL, if one is set.
+    pub icon: Option<String>,
 }
 
 /// One device linked to this identity.
@@ -172,12 +239,20 @@ pub struct PendingJoinDto {
 #[serde(rename_all = "camelCase")]
 pub struct MemberDto {
     pub id: String,
+    /// Shown name: the nickname if set, else the display name.
     pub name: String,
+    pub display_name: String,
+    pub nick: Option<String>,
+    /// Role ids, highest first.
     pub roles: Vec<String>,
     pub color: Option<u32>,
+    /// Highest hoisted role, which groups the member list.
+    pub hoist: Option<String>,
+    /// Icon of the highest role that has one.
+    pub icon: String,
+    pub owner: bool,
     pub timeout_until: u64,
     pub fingerprint: String,
-    pub delegate: Option<String>,
     pub joined: u64,
 }
 
@@ -189,33 +264,10 @@ pub struct RoleDto {
     pub color: u32,
     pub perms: u64,
     pub position: u32,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TallyDto {
-    pub yes: u64,
-    pub no: u64,
-    pub abstain: u64,
-    pub eligible: u64,
-    pub passes: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProposalDto {
-    pub id: String,
-    pub author: String,
-    pub author_name: String,
-    pub summary: String,
-    pub rationale: String,
-    pub created: u64,
-    pub expires: u64,
-    pub enacted: bool,
-    pub expired: bool,
-    pub my_vote: Option<VoteChoice>,
-    pub tally: TallyDto,
-    pub votes: Vec<(String, String, VoteChoice)>,
+    pub hoist: bool,
+    pub mentionable: bool,
+    pub icon: String,
+    pub members: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -225,8 +277,9 @@ pub struct ModLogDto {
     pub ts: u64,
     pub actor: String,
     pub actor_name: String,
+    /// Short action type for filtering, such as "ban" or "createRole".
+    pub kind: &'static str,
     pub summary: String,
-    pub via_proposal: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -242,75 +295,55 @@ pub struct InviteDto {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GovModelDto {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub threshold: Option<u8>,
-    pub quorum: Option<u8>,
-    pub pass: Option<u8>,
-}
-
-impl From<GovModel> for GovModelDto {
-    fn from(m: GovModel) -> Self {
-        match m {
-            GovModel::FounderLed => Self { kind: "founderLed", threshold: None, quorum: None, pass: None },
-            GovModel::Council { threshold } => Self { kind: "council", threshold: Some(threshold), quorum: None, pass: None },
-            GovModel::Democracy { quorum_pct, pass_pct } => {
-                Self { kind: "democracy", threshold: None, quorum: Some(quorum_pct), pass: Some(pass_pct) }
-            }
-            GovModel::Liquid { quorum_pct, pass_pct } => {
-                Self { kind: "liquid", threshold: None, quorum: Some(quorum_pct), pass: Some(pass_pct) }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum GovModelInput {
-    FounderLed,
-    Council { threshold: u8 },
-    Democracy { quorum: u8, pass: u8 },
-    Liquid { quorum: u8, pass: u8 },
-}
-
-impl From<GovModelInput> for GovModel {
-    fn from(m: GovModelInput) -> Self {
-        match m {
-            GovModelInput::FounderLed => GovModel::FounderLed,
-            GovModelInput::Council { threshold } => GovModel::Council { threshold },
-            GovModelInput::Democracy { quorum, pass } => GovModel::Democracy { quorum_pct: quorum, pass_pct: pass },
-            GovModelInput::Liquid { quorum, pass } => GovModel::Liquid { quorum_pct: quorum, pass_pct: pass },
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CommunityDto {
     pub id: String,
     pub name: String,
     pub is_dm: bool,
     pub status: &'static str,
     pub my_id: String,
+    /// Community-wide permissions of the local member.
     pub my_perms: u64,
-    pub model: GovModelDto,
+    /// The local member's highest role position (u32::MAX for the owner).
+    pub my_rank: u32,
     pub rules: String,
+    pub icon: Option<String>,
     pub members: Vec<MemberDto>,
+    /// Highest first.
     pub roles: Vec<RoleDto>,
+    pub categories: Vec<CategoryDto>,
+    /// Only the channels the local member can see.
     pub channels: Vec<ChannelDto>,
-    pub proposals: Vec<ProposalDto>,
     pub mod_log: Vec<ModLogDto>,
     pub invites: Vec<InviteDto>,
     pub banned: Vec<(String, String)>,
     pub relays: Vec<String>,
     pub epoch: u64,
     pub ledger_ops: usize,
-    pub founder: String,
+    pub owner: String,
     /// Shared blocklist URLs from community policy, and how many hashes the
     /// last successful fetch gave this device.
     pub blocklists: Vec<String>,
     pub blocked_hashes: usize,
+}
+
+/// A small image as a `data:` URL, sniffing PNG, JPEG, GIF and WebP.
+pub fn icon_url(b: &[u8]) -> Option<String> {
+    use base64::Engine;
+    if b.is_empty() {
+        return None;
+    }
+    let mime = if b.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if b.starts_with(&[0xff, 0xd8]) {
+        "image/jpeg"
+    } else if b.starts_with(b"GIF8") {
+        "image/gif"
+    } else if b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(b)))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -352,115 +385,242 @@ pub struct MessageDto {
     pub mine: bool,
     /// Someone else's message that @-mentions the local user or replies to them.
     pub mentions_me: bool,
+    pub pinned: bool,
 }
 
 /// UI → core: actions with string IDs.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ActionInput {
-    CreateChannel { name: String, kind: String, topic: String, category: String },
-    EditChannel { id: String, name: String, topic: String, category: String },
+    #[serde(rename_all = "camelCase")]
+    CreateChannel { name: String, kind: String, topic: String, category: Option<String> },
+    EditChannel { id: String, name: String, topic: String },
     DeleteChannel { id: String },
+    #[serde(rename_all = "camelCase")]
+    MoveChannel { id: String, category: Option<String>, position: u32, sync: bool },
+    SetSlowmode { channel: String, secs: u32 },
+    CreateCategory { name: String },
+    EditCategory { id: String, name: String },
+    DeleteCategory { id: String },
+    ReorderCategories { order: Vec<String> },
+    /// `scope` is "channel" or "category"; `target` is "role" or "member".
+    #[serde(rename_all = "camelCase")]
+    SetOverwrite { scope: String, scope_id: String, target: String, target_id: String, allow: u64, deny: u64 },
+    #[serde(rename_all = "camelCase")]
+    ClearOverwrite { scope: String, scope_id: String, target: String, target_id: String },
     CreateRole { name: String, color: u32, perms: u64 },
     EditRole { id: String, name: String, color: u32, perms: u64 },
+    SetRoleStyle { id: String, hoist: bool, mentionable: bool, icon: String },
+    /// Roles bottom to top.
+    ReorderRoles { order: Vec<String> },
     DeleteRole { id: String },
     AssignRole { member: String, role: String },
     UnassignRole { member: String, role: String },
+    SetNickname { member: String, nick: String },
+    TransferOwnership { to: String },
     Kick { member: String, reason: String },
     Ban { member: String, reason: String },
     Unban { member: String },
-    Timeout { member: String, minutes: u64, reason: String },
+    /// `seconds` replaces the old `minutes` (0 lifts a timeout).
+    Timeout { member: String, seconds: u64, reason: String },
     DeleteMessage { channel: String, message: String, reason: String },
     RestoreMessage { channel: String, message: String },
-    SetGovernance { model: GovModelInput },
+    Pin { channel: String, message: String },
+    Unpin { channel: String, message: String },
     SetRelays { relays: Vec<String> },
     SetBlocklists { lists: Vec<String> },
     SetRules { rules: String },
     Rename { name: String },
+    /// Base64 image bytes; empty removes the icon.
+    SetIcon { icon: String },
+}
+
+fn kind_of(s: &str) -> ChannelKind {
+    match s {
+        "voice" => ChannelKind::Voice,
+        "announcement" => ChannelKind::Announcement,
+        _ => ChannelKind::Text,
+    }
+}
+
+fn opt_hex(s: Option<String>) -> Result<Option<[u8; 16]>, CoreError> {
+    s.filter(|s| !s.is_empty()).map(|s| unhex(&s)).transpose()
+}
+
+fn scope(kind: &str, id: &str) -> Result<Scope, CoreError> {
+    Ok(match kind {
+        "category" => Scope::Category(unhex(id)?),
+        _ => Scope::Channel(unhex(id)?),
+    })
+}
+
+fn target(kind: &str, id: &str) -> Result<Target, CoreError> {
+    Ok(match kind {
+        "member" => Target::Member(unhex(id)?),
+        _ => Target::Role(unhex(id)?),
+    })
 }
 
 impl ActionInput {
     pub fn into_action(self, now_ms: u64) -> Result<Action, CoreError> {
         let rid = || -> [u8; 16] { umbra_crypto::random_bytes() };
+        let perms = Perms::from_bits_truncate;
         Ok(match self {
-            ActionInput::CreateChannel { name, kind, topic, category } => Action::CreateChannel {
-                id: rid(),
-                name,
-                kind: match kind.as_str() {
-                    "voice" => ChannelKind::Voice,
-                    "announcement" => ChannelKind::Announcement,
-                    _ => ChannelKind::Text,
-                },
-                topic,
-                category,
-            },
-            ActionInput::EditChannel { id, name, topic, category } => {
-                Action::EditChannel { id: unhex(&id)?, name, topic, category }
+            ActionInput::CreateChannel { name, kind, topic, category } => {
+                Action::CreateChannelIn { id: rid(), name, kind: kind_of(&kind), topic, category: opt_hex(category)? }
             }
+            ActionInput::EditChannel { id, name, topic } => Action::EditChannelInfo { id: unhex(&id)?, name, topic },
             ActionInput::DeleteChannel { id } => Action::DeleteChannel { id: unhex(&id)? },
-            ActionInput::CreateRole { name, color, perms } => {
-                Action::CreateRole { id: rid(), name, color, perms: Perms::from_bits_truncate(perms) }
+            ActionInput::MoveChannel { id, category, position, sync } => {
+                Action::MoveChannel { id: unhex(&id)?, category: opt_hex(category)?, position, sync }
             }
-            ActionInput::EditRole { id, name, color, perms } => {
-                Action::EditRole { id: unhex(&id)?, name, color, perms: Perms::from_bits_truncate(perms) }
+            ActionInput::SetSlowmode { channel, secs } => Action::SetSlowmode { channel: unhex(&channel)?, secs },
+            ActionInput::CreateCategory { name } => Action::CreateCategory { id: rid(), name },
+            ActionInput::EditCategory { id, name } => Action::EditCategory { id: unhex(&id)?, name },
+            ActionInput::DeleteCategory { id } => Action::DeleteCategory { id: unhex(&id)? },
+            ActionInput::ReorderCategories { order } => {
+                Action::ReorderCategories { order: order.iter().map(|c| unhex(c)).collect::<Result<_, _>>()? }
+            }
+            ActionInput::SetOverwrite { scope: s, scope_id, target: t, target_id, allow, deny } => Action::SetOverwrite {
+                scope: scope(&s, &scope_id)?,
+                target: target(&t, &target_id)?,
+                allow: perms(allow),
+                deny: perms(deny),
+            },
+            ActionInput::ClearOverwrite { scope: s, scope_id, target: t, target_id } => {
+                Action::ClearOverwrite { scope: scope(&s, &scope_id)?, target: target(&t, &target_id)? }
+            }
+            ActionInput::CreateRole { name, color, perms: p } => Action::CreateRole { id: rid(), name, color, perms: perms(p) },
+            ActionInput::EditRole { id, name, color, perms: p } => {
+                Action::EditRole { id: unhex(&id)?, name, color, perms: perms(p) }
+            }
+            ActionInput::SetRoleStyle { id, hoist, mentionable, icon } => {
+                Action::SetRoleStyle { id: unhex(&id)?, hoist, mentionable, icon }
+            }
+            ActionInput::ReorderRoles { order } => {
+                Action::ReorderRoles { order: order.iter().map(|r| unhex(r)).collect::<Result<_, _>>()? }
             }
             ActionInput::DeleteRole { id } => Action::DeleteRole { id: unhex(&id)? },
             ActionInput::AssignRole { member, role } => Action::AssignRole { member: unhex(&member)?, role: unhex(&role)? },
             ActionInput::UnassignRole { member, role } => {
                 Action::UnassignRole { member: unhex(&member)?, role: unhex(&role)? }
             }
+            ActionInput::SetNickname { member, nick } => Action::SetNickname { member: unhex(&member)?, nick },
+            ActionInput::TransferOwnership { to } => Action::TransferOwnership { to: unhex(&to)? },
             ActionInput::Kick { member, reason } => Action::Kick { member: unhex(&member)?, reason },
             ActionInput::Ban { member, reason } => Action::Ban { member: unhex(&member)?, reason },
             ActionInput::Unban { member } => Action::Unban { member: unhex(&member)? },
-            ActionInput::Timeout { member, minutes, reason } => {
-                Action::Timeout { member: unhex(&member)?, until_ts: now_ms + minutes.min(60 * 24 * 28) * 60_000, reason }
-            }
+            ActionInput::Timeout { member, seconds, reason } => Action::Timeout {
+                member: unhex(&member)?,
+                until_ts: if seconds == 0 { 0 } else { now_ms + seconds.min(28 * 86_400) * 1000 },
+                reason,
+            },
             ActionInput::DeleteMessage { channel, message, reason } => {
                 Action::DeleteMessage { channel: unhex(&channel)?, message: unhex(&message)?, reason }
             }
             ActionInput::RestoreMessage { channel, message } => {
                 Action::RestoreMessage { channel: unhex(&channel)?, message: unhex(&message)? }
             }
-            ActionInput::SetGovernance { model } => Action::SetGovernance { model: model.into() },
+            ActionInput::Pin { channel, message } => Action::Pin { channel: unhex(&channel)?, message: unhex(&message)? },
+            ActionInput::Unpin { channel, message } => Action::Unpin { channel: unhex(&channel)?, message: unhex(&message)? },
             ActionInput::SetRelays { relays } => Action::SetRelays { relays },
             ActionInput::SetBlocklists { lists } => Action::SetBlocklists { lists },
             ActionInput::SetRules { rules } => Action::SetRules { rules },
             ActionInput::Rename { name } => Action::Rename { name },
+            ActionInput::SetIcon { icon } => {
+                use base64::Engine;
+                let b = base64::engine::general_purpose::STANDARD
+                    .decode(icon.trim())
+                    .map_err(|_| CoreError::BadInput("the icon is not valid base64".into()))?;
+                if !b.is_empty() && icon_url(&b).is_none() {
+                    return Err(CoreError::BadInput("the icon must be a PNG, JPEG, GIF or WebP image".into()));
+                }
+                Action::SetIcon { icon: b }
+            }
         })
     }
 }
 
-/// Human-readable action summary for proposals and the audit log.
-pub fn describe(a: &Action, name_of: &dyn Fn(&[u8; 32]) -> String, chan_of: &dyn Fn(&[u8; 16]) -> String) -> String {
+/// Short action type, for filtering the audit log.
+pub fn action_kind(a: &Action) -> &'static str {
+    use Action::*;
     match a {
-        Action::CreateChannel { name, kind, .. } => format!("Create {kind:?} channel #{name}").to_lowercase(),
-        Action::EditChannel { id, name, .. } => format!("Edit channel #{} → #{name}", chan_of(id)),
-        Action::DeleteChannel { id } => format!("Delete channel #{}", chan_of(id)),
-        Action::CreateRole { name, .. } => format!("Create role “{name}”"),
-        Action::EditRole { name, .. } => format!("Edit role “{name}”"),
-        Action::DeleteRole { .. } => "Delete a role".into(),
-        Action::AssignRole { member, .. } => format!("Grant a role to {}", name_of(member)),
-        Action::UnassignRole { member, .. } => format!("Remove a role from {}", name_of(member)),
-        Action::Kick { member, reason } => format!("Kick {} ({reason})", name_of(member)),
-        Action::Ban { member, reason } => format!("Ban {} ({reason})", name_of(member)),
-        Action::Unban { member } => format!("Unban {}", name_of(member)),
-        Action::Timeout { member, reason, .. } => format!("Time out {} ({reason})", name_of(member)),
-        Action::DeleteMessage { channel, reason, .. } => format!("Remove a message in #{} ({reason})", chan_of(channel)),
-        Action::RestoreMessage { channel, .. } => format!("Restore a message in #{}", chan_of(channel)),
-        Action::SetGovernance { model } => format!("Change governance to {}", model_name(model)),
-        Action::SetRelays { relays } => format!("Use relays: {}", relays.join(", ")),
-        Action::SetBlocklists { lists } => format!("Subscribe to {} blocklist(s)", lists.len()),
-        Action::SetRules { .. } => "Update community rules".into(),
-        Action::Rename { name } => format!("Rename community to “{name}”"),
+        CreateChannel { .. } | CreateChannelIn { .. } => "createChannel",
+        EditChannel { .. } | EditChannelInfo { .. } | SetSlowmode { .. } => "editChannel",
+        MoveChannel { .. } => "moveChannel",
+        DeleteChannel { .. } => "deleteChannel",
+        CreateCategory { .. } | EditCategory { .. } | DeleteCategory { .. } | ReorderCategories { .. } => "category",
+        SetOverwrite { .. } | ClearOverwrite { .. } => "permissions",
+        CreateRole { .. } | EditRole { .. } | DeleteRole { .. } | SetRoleStyle { .. } | ReorderRoles { .. } => "role",
+        AssignRole { .. } | UnassignRole { .. } => "memberRoles",
+        SetNickname { .. } => "nickname",
+        TransferOwnership { .. } => "ownership",
+        Kick { .. } => "kick",
+        Ban { .. } | Unban { .. } => "ban",
+        Timeout { .. } => "timeout",
+        DeleteMessage { .. } | RestoreMessage { .. } => "message",
+        Pin { .. } | Unpin { .. } => "pin",
+        SetGovernance { .. } | SetRelays { .. } | SetBlocklists { .. } | SetRules { .. } | Rename { .. } | SetIcon { .. } => {
+            "community"
+        }
     }
 }
 
-pub fn model_name(m: &GovModel) -> String {
-    match m {
-        GovModel::FounderLed => "founder-led".into(),
-        GovModel::Council { threshold } => format!("council ({threshold} approvals)"),
-        GovModel::Democracy { quorum_pct, pass_pct } => format!("democracy ({quorum_pct}% quorum, {pass_pct}% to pass)"),
-        GovModel::Liquid { quorum_pct, pass_pct } => format!("liquid democracy ({quorum_pct}% quorum, {pass_pct}% to pass)"),
+/// Human-readable action summary for the audit log.
+pub fn describe(
+    a: &Action,
+    name_of: &dyn Fn(&[u8; 32]) -> String,
+    chan_of: &dyn Fn(&[u8; 16]) -> String,
+    role_of: &dyn Fn(&[u8; 16]) -> String,
+) -> String {
+    let tgt = |t: &Target| match t {
+        Target::Role(r) => format!("@{}", role_of(r)),
+        Target::Member(m) => name_of(m),
+    };
+    let reason = |r: &str| if r.trim().is_empty() { String::new() } else { format!(" ({r})") };
+    match a {
+        Action::CreateChannel { name, .. } | Action::CreateChannelIn { name, .. } => format!("Created #{name}"),
+        Action::EditChannel { id, name, .. } | Action::EditChannelInfo { id, name, .. } => {
+            format!("Edited #{} → #{name}", chan_of(id))
+        }
+        Action::MoveChannel { id, .. } => format!("Moved #{}", chan_of(id)),
+        Action::DeleteChannel { id } => format!("Deleted #{}", chan_of(id)),
+        Action::SetSlowmode { channel, secs: 0 } => format!("Turned off slowmode in #{}", chan_of(channel)),
+        Action::SetSlowmode { channel, secs } => format!("Set slowmode in #{} to {secs}s", chan_of(channel)),
+        Action::CreateCategory { name, .. } => format!("Created category “{name}”"),
+        Action::EditCategory { name, .. } => format!("Renamed a category to “{name}”"),
+        Action::DeleteCategory { .. } => "Deleted a category".into(),
+        Action::ReorderCategories { .. } => "Reordered categories".into(),
+        Action::SetOverwrite { scope, target, .. } | Action::ClearOverwrite { scope, target } => match scope {
+            Scope::Channel(c) => format!("Changed permissions of {} in #{}", tgt(target), chan_of(c)),
+            Scope::Category(_) => format!("Changed category permissions of {}", tgt(target)),
+        },
+        Action::CreateRole { name, .. } => format!("Created role @{name}"),
+        Action::EditRole { name, .. } => format!("Edited role @{name}"),
+        Action::SetRoleStyle { id, .. } => format!("Changed how @{} is shown", role_of(id)),
+        Action::ReorderRoles { .. } => "Reordered roles".into(),
+        Action::DeleteRole { id } => format!("Deleted role @{}", role_of(id)),
+        Action::AssignRole { member, role } => format!("Gave @{} to {}", role_of(role), name_of(member)),
+        Action::UnassignRole { member, role } => format!("Removed @{} from {}", role_of(role), name_of(member)),
+        Action::SetNickname { member, nick } if nick.is_empty() => format!("Cleared the nickname of {}", name_of(member)),
+        Action::SetNickname { member, nick } => format!("Set the nickname of {} to “{nick}”", name_of(member)),
+        Action::TransferOwnership { to } => format!("Transferred ownership to {}", name_of(to)),
+        Action::Kick { member, reason: r } => format!("Kicked {}{}", name_of(member), reason(r)),
+        Action::Ban { member, reason: r } => format!("Banned {}{}", name_of(member), reason(r)),
+        Action::Unban { member } => format!("Unbanned {}", name_of(member)),
+        Action::Timeout { member, until_ts: 0, .. } => format!("Lifted the timeout of {}", name_of(member)),
+        Action::Timeout { member, reason: r, .. } => format!("Timed out {}{}", name_of(member), reason(r)),
+        Action::DeleteMessage { channel, reason: r, .. } => format!("Removed a message in #{}{}", chan_of(channel), reason(r)),
+        Action::RestoreMessage { channel, .. } => format!("Restored a message in #{}", chan_of(channel)),
+        Action::Pin { channel, .. } => format!("Pinned a message in #{}", chan_of(channel)),
+        Action::Unpin { channel, .. } => format!("Unpinned a message in #{}", chan_of(channel)),
+        Action::SetGovernance { .. } => "Changed governance (no longer supported)".into(),
+        Action::SetRelays { relays } => format!("Set relays: {}", relays.join(", ")),
+        Action::SetBlocklists { lists } => format!("Set {} blocklist(s)", lists.len()),
+        Action::SetRules { .. } => "Updated the rules".into(),
+        Action::Rename { name } => format!("Renamed the community to “{name}”"),
+        Action::SetIcon { icon } if icon.is_empty() => "Removed the community icon".into(),
+        Action::SetIcon { .. } => "Changed the community icon".into(),
     }
 }
 

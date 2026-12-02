@@ -53,7 +53,7 @@
 		const cur = app.community && !app.community.isDm ? app.community : null;
 		if (cur) {
 			out.push(...channelItems(cur, true));
-			out.push({ key: `gov:${cur.id}`, icon: 'scale', label: 'Governance', hint: cur.name, run: () => (app.view = 'governance') });
+			out.push({ key: `srv:${cur.id}`, icon: 'settings', label: 'Community settings', hint: cur.name, run: () => (app.modal = { kind: 'server' }) });
 		}
 		for (const c of others) out.push(...channelItems(c, false));
 		for (const c of app.communities) out.push({ key: `c:${c.id}`, icon: 'users', label: c.name, hint: 'Community', run: () => app.openConv(c.id) });

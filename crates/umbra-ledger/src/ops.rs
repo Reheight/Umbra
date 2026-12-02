@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use umbra_crypto::sig::{HybridSignature, HybridSigningKey, HybridVerifyingKey};
 
-use crate::{ChannelId, MemberId, MessageId, OpHash, RoleId};
+use crate::{CategoryId, ChannelId, MemberId, MessageId, OpHash, RoleId};
 
 const OP_CTX: &[u8] = b"ledger-op";
 
@@ -9,36 +9,100 @@ bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
     pub struct Perms: u64 {
         const SEND_MESSAGES    = 1 << 0;
+        /// Create invites.
         const INVITE           = 1 << 1;
         const MANAGE_CHANNELS  = 1 << 2;
         const MANAGE_ROLES     = 1 << 3;
         const KICK             = 1 << 4;
         const BAN              = 1 << 5;
         const TIMEOUT          = 1 << 6;
-        const DELETE_MESSAGES  = 1 << 7;
+        /// Delete and restore others' messages, pin and unpin.
+        const MANAGE_MESSAGES  = 1 << 7;
+        /// Unused since community voting was removed.
         const PROPOSE          = 1 << 8;
+        /// Unused since community voting was removed.
         const VOTE             = 1 << 9;
         const MANAGE_COMMUNITY = 1 << 10;
         const CONNECT_VOICE    = 1 << 11;
         const ATTACH_FILES     = 1 << 12;
-        /// Member of the moderation council (used by [`GovModel::Council`]).
+        /// See the channel and receive its messages. In a private channel this
+        /// decides who holds its keys.
+        const VIEW_CHANNEL     = 1 << 13;
+        const READ_HISTORY     = 1 << 14;
+        const MENTION_EVERYONE = 1 << 15;
+        const CHANGE_NICKNAME  = 1 << 16;
+        const MANAGE_NICKNAMES = 1 << 17;
+        const ADD_REACTIONS    = 1 << 18;
+        const SPEAK            = 1 << 19;
+        /// Unused since community voting was removed.
         const COUNCIL          = 1 << 20;
-        /// Holds every permission. Under democratic models high-impact actions
-        /// still need a passed proposal.
+        const VIDEO            = 1 << 21;
+        const MUTE_MEMBERS     = 1 << 22;
+        const MOVE_MEMBERS     = 1 << 23;
+        const VIEW_AUDIT_LOG   = 1 << 24;
+        /// Holds every permission and ignores channel overwrites, but still
+        /// cannot act on members or roles at or above its own highest role.
         const ADMIN            = 1 << 62;
     }
 }
 
 impl Perms {
+    /// The bits added in v3. A role written by an older client has none of them.
+    pub const V3: Perms = Perms::VIEW_CHANNEL
+        .union(Perms::READ_HISTORY)
+        .union(Perms::MENTION_EVERYONE)
+        .union(Perms::CHANGE_NICKNAME)
+        .union(Perms::MANAGE_NICKNAMES)
+        .union(Perms::ADD_REACTIONS)
+        .union(Perms::SPEAK)
+        .union(Perms::VIDEO)
+        .union(Perms::MUTE_MEMBERS)
+        .union(Perms::MOVE_MEMBERS)
+        .union(Perms::VIEW_AUDIT_LOG);
+
     pub fn default_everyone() -> Self {
-        Self::SEND_MESSAGES | Self::INVITE | Self::PROPOSE | Self::VOTE | Self::CONNECT_VOICE | Self::ATTACH_FILES
+        Self::SEND_MESSAGES
+            | Self::INVITE
+            | Self::CONNECT_VOICE
+            | Self::ATTACH_FILES
+            | Self::VIEW_CHANNEL
+            | Self::READ_HISTORY
+            | Self::CHANGE_NICKNAME
+            | Self::ADD_REACTIONS
+            | Self::SPEAK
+            | Self::VIDEO
+    }
+
+    /// Permissions a channel or category overwrite may change.
+    pub fn channel_scoped() -> Self {
+        Self::VIEW_CHANNEL
+            | Self::READ_HISTORY
+            | Self::SEND_MESSAGES
+            | Self::ATTACH_FILES
+            | Self::ADD_REACTIONS
+            | Self::MENTION_EVERYONE
+            | Self::MANAGE_MESSAGES
+            | Self::MANAGE_CHANNELS
+            | Self::INVITE
+            | Self::CONNECT_VOICE
+            | Self::SPEAK
+            | Self::VIDEO
+            | Self::MUTE_MEMBERS
+            | Self::MOVE_MEMBERS
+    }
+
+    /// A role written before v3 lacks the new bits; give it what @everyone
+    /// gets by default so old communities keep working.
+    pub fn upgrade_legacy(self) -> Self {
+        if self.intersects(Self::V3) { self } else { self | (Self::default_everyone() & Self::V3) }
     }
     pub fn allows(self, needed: Perms) -> bool {
         self.contains(Perms::ADMIN) || self.contains(needed)
     }
 }
 
-/// How the community makes high-impact decisions.
+/// How a community made high-impact decisions before v3. Kept so old genesis
+/// ops decode; every community now works as an owner plus roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GovModel {
     /// Members holding the needed permission act directly. Simple and familiar.
@@ -80,14 +144,50 @@ pub enum Action {
     SetBlocklists { lists: Vec<String> },
     SetRules { rules: String },
     Rename { name: String },
+    // ---- v3. Append only: postcard encodes the variant index. ----
+    /// Only the owner may hand ownership to another member.
+    TransferOwnership { to: MemberId },
+    /// Roles listed bottom to top. Only roles below the author's highest role
+    /// may be listed; they trade positions among themselves.
+    ReorderRoles { order: Vec<RoleId> },
+    SetRoleStyle { id: RoleId, hoist: bool, mentionable: bool, icon: String },
+    /// An empty `nick` clears it. Yourself needs CHANGE_NICKNAME, others MANAGE_NICKNAMES.
+    SetNickname { member: MemberId, nick: String },
+    Pin { channel: ChannelId, message: MessageId },
+    Unpin { channel: ChannelId, message: MessageId },
+    /// Seconds between messages per member; 0 turns it off.
+    SetSlowmode { channel: ChannelId, secs: u32 },
+    CreateCategory { id: CategoryId, name: String },
+    EditCategory { id: CategoryId, name: String },
+    /// Channels in it become uncategorized.
+    DeleteCategory { id: CategoryId },
+    ReorderCategories { order: Vec<CategoryId> },
+    CreateChannelIn { id: ChannelId, name: String, kind: ChannelKind, topic: String, category: Option<CategoryId> },
+    EditChannelInfo { id: ChannelId, name: String, topic: String },
+    /// Move a channel into `category` at `position` among its siblings. With
+    /// `sync`, it takes the category's permission overwrites.
+    MoveChannel { id: ChannelId, category: Option<CategoryId>, position: u32, sync: bool },
+    SetOverwrite { scope: Scope, target: Target, allow: Perms, deny: Perms },
+    ClearOverwrite { scope: Scope, target: Target },
+    /// A small image of at most [`MAX_ICON`] bytes; empty removes it.
+    SetIcon { icon: Vec<u8> },
 }
 
-/// Impact class: decides whether an action can be taken directly or needs a
-/// passed proposal under democratic models.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Impact {
-    Low,
-    High,
+/// Largest community icon, in bytes.
+pub const MAX_ICON: usize = 64 * 1024;
+
+/// What a permission overwrite is attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Scope {
+    Channel(ChannelId),
+    Category(CategoryId),
+}
+
+/// Who a permission overwrite applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Target {
+    Role(RoleId),
+    Member(MemberId),
 }
 
 impl Action {
@@ -95,29 +195,47 @@ impl Action {
         use Action::*;
         match self {
             CreateChannel { .. } | EditChannel { .. } | DeleteChannel { .. } => Perms::MANAGE_CHANNELS,
-            CreateRole { .. } | EditRole { .. } | DeleteRole { .. } | AssignRole { .. } | UnassignRole { .. } => {
-                Perms::MANAGE_ROLES
-            }
+            CreateRole { .. }
+            | EditRole { .. }
+            | DeleteRole { .. }
+            | AssignRole { .. }
+            | UnassignRole { .. }
+            | ReorderRoles { .. }
+            | SetRoleStyle { .. } => Perms::MANAGE_ROLES,
             Kick { .. } => Perms::KICK,
             Ban { .. } | Unban { .. } => Perms::BAN,
             Timeout { .. } => Perms::TIMEOUT,
-            DeleteMessage { .. } | RestoreMessage { .. } => Perms::DELETE_MESSAGES,
-            SetGovernance { .. } | SetRelays { .. } | SetBlocklists { .. } | SetRules { .. } | Rename { .. } => {
-                Perms::MANAGE_COMMUNITY
-            }
+            DeleteMessage { .. } | RestoreMessage { .. } | Pin { .. } | Unpin { .. } => Perms::MANAGE_MESSAGES,
+            SetGovernance { .. }
+            | SetRelays { .. }
+            | SetBlocklists { .. }
+            | SetRules { .. }
+            | Rename { .. }
+            | SetIcon { .. }
+            | TransferOwnership { .. } => Perms::MANAGE_COMMUNITY,
+            SetNickname { .. } => Perms::MANAGE_NICKNAMES,
+            SetSlowmode { .. }
+            | CreateCategory { .. }
+            | EditCategory { .. }
+            | DeleteCategory { .. }
+            | ReorderCategories { .. }
+            | CreateChannelIn { .. }
+            | EditChannelInfo { .. }
+            | MoveChannel { .. }
+            | SetOverwrite { .. }
+            | ClearOverwrite { .. } => Perms::MANAGE_CHANNELS,
         }
     }
 
-    pub fn impact(&self) -> Impact {
+    /// The channel whose overwrites apply to this action's permission check.
+    pub fn channel(&self) -> Option<ChannelId> {
         use Action::*;
         match self {
-            CreateChannel { .. }
-            | EditChannel { .. }
-            | Kick { .. }
-            | Timeout { .. }
-            | DeleteMessage { .. }
-            | RestoreMessage { .. } => Impact::Low,
-            _ => Impact::High,
+            DeleteMessage { channel, .. } | RestoreMessage { channel, .. } | Pin { channel, .. } | Unpin { channel, .. } => {
+                Some(*channel)
+            }
+            EditChannel { id, .. } | EditChannelInfo { id, .. } | SetSlowmode { channel: id, .. } => Some(*id),
+            _ => None,
         }
     }
 }
