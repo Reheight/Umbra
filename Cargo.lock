@@ -8115,7 +8115,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-auth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -8127,7 +8127,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ammonia",
  "axum",
@@ -8155,7 +8155,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -8183,7 +8183,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -8203,7 +8203,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-ledger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.2",
  "hex",
@@ -8217,7 +8217,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -8243,7 +8243,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -8258,7 +8258,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8285,7 +8285,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "parking_lot",
  "postcard",

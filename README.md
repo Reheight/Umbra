@@ -17,7 +17,7 @@ There is no company server in the loop. Anyone can run a relay, and relays store
 | `crates/umbra-crypto` | Hybrid signatures, X-Wing sealed boxes, Argon2id, AEAD, identity/personas, OpenMLS wrapper |
 | `crates/umbra-ledger` | Governance op DAG, deterministic state machine, permissions, proposals and votes (4 models) |
 | `crates/umbra-proto` | Wire types: envelopes, routing secrets, invites, padding, proof-of-work |
-| `crates/umbra-store` | Encrypted local SQLite storage (per-value XChaCha20-Poly1305 under an Argon2id-wrapped key) |
+| `crates/umbra-store` | Encrypted local SQLite storage (per-value XChaCha20-Poly1305 under a data key wrapped by one or more unlock slots) |
 | `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, takedown endpoint, metrics |
 | `crates/umbra-net` | Relay client (optionally via SOCKS5/Tor) and libp2p (gossipsub, mDNS, Kademlia, relay/DCUtR) |
 | `crates/umbra-core` | App engine: joins, commits, sync, messages, files, governance, call keys, mentions, blocklists, encrypted backups |
@@ -90,6 +90,7 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 ## How the pieces fit
 
 1. **Identity.** A 24-word phrase derives a root secret. Each community gets its own persona keys, derived deterministically, so restoring the phrase restores them all.
+   **Unlocking.** Local data is encrypted under one random data key. Each way of unlocking (the passphrase, "stay signed in" through the OS credential store, Windows Hello, a FIDO2 security key) is a slot that wraps that same key, so methods can be added and removed without re-encrypting anything. The passphrase always remains. A profile can instead require passphrase *and* security key together (Settings → Sign-in & security).
 2. **Joining.** An invite (`umbra://join/…`) carries the community ID, the pinned genesis hash, relay hints and a one-time secret. The joiner posts a sealed join request. Any online member with invite rights validates it, records a `Join` op in the ledger and adds the joiner to the MLS group.
 3. **Messaging.** Each community is one MLS group. Messages are MLS `PrivateMessage`s wrapped in an outer envelope keyed by a per-community routing secret. They are padded to size buckets and posted to every relay in the community's relay set (plus gossip to LAN/P2P peers in standard mode).
 4. **Ordering.** Commits go to the first relay (the "sequencer") so that every member sees one commit order per epoch. Application messages use Lamport clocks.
@@ -103,6 +104,9 @@ These are real gaps, not polish items:
 - **Large calls** need a relay in the community's list that runs the media forwarder (`--sfu-listen`); without one, calls stay capped at 6 people. A forwarded call is limited to 50 people, sends every participant every other participant's video at full quality (no simulcast or bandwidth adaptation), and does not move back to a mesh when people leave. The forwarder supports VP8 video and Opus audio only.
 - **TURN/STUN** comes from the community's relays when they run it (`--turn-listen`), or from servers you add in Settings. Without either, calls only connect between people who can reach each other directly. In high-anonymity mode, calls use TURN only. Relay TURN is UDP only, so networks that block UDP entirely still cannot call. Relayed calls end after 12 hours, when the credentials expire.
 - **Calls and Tor.** Call media is UDP and does not go through the SOCKS5 proxy. In high-anonymity mode peers never see your IP address, but the relay that runs TURN or the forwarder does.
+- **Security keys (FIDO2)** have never been tested against a real key. The code uses the Windows WebAuthn API with the `hmac-secret` extension, needs Windows 11 (WebAuthn API version 4 or later) and a key that supports `hmac-secret`, and works on Windows only. Other platforms offer the passphrase and "stay signed in" only. If you choose "passphrase and key required" and lose the key, the only way back in is restoring from your recovery phrase.
+- **"Stay signed in"** keeps a key in the OS credential store, so anyone who can use your OS account can open Umbra at launch without a passphrase. It is off by default. It is used only at launch: after an auto-lock the lock screen appears.
+- **Wrong-passphrase delays** (after 3 failures, doubling up to 5 minutes) are enforced by the app. Someone who copies the data file can guess offline at Argon2id speed, so the passphrase still has to be strong.
 - **Tor** works through an external SOCKS5 proxy (for example, Tor Browser or the tor daemon). It is not embedded.
 - **Linked devices** (Settings → Devices) all hold the same recovery secret. Unlinking a device removes it from every group, so it reads nothing new, but it cannot make that device forget your identity; if a device is stolen while unlocked, treat the identity as exposed. A link code is good for 10 minutes and one use; always compare the six check digits before approving. Linking without a proxy shows the new device's IP address to your relays. A device that stays offline for more than about two weeks can miss changes and may need linking again. Calls are not coordinated between your devices: answer on one.
 - **Restoring from the phrase** recovers your identities but not your memberships or history. An encrypted backup file (Settings → Backup) restores both. A backup is a copy of one device, not a second device: run only one copy, and expect a backup older than about two weeks to need fresh invites, because group keys move on and relays only keep two weeks of traffic.
@@ -111,6 +115,7 @@ These are real gaps, not polish items:
 - **Notifications** are local only (no push service), so nothing arrives while Umbra is closed or locked.
 - **Disk encryption** is app-level (per-value AEAD) rather than SQLCipher. Metadata such as row counts and approximate sizes is visible to someone with the file.
 - **Permission bit 62 (Administrator)** exceeds JavaScript's safe-integer precision. The UI handles it arithmetically, but treat it carefully when you extend the UI.
+- **Untested in the running app:** muting a DM from its header, @mention autocomplete in a real community (tested in the demo only), syncing read state between linked devices, a real seven-person call moving to the forwarder (tested with a lowered limit), and calls across real NATs and the public internet (tested on one machine with relay-only connections).
 - **No external audit.** OpenMLS's post-quantum ciphersuite is a release candidate.
 
 ## On liability
