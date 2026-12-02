@@ -210,12 +210,58 @@ pub async fn set_badge(window: WebviewWindow, count: u32) -> R<()> {
     Ok(())
 }
 
+/// Open a web link in the system browser. Only plain http(s) URLs, passed
+/// as one argument (never through a shell).
+#[tauri::command]
+pub async fn open_url(url: String) -> R<()> {
+    if !valid_web_url(&url) {
+        return Err("Only http and https links can be opened".into());
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", &url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.spawn().map_err(e)?;
+    Ok(())
+}
+
+fn valid_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && url.len() <= 2048
+        && url.len() > 8
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn prefs(minutes: u32, with_system: bool) -> Prefs {
         Prefs { auto_lock_minutes: minutes, lock_with_system: with_system, ..Default::default() }
+    }
+
+    #[test]
+    fn only_plain_web_urls_open() {
+        assert!(valid_web_url("https://example.org/a?b=c"));
+        assert!(!valid_web_url("file:///C:/Windows"));
+        assert!(!valid_web_url("https://x.org/ --flag"));
+        assert!(!valid_web_url("javascript:alert(1)"));
+        assert!(!valid_web_url("https://"));
     }
 
     #[test]

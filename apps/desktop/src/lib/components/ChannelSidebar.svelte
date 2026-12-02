@@ -5,9 +5,10 @@
 	import { shortFp } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
+	import { menu as ctx, contextmenu } from '#lib/menu.svelte.ts';
+	import { categoryMenu, channelMenu, communityMenu, dmMenu } from '#lib/menus.ts';
 
-	let menu = $state(false);
-	let collapsed = $state<Record<string, boolean>>({});
+	const collapsed = $derived(app.collapsed);
 
 	const c = $derived(app.community);
 	const isDm = $derived(app.conv?.isDm ?? false);
@@ -37,10 +38,52 @@
 		} else app.openChannel(ch.id);
 	}
 
-	function leave() {
-		menu = false;
-		if (!c) return;
-		app.confirm(`Leave ${c.name}?`, 'Your persona leaves the group and its keys are deleted from this device. You need a new invite to come back.', () => app.leave(c.id));
+	// ---- drag to reorder (Manage channels) ----
+	let drag = $state<{ kind: 'channel' | 'category'; id: string } | null>(null);
+	let over = $state<string | null>(null);
+
+	function dragStart(e: DragEvent, kind: 'channel' | 'category', id: string) {
+		if (!manage) return;
+		drag = { kind, id };
+		e.dataTransfer?.setData('text/plain', id);
+		if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+	}
+
+	function dragOver(e: DragEvent, target: string) {
+		if (!drag) return;
+		e.preventDefault();
+		over = target;
+	}
+
+	function dragEnd() {
+		drag = null;
+		over = null;
+	}
+
+	/** Drop a channel before another channel, or at the top of a category (`cat:<id>`). */
+	function dropChannel(target: Channel | null, category: string | null) {
+		const d = drag;
+		dragEnd();
+		if (!d || d.kind !== 'channel' || !c) return;
+		const ch = c.channels.find((x) => x.id === d.id);
+		if (!ch || ch.id === target?.id) return;
+		const siblings = c.channels
+			.filter((x) => x.category === category && x.id !== ch.id)
+			.sort((a, b) => a.position - b.position);
+		const position = target ? siblings.findIndex((x) => x.id === target.id) : 0;
+		const same = ch.category === category;
+		// Moving to another category keeps the channel's permissions (never widens access).
+		app.act({ type: 'moveChannel', id: ch.id, category, position: Math.max(0, position), sync: same && ch.synced });
+	}
+
+	function dropCategory(target: string) {
+		const d = drag;
+		if (d?.kind === 'channel') return dropChannel(null, target || null);
+		dragEnd();
+		if (!d || d.kind !== 'category' || !c || d.id === target || !target) return;
+		const order = [...c.categories].sort((a, b) => a.position - b.position).map((k) => k.id).filter((id) => id !== d.id);
+		order.splice(order.indexOf(target), 0, d.id);
+		app.act({ type: 'reorderCategories', order });
 	}
 
 	async function acceptDm(id: string) {
@@ -49,8 +92,6 @@
 		if (conv) app.openConv(conv);
 	}
 </script>
-
-<svelte:window onclick={() => (menu = false)} />
 
 <aside class="flex w-60 shrink-0 flex-col">
 	{#if isDm || !c}
@@ -77,7 +118,7 @@
 			<div class="eyebrow mt-1 px-2 pb-1">Direct messages</div>
 			{#each app.dms as d (d.id)}
 				{@const active = d.id === app.activeConv}
-				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)}>
+				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)} use:contextmenu={() => dmMenu(d)}>
 					<Avatar id={d.id} name={d.name} size={32} />
 					<span class="flex-1 truncate">{d.name}</span>
 					{#if d.muted}<Icon name="belloff" size={13} class="shrink-0 text-faint" />{/if}
@@ -93,49 +134,19 @@
 	{:else}
 		<header class="relative">
 			<button
-				class="mt-2 flex h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-[1.02rem] font-semibold tracking-tight transition hover:bg-bg-3"
+				class="mt-2 flex h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-[1.02rem] font-semibold tracking-tight transition hover:bg-bg-3 {ctx.open ? 'bg-bg-3' : ''}"
 				onclick={(e) => {
 					e.stopPropagation();
-					menu = !menu;
+					if (ctx.open) ctx.close();
+					else if (app.conv) ctx.showAt(e.currentTarget, communityMenu(app.conv));
 				}}
+				use:contextmenu={() => (app.conv ? communityMenu(app.conv) : [])}
+				data-testid="community-menu"
 			>
 				<span class="flex-1 truncate">{c.name}</span>
-				<Icon name={menu ? 'x' : 'chevron'} size={16} />
+				{#if app.conv && (app.conv.muted || app.isMuted(app.conv.id))}<Icon name="belloff" size={14} class="text-faint" />{/if}
+				<Icon name="chevron" size={16} />
 			</button>
-			{#if menu}
-				<div class="pop absolute inset-x-2 top-13 z-30 rounded-lg border border-line bg-bg-0 p-1.5 text-sm shadow-xl shadow-black/50" role="menu">
-					{#if hasPerm(perms, P.INVITE)}
-						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-accent-2 hover:bg-accent hover:text-bg-0" onclick={() => (app.modal = 'invite')}>
-							<Icon name="link" size={15} /> Invite people
-						</button>
-					{/if}
-					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = { kind: 'server' })} data-testid="server-settings-open">
-						<Icon name="settings" size={15} /> Community settings
-					</button>
-					{#if manage}
-						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'channel')}>
-							<Icon name="plus" size={15} /> Create channel
-						</button>
-						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'category')}>
-							<Icon name="plus" size={15} /> Create category
-						</button>
-					{/if}
-					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => app.setMuted(c.id, !app.conv?.muted)}>
-						<Icon name={app.conv?.muted ? 'bell' : 'belloff'} size={15} />
-						{app.conv?.muted ? 'Unmute notifications' : 'Mute notifications'}
-					</button>
-					<div class="my-1 h-px bg-line"></div>
-					{#if c.owner !== c.myId || c.members.length === 1}
-						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger hover:text-white" onclick={leave}>
-							<Icon name="logout" size={15} /> Leave community
-						</button>
-					{:else}
-						<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = { kind: 'server', tab: 'danger' })}>
-							<Icon name="crown" size={15} /> Transfer ownership
-						</button>
-					{/if}
-				</div>
-			{/if}
 		</header>
 
 		<div class="flex-1 overflow-y-auto px-2 pt-3 pb-2">
@@ -144,8 +155,23 @@
 			{/if}
 			{#each categories as { id: cat, name: catName, chans } (cat)}
 				{#if cat}
-					<div class="group/cat flex items-center pt-4 pb-1">
-						<button class="eyebrow flex min-w-0 flex-1 items-center gap-1 px-1 hover:text-muted" onclick={() => (collapsed[cat] = !collapsed[cat])} aria-expanded={!collapsed[cat]}>
+					{@const category = c.categories.find((k) => k.id === cat)}
+					<div
+						class="group/cat flex items-center pt-4 pb-1 {over === 'cat:' + cat ? 'shadow-[inset_0_2px_0_var(--color-accent)]' : ''}"
+						role="group"
+						aria-label={catName}
+						draggable={manage}
+						ondragstart={(e) => dragStart(e, 'category', cat)}
+						ondragover={(e) => dragOver(e, 'cat:' + cat)}
+						ondragleave={() => (over = null)}
+						ondrop={(e) => {
+							e.preventDefault();
+							dropCategory(cat);
+						}}
+						ondragend={dragEnd}
+						use:contextmenu={() => (category ? categoryMenu(category) : [])}
+					>
+						<button class="eyebrow flex min-w-0 flex-1 items-center gap-1 px-1 hover:text-muted" onclick={() => app.toggleCollapsed(cat)} aria-expanded={!collapsed[cat]}>
 							<Icon name="chevron" size={12} class="shrink-0 transition {collapsed[cat] ? '-rotate-90' : ''}" />
 							<span class="truncate">{catName}</span>
 						</button>
@@ -159,21 +185,35 @@
 					{@const active = ch.id === app.activeChannel}
 					{@const unread = app.unreadFor(c.id, ch.id)}
 					{@const inCall = ch.kind === 'voice' ? call.inChannel(c.id, ch.id) : []}
+					{@const muted = app.isMuted(c.id, ch.id) || app.notifyLevel(c.id, ch.id) === 'none'}
 					{#if !collapsed[cat] || active || unread}
 						<button
 							class="group mb-px flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left {active
 								? 'bg-bg-3 text-text'
 								: unread
 									? 'font-semibold text-text hover:bg-bg-3/70'
-									: 'text-muted hover:bg-bg-3/70 hover:text-text'} {call.channel === ch.id ? 'text-secure' : ''}"
+									: 'text-muted hover:bg-bg-3/70 hover:text-text'} {call.channel === ch.id ? 'text-secure' : ''} {muted && !active ? 'opacity-50' : ''} {over === ch.id
+								? 'shadow-[inset_0_2px_0_var(--color-accent)]'
+								: ''}"
 							onclick={() => openChannel(ch)}
 							title={ch.topic || ch.name}
+							draggable={manage}
+							ondragstart={(e) => dragStart(e, 'channel', ch.id)}
+							ondragover={(e) => drag?.kind === 'channel' && dragOver(e, ch.id)}
+							ondragleave={() => (over = null)}
+							ondrop={(e) => {
+								e.preventDefault();
+								dropChannel(ch, ch.category);
+							}}
+							ondragend={dragEnd}
+							use:contextmenu={() => channelMenu(ch)}
 						>
 							<span class="relative shrink-0">
 								<Icon name={icon(ch)} size={17} class="opacity-70" />
 								{#if ch.private}<Icon name="lock" size={9} class="absolute -right-1 -bottom-0.5 rounded-sm bg-bg-2 text-muted" />{/if}
 							</span>
 							<span class="flex-1 truncate">{ch.name}</span>
+							{#if muted}<Icon name="belloff" size={12} class="shrink-0 text-faint" />{/if}
 							{#if manage}
 								<span
 									role="button"

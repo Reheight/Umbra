@@ -13,6 +13,9 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Logo from '#lib/components/Logo.svelte';
 	import QuickSwitcher from '#lib/components/QuickSwitcher.svelte';
+	import ContextMenu from '#lib/components/ContextMenu.svelte';
+	import Overlays from '#lib/components/Overlays.svelte';
+	import { menu } from '#lib/menu.svelte.ts';
 
 	onMount(() => {
 		look.init();
@@ -44,13 +47,29 @@
 				return;
 			}
 		}
-		// Alt+Up/Down: move between text channels.
-		if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && app.community) {
+		if (mod && !e.altKey && e.key === '/') {
 			e.preventDefault();
-			const list = app.community.channels.filter((c) => c.kind !== 'voice');
-			const i = list.findIndex((c) => c.id === app.activeChannel);
-			const next = list[(i + (e.key === 'ArrowUp' ? -1 : 1) + list.length) % list.length];
-			if (next) app.openChannel(next.id);
+			app.shortcuts = !app.shortcuts;
+			return;
+		}
+		const vertical = e.key === 'ArrowUp' || e.key === 'ArrowDown';
+		const d = e.key === 'ArrowUp' ? -1 : 1;
+		// Ctrl+Alt+Up/Down: communities.
+		if (vertical && mod && e.altKey) {
+			e.preventDefault();
+			app.stepCommunity(d);
+			return;
+		}
+		// Alt+Up/Down: text channels; with Shift, only unread ones.
+		if (vertical && e.altKey && !mod && app.community) {
+			e.preventDefault();
+			app.stepChannel(d, e.shiftKey);
+			return;
+		}
+		// Esc marks the channel read, Shift+Esc the whole community, when nothing else wants Escape.
+		if (e.key === 'Escape' && !app.modal && !app.switcher && !menu.open && !app.lightbox && !app.shortcuts && !e.defaultPrevented && app.activeConv) {
+			if (e.shiftKey) app.markRead(app.activeConv);
+			else if (app.activeChannel) app.markRead(app.activeConv, app.activeChannel);
 		}
 		if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm' && call.active) {
 			e.preventDefault();
@@ -64,10 +83,32 @@
 		if (app.phase === 'ready') app.call('set_busy', { busy }).catch(() => {});
 	});
 
+	/** Links in messages: `umbra://` links jump inside the app, web links open in the system browser after a warning. */
+	function links(e: MouseEvent) {
+		const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+		if (!a || e.defaultPrevented) return;
+		const href = a.getAttribute('href') ?? '';
+		if (href.startsWith('#') || a.hasAttribute('download') || href.startsWith('blob:')) return;
+		e.preventDefault();
+		if (href.startsWith('umbra://')) {
+			app.openLink(href).then((ok) => {
+				if (!ok) app.toast('warn', 'That Umbra link is not valid.');
+			});
+			return;
+		}
+		if (!/^https?:\/\//i.test(href)) return;
+		app.confirm(
+			'Open this link?',
+			`${href}\n\nIt opens in your web browser, outside Umbra. The site sees your IP address unless your browser uses Tor or a VPN.`,
+			() => app.call('open_url', { url: href }).then(() => {}),
+			false
+		);
+	}
+
 	const relayOk = $derived(app.status.relays.some(([, ok]) => ok));
 </script>
 
-<svelte:window onkeydown={keys} />
+<svelte:window onkeydown={keys} onclick={links} />
 <svelte:head><title>{app.community && !app.conv?.isDm ? `${app.community.name} · Umbra` : 'Umbra'}</title></svelte:head>
 
 {#if app.phase === 'loading'}
@@ -118,5 +159,7 @@
 	<CallView />
 	<Modals />
 	{#if app.switcher}<QuickSwitcher />{/if}
+	<Overlays />
+	<ContextMenu />
 {/if}
 <Toasts />

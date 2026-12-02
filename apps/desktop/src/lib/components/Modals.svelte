@@ -287,7 +287,7 @@
 {:else if m && typeof m === 'object' && m.kind === 'confirm'}
 	{@const cm = m}
 	<Modal title={cm.title} onclose={close} width={420}>
-		<p class="text-sm text-muted">{cm.body}</p>
+		<p class="text-sm break-words whitespace-pre-line text-muted">{cm.body}</p>
 		{#snippet footer()}
 			<button class="btn btn-ghost" onclick={close}>Cancel</button>
 			<button

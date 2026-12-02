@@ -6,6 +6,9 @@
 	import Composer from './Composer.svelte';
 	import MemberList from './MemberList.svelte';
 	import Avatar from './Avatar.svelte';
+	import { P, hasPerm } from '#lib/types.ts';
+	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { channelMenu } from '#lib/menus.ts';
 
 	let query = $state('');
 	let timer: ReturnType<typeof setTimeout>;
@@ -22,7 +25,19 @@
 		void app.activeConv;
 		query = '';
 	});
+
+	let pinBox = $state<HTMLDivElement>();
+	const canPin = $derived(hasPerm(ch?.myPerms ?? 0, P.MANAGE_MESSAGES));
+	function togglePins() {
+		if (app.pins) app.pins = null;
+		else app.loadPins();
+	}
+	function outside(e: MouseEvent) {
+		if (app.pins && pinBox && !pinBox.contains(e.target as Node)) app.pins = null;
+	}
 </script>
+
+<svelte:window onmousedown={outside} />
 
 <section class="flex min-w-0 flex-1 flex-col bg-bg-2">
 	<header class="bar">
@@ -31,7 +46,7 @@
 			<h2 class="font-semibold tracking-tight">{app.conv?.name}</h2>
 		{:else if ch}
 			<Icon name={ch.kind === 'announcement' ? 'megaphone' : 'hash'} size={20} class="text-faint" />
-			<h2 class="font-semibold tracking-tight">{ch.name}</h2>
+			<h2 class="font-semibold tracking-tight" use:contextmenu={() => channelMenu(ch)}>{ch.name}</h2>
 			{#if ch.topic}
 				<div class="mx-2 h-5 w-px bg-line"></div>
 				<p class="truncate text-sm text-muted" title={ch.topic}>{ch.topic}</p>
@@ -46,6 +61,56 @@
 			<button class="icon-btn" title={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-label={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-pressed={c.muted} onclick={() => app.setMuted(c.id, !c.muted)} data-testid="dm-mute">
 				<Icon name={c.muted ? 'belloff' : 'bell'} size={19} class={c.muted ? 'text-warn' : ''} />
 			</button>
+		{/if}
+		{#if !isDm && ch}
+			<div class="relative" bind:this={pinBox}>
+				<button class="icon-btn {app.pins ? 'on' : ''}" title="Pinned messages" aria-expanded={!!app.pins} onclick={togglePins} data-testid="pins-button">
+					<Icon name="pin" size={19} />
+				</button>
+				{#if app.pins}
+					<div class="pop absolute top-10 right-0 z-30 flex max-h-[70vh] w-96 flex-col rounded-xl border border-line bg-bg-1 shadow-xl shadow-black/40" role="dialog" aria-label="Pinned messages">
+						<header class="flex items-center gap-2 border-b border-line px-4 py-3">
+							<Icon name="pin" size={16} class="text-accent" />
+							<h3 class="flex-1 text-sm font-semibold">Pinned in #{ch.name}</h3>
+							<button class="icon-btn size-7" aria-label="Close" onclick={() => (app.pins = null)}><Icon name="x" size={15} /></button>
+						</header>
+						<div class="min-h-0 flex-1 overflow-y-auto p-2">
+							{#each app.pins as m (m.id)}
+								<div class="group mb-1.5 rounded-lg bg-bg-2 p-2.5">
+									<div class="flex items-baseline gap-2 text-xs">
+										<span class="font-semibold">{m.authorName}</span>
+										<span class="flex-1 text-faint">{fmtStamp(m.ts)}</span>
+										<button
+											class="text-accent-2 opacity-0 group-hover:opacity-100 hover:underline"
+											onclick={() => {
+												app.pins = null;
+												app.jumpTo(m);
+											}}>Jump</button
+										>
+										{#if canPin}
+											<button
+												class="text-faint opacity-0 group-hover:opacity-100 hover:text-danger"
+												title="Unpin"
+												onclick={async () => {
+													await app.act({ type: 'unpin', channel: m.channel, message: m.id }, 'Message unpinned');
+													app.loadPins();
+												}}><Icon name="x" size={13} /></button
+											>
+										{/if}
+									</div>
+									<p class="mt-0.5 line-clamp-4 text-sm break-words text-muted">{m.text || 'Attachment'}</p>
+								</div>
+							{:else}
+								<div class="p-6 text-center">
+									<Icon name="pin" size={28} class="mx-auto mb-2 text-faint" />
+									<p class="text-sm text-muted">Nothing is pinned here yet.</p>
+									{#if canPin}<p class="mt-1 text-xs text-faint">Right-click a message and choose Pin message.</p>{/if}
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
+			</div>
 		{/if}
 		{#if !isDm}
 			<button class="icon-btn {app.showMembers ? 'on' : ''}" title="Member list" onclick={() => (app.showMembers = !app.showMembers)}><Icon name="users" size={19} /></button>

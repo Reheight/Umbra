@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
+	import Toggle from './Toggle.svelte';
 	import type { Profile, Settings } from '#lib/types.ts';
 	import { copy } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
@@ -14,7 +15,7 @@
 
 	let { onclose }: { onclose: () => void } = $props();
 
-	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys';
+	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys' | 'advanced';
 	let tab = $state<Tab>('identity');
 	// label, icon, one-line description shown in the page header
 	const TABS: Record<Tab, [string, string, string]> = {
@@ -26,23 +27,30 @@
 		devices: ['Devices', 'monitor', 'The devices linked to this identity'],
 		backup: ['Backup', 'download', 'An encrypted copy of this device'],
 		about: ['Cryptography', 'shieldcheck', 'What protects your messages'],
-		keys: ['Keyboard shortcuts', 'key', 'Get around without the mouse']
+		keys: ['Keyboard shortcuts', 'key', 'Get around without the mouse'],
+		advanced: ['Advanced', 'settings', 'Developer mode and members you blocked']
 	};
 	const GROUPS: [string, Tab[]][] = [
 		['You', ['identity', 'look', 'notify']],
 		['Privacy and safety', ['network', 'security', 'devices', 'backup']],
-		['Reference', ['about', 'keys']]
+		['Reference', ['about', 'keys', 'advanced']]
 	];
 	const SHORTCUTS: [string[], string][] = [
 		[['Ctrl', 'K'], 'Quick switcher: jump to a channel, community or action'],
 		[['Ctrl', ','], 'Open or close settings'],
 		[['Ctrl', 'L'], 'Lock Umbra (not during a call)'],
-		[['Alt', '↑'], 'Previous text channel'],
-		[['Alt', '↓'], 'Next text channel'],
+		[['Alt', '↑ / ↓'], 'Previous or next text channel'],
+		[['Alt', 'Shift', '↑ / ↓'], 'Previous or next unread channel'],
+		[['Ctrl', 'Alt', '↑ / ↓'], 'Previous or next community'],
+		[['Esc'], 'Mark the channel as read (when nothing else is open)'],
+		[['Shift', 'Esc'], 'Mark the whole community as read'],
+		[['↑'], 'Edit your last message (empty composer)'],
+		[['Shift', 'F10'], 'Open the menu for the focused item (or right-click)'],
+		[['Ctrl', '/'], 'Show these shortcuts anywhere'],
 		[['Ctrl', 'Shift', 'M'], 'Mute or unmute in a call'],
 		[['Enter'], 'Send message'],
 		[['Shift', 'Enter'], 'New line in a message'],
-		[['Esc'], 'Close a dialog, cancel a reply or an edit']
+		[['Esc'], 'Close a dialog or menu, cancel a reply or an edit']
 	];
 	const p = $derived(app.profile);
 
@@ -200,6 +208,36 @@
 					<DevicesSettings />
 				{:else if tab === 'backup'}
 					<BackupSettings />
+				{:else if tab === 'advanced' && p}
+					<div class="flex flex-col gap-4 text-sm">
+						<div class="flex items-center gap-4 rounded-xl border border-line p-4">
+							<div class="flex-1">
+								<div class="font-medium">Developer mode</div>
+								<p class="mt-0.5 text-xs text-muted">Adds “Copy ID” to right-click menus for messages, members, channels and communities.</p>
+							</div>
+							<Toggle label="Developer mode" checked={p.prefs.devMode} onchange={(v) => app.patchPrefs({ devMode: v })} />
+						</div>
+						<div class="rounded-xl border border-line p-4">
+							<div class="font-medium">Blocked members</div>
+							<p class="mt-0.5 text-xs text-muted">Their messages are collapsed on this device. They are not told. Block or unblock from the right-click menu on a member.</p>
+							{#if p.prefs.blocked.length}
+								<ul class="mt-3 divide-y divide-line rounded-lg border border-line">
+									{#each p.prefs.blocked as b (b)}
+										{@const [conv, member] = b.split(':')}
+										<li class="flex items-center gap-3 px-3 py-2">
+											<span class="min-w-0 flex-1 truncate">
+												<span class="font-mono text-xs">{member.slice(0, 12)}…</span>
+												<span class="text-faint">in {app.list.convs.find((x) => x.id === conv)?.name ?? 'a community you left'}</span>
+											</span>
+											<button class="btn py-1 text-xs" onclick={() => app.patchPrefs({ blocked: p.prefs.blocked.filter((x) => x !== b) })}>Unblock</button>
+										</li>
+									{/each}
+								</ul>
+							{:else}
+								<p class="mt-3 text-xs text-faint">Nobody is blocked.</p>
+							{/if}
+						</div>
+					</div>
 				{:else if tab === 'keys'}
 					<div class="flex flex-col divide-y divide-line rounded-xl border border-line text-sm" data-testid="shortcuts">
 						{#each SHORTCUTS as [keys, what] (what)}

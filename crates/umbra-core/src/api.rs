@@ -1,5 +1,7 @@
 //! JSON-facing types shared with the UI (camelCase, hex-string IDs).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use umbra_ledger::{Action, Channel, ChannelKind, Overwrite, Perms, Scope, State, Target};
 
@@ -86,11 +88,33 @@ pub struct Prefs {
     pub lock_with_system: bool,
     pub notifications: NotifyMode,
     pub notify_on: NotifyOn,
+    /// Show "Copy ID" in menus.
+    pub dev_mode: bool,
+    /// Private notes about members, keyed `conv:member` (personas differ per
+    /// community). Kept only on this device, in the encrypted store.
+    pub notes: BTreeMap<String, String>,
+    /// Members whose messages are hidden on this device, as `conv:member`.
+    pub blocked: Vec<String>,
+    /// Notification level per community (`conv`) or channel
+    /// (`conv:channel`): "all", "mentions" or "none".
+    pub notify: BTreeMap<String, String>,
+    /// Muted until this time (ms), per community or channel.
+    pub mute_until: BTreeMap<String, u64>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { auto_lock_minutes: 15, lock_with_system: true, notifications: NotifyMode::Private, notify_on: NotifyOn::Mentions }
+        Self {
+            auto_lock_minutes: 15,
+            lock_with_system: true,
+            notifications: NotifyMode::Private,
+            notify_on: NotifyOn::Mentions,
+            dev_mode: false,
+            notes: BTreeMap::new(),
+            blocked: Vec::new(),
+            notify: BTreeMap::new(),
+            mute_until: BTreeMap::new(),
+        }
     }
 }
 

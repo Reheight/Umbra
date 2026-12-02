@@ -3,6 +3,8 @@
 	import { avatarColor, initials } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Logo from './Logo.svelte';
+	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { communityMenu } from '#lib/menus.ts';
 
 	const dmUnread = $derived(app.dms.reduce((n, d) => n + app.unreadFor(d.id), 0) + app.list.dmRequests.length);
 	const inDms = $derived(app.conv?.isDm ?? false);
@@ -29,8 +31,9 @@
 	{#each app.communities as c (c.id)}
 		{@const active = c.id === app.activeConv}
 		{@const unread = app.unreadFor(c.id)}
-		{@const pings = c.muted ? 0 : app.mentionsFor(c.id)}
-		<button class="group relative" onclick={() => app.openConv(c.id)} title={c.muted ? `${c.name} (muted)` : c.name}>
+		{@const pings = c.muted || app.isMuted(c.id) ? 0 : app.mentionsFor(c.id)}
+		{@const quiet = c.muted || app.isMuted(c.id)}
+		<button class="group relative" onclick={() => app.openConv(c.id)} use:contextmenu={() => communityMenu(c)} title={quiet ? `${c.name} (muted)` : c.name}>
 			<span
 				class="absolute top-1/2 -left-3 w-1 -translate-y-1/2 rounded-r-full bg-accent transition-all {active ? 'h-10' : unread ? 'h-2 group-hover:h-5' : 'h-0 group-hover:h-5'}"
 			></span>
@@ -47,7 +50,7 @@
 				<span class="absolute -right-1 -bottom-1 grid h-5 min-w-5 place-items-center rounded-full border-4 border-bg-0 bg-danger px-1 text-[0.65rem] font-bold text-white" title="Mentions">
 					{pings > 99 ? '99+' : pings}
 				</span>
-			{:else if c.muted}
+			{:else if quiet}
 				<span class="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-bg-0 bg-bg-3 text-faint" title="Muted"><Icon name="belloff" size={11} /></span>
 			{/if}
 		</button>

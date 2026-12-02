@@ -223,6 +223,11 @@ async fn typing(s: State<'_, AppState>, conv: String, channel: String) -> R<()> 
 }
 
 #[tauri::command]
+async fn pinned(s: State<'_, AppState>, conv: String, channel: String) -> R<Vec<MessageDto>> {
+    core(&s).await?.pinned(&conv, &channel).await.map_err(e)
+}
+
+#[tauri::command]
 async fn search(s: State<'_, AppState>, conv: String, query: String) -> R<Vec<MessageDto>> {
     core(&s).await?.search(&conv, &query, 100).await.map_err(e)
 }
@@ -350,6 +355,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             profile_exists,
+            pinned,
             create_profile,
             restore_profile,
             auth::unlock,
@@ -398,6 +404,7 @@ pub fn run() {
             system::copy_secret,
             system::notify,
             system::set_badge,
+            system::open_url,
             call_servers,
             sfu_join,
             sfu_labels,

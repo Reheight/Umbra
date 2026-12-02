@@ -26,6 +26,9 @@ pub fn render_with(text: &str, mentions: &[Mention]) -> (String, bool) {
     names.sort_by_key(|m| std::cmp::Reverse(m.name.chars().count()));
     let mut hit_me = false;
     let mut in_code = false;
+    let mut in_link = false;
+    // `||hidden||` spoilers, only when the message has a matching pair.
+    let mut sp = Spoiler { enabled: text.matches("||").count() >= 2, open: false };
     let mut events = Vec::new();
     for ev in Parser::new_ext(text, opts) {
         match ev {
@@ -39,8 +42,22 @@ pub fn render_with(text: &str, mentions: &[Mention]) -> (String, bool) {
                 in_code = false;
                 events.push(Event::End(TagEnd::CodeBlock));
             }
-            Event::Text(s) if !in_code && !names.is_empty() && s.contains('@') => {
-                split_mentions(&s, &names, &mut events, &mut hit_me)
+            Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
+                in_link = true;
+                events.push(Event::Start(Tag::Link { link_type, dest_url, title, id }));
+            }
+            Event::End(TagEnd::Link) => {
+                in_link = false;
+                events.push(Event::End(TagEnd::Link));
+            }
+            Event::Text(s) if !in_code => push_text(&s, &names, in_link, &mut sp, &mut events, &mut hit_me),
+            // A spoiler never runs past the end of its block.
+            Event::End(end @ (TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell | TagEnd::BlockQuote(_))) => {
+                if sp.open {
+                    events.push(Event::InlineHtml(CowStr::from("</span>")));
+                    sp.open = false;
+                }
+                events.push(Event::End(end));
             }
             e => events.push(e),
         }
@@ -48,11 +65,11 @@ pub fn render_with(text: &str, mentions: &[Mention]) -> (String, bool) {
     let mut out = String::with_capacity(text.len() * 2);
     html::push_html(&mut out, events.into_iter());
     let clean = ammonia::Builder::default()
-        .url_schemes(["https", "http", "mailto"].into())
+        .url_schemes(["https", "http", "mailto", "umbra"].into())
         .link_rel(Some("noopener noreferrer nofollow"))
         .set_tag_attribute_value("a", "target", "_blank")
         .rm_tags(["img"])
-        .add_allowed_classes("span", ["mention", "me"])
+        .add_allowed_classes("span", ["mention", "me", "spoiler"])
         .clean(&out)
         .to_string();
     (clean, hit_me)
@@ -78,6 +95,76 @@ fn match_name(rest: &str, name: &str) -> Option<usize> {
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+struct Spoiler {
+    enabled: bool,
+    open: bool,
+}
+
+const URL_STARTS: [&str; 3] = ["https://", "http://", "umbra://"];
+
+/// The length of a bare URL at the start of `s`, without trailing punctuation.
+fn url_len(s: &str) -> usize {
+    let end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|')).unwrap_or(s.len());
+    let mut u = &s[..end];
+    while let Some(c) = u.chars().last() {
+        if matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '\'' | ']') {
+            u = &u[..u.len() - c.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    u.len()
+}
+
+/// Text outside code: spoiler markers, bare links and mentions.
+fn push_text<'a>(s: &str, names: &[&Mention], in_link: bool, sp: &mut Spoiler, events: &mut Vec<Event<'a>>, hit_me: &mut bool) {
+    let plain = |t: &str, events: &mut Vec<Event<'a>>, hit_me: &mut bool| {
+        if t.is_empty() {
+            return;
+        }
+        if !names.is_empty() && t.contains('@') {
+            split_mentions(t, names, events, hit_me)
+        } else {
+            events.push(Event::Text(CowStr::from(t.to_owned())))
+        }
+    };
+    let mut rest = s;
+    loop {
+        let spoiler = if sp.enabled { rest.find("||") } else { None };
+        let link = if in_link {
+            None
+        } else {
+            URL_STARTS
+                .iter()
+                .filter_map(|p| {
+                    let i = rest.find(p)?;
+                    let boundary = rest[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+                    (boundary && url_len(&rest[i..]) > p.len()).then_some(i)
+                })
+                .min()
+        };
+        match (spoiler, link) {
+            (Some(a), l) if l.is_none_or(|l| a < l) => {
+                plain(&rest[..a], events, hit_me);
+                events.push(Event::InlineHtml(CowStr::from(if sp.open { "</span>" } else { "<span class=\"spoiler\">" })));
+                sp.open = !sp.open;
+                rest = &rest[a + 2..];
+            }
+            (_, Some(l)) => {
+                plain(&rest[..l], events, hit_me);
+                let n = url_len(&rest[l..]);
+                let url = escape(&rest[l..l + n]);
+                events.push(Event::InlineHtml(CowStr::from(format!("<a href=\"{url}\">{url}</a>"))));
+                rest = &rest[l + n..];
+            }
+            _ => {
+                plain(rest, events, hit_me);
+                return;
+            }
+        }
+    }
 }
 
 fn split_mentions<'a>(s: &str, names: &[&Mention], events: &mut Vec<Event<'a>>, hit_me: &mut bool) {
@@ -144,6 +231,23 @@ mod tests {
         let (h, me) = render_with("mail@ann lee.example @annabel `@ann lee`\n\n```\n@ann lee\n```", &names());
         assert!(!h.contains("mention"), "{h}");
         assert!(!me);
+    }
+
+    #[test]
+    fn spoilers_and_bare_links() {
+        let h = render("look ||the end|| and https://example.com/a?b=1. or umbra://msg/ab/cd/ef");
+        assert!(h.contains("<span class=\"spoiler\">the end</span>"), "{h}");
+        assert!(h.contains("<a href=\"https://example.com/a?b=1\""), "{h}");
+        assert!(h.contains("href=\"umbra://msg/ab/cd/ef\""), "{h}");
+        // A lone marker is just text; code is left alone.
+        assert!(render("a || b").contains("a || b"));
+        assert!(!render("`||x||` https://x.y").contains("spoiler"));
+        // An unclosed spoiler stops at the end of its paragraph.
+        let h = render("||a\n\nb||");
+        assert!(h.contains("<p><span class=\"spoiler\">a</span></p>"), "{h}");
+        // Links inside explicit links are not doubled; javascript: stays out.
+        let h = render("[site](https://example.com) javascript://x");
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
     }
 
     #[test]

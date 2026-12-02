@@ -2222,6 +2222,20 @@ impl Core {
             .collect())
     }
 
+    /// The pinned messages of a channel, newest pin first.
+    pub async fn pinned(&self, conv: &str, channel: &str) -> Result<Vec<MessageDto>> {
+        let id: ConvId = unhex(conv)?;
+        let channel: ChannelId = unhex(channel)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let Some(s) = c.ledger.state() else { return Ok(vec![]) };
+        let Some(ch) = s.channels.get(&channel) else { return Ok(vec![]) };
+        if !s.can_view(&c.my_id(), &channel) {
+            return Ok(vec![]);
+        }
+        Ok(ch.pins.iter().filter_map(|m| self.get_message(&id, m)).map(|m| self.message_dto(c, &m)).collect())
+    }
+
     /// Local full-text search (decrypt-and-scan; nothing is indexed in plaintext).
     pub async fn search(&self, conv: &str, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         let id: ConvId = unhex(conv)?;

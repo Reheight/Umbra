@@ -20,21 +20,32 @@
 		header
 	}: { messages: Message[]; loading: boolean; loadedAll: boolean; onLoadOlder: () => void; header?: import('svelte').Snippet } = $props();
 
-	type Row = { key: string; kind: 'day'; ts: number } | { key: string; kind: 'msg'; msg: Message; grouped: boolean; parent: Message | null };
+	type Row =
+		| { key: string; kind: 'day'; ts: number }
+		| { key: string; kind: 'new' }
+		| { key: string; kind: 'msg'; msg: Message; grouped: boolean; parent: Message | null };
 
 	const GROUP_MS = 7 * 60 * 1000;
 	const OVERSCAN = 800;
 	const HEADER_KEY = '__header';
 
 	const byId = $derived(new Map(messages.map((m) => [m.id, m])));
+	const chKey = $derived(app.activeConv && app.activeChannel ? `${app.activeConv}:${app.activeChannel}` : '');
+	/** First unread message when the channel was opened. */
+	const newSince = $derived(chKey ? (app.newSince[chKey] ?? null) : null);
+	const newMsg = $derived(newSince ? byId.get(newSince) : undefined);
 
 	const rows = $derived.by(() => {
 		const out: Row[] = [{ key: HEADER_KEY, kind: 'day', ts: -1 }];
 		let prev: Message | null = null;
 		for (const m of messages) {
 			if (!prev || !sameDay(prev.ts, m.ts)) out.push({ key: 'd' + m.ts + m.id, kind: 'day', ts: m.ts });
+			const isNew = m.id === newSince && !!prev;
+			if (isNew) out.push({ key: 'new', kind: 'new' });
 			const grouped =
-				!!prev && prev.author === m.author && m.ts - prev.ts < GROUP_MS && sameDay(prev.ts, m.ts) && !m.replyTo && !prev.retracted && !m.retracted;
+				!isNew &&
+				!!prev &&
+				prev.author === m.author && m.ts - prev.ts < GROUP_MS && sameDay(prev.ts, m.ts) && !m.replyTo && !prev.retracted && !m.retracted;
 			out.push({ key: m.id, kind: 'msg', msg: m, grouped, parent: m.replyTo ? (byId.get(m.replyTo) ?? null) : null });
 			prev = m;
 		}
@@ -59,6 +70,7 @@
 
 	function estimate(r: Row): number {
 		if (r.kind === 'day') return r.ts < 0 ? (header ? 140 : 0) : 44;
+		if (r.kind === 'new') return 24;
 		const a = r.grouped ? avg.grouped : avg.full;
 		let h = a.n >= 8 ? a.sum / a.n : r.grouped ? 24 : 48;
 		if (r.parent || r.msg.replyTo) h += 22;
@@ -178,6 +190,34 @@
 		});
 	});
 
+	// Opening a channel with unread messages: start at the first one, unless they all fit.
+	let placed = false;
+	$effect(() => {
+		if (placed || !newSince) return;
+		const i = layout.index.get('new');
+		if (i === undefined || !viewport) return;
+		placed = true;
+		tick().then(() => {
+			if (layout.total - layout.offsets[i] < viewH) return;
+			atBottom = false;
+			setScroll(layout.offsets[i] - 80);
+			captureAnchor();
+		});
+	});
+	/** The divider is above the viewport: offer a bar to jump back to it. */
+	const dividerAbove = $derived.by(() => {
+		const i = layout.index.get('new');
+		return i !== undefined && layout.offsets[i + 1] < scrollTop;
+	});
+
+	function jumpToNew() {
+		const i = layout.index.get('new');
+		if (i === undefined) return;
+		atBottom = false;
+		setScroll(layout.offsets[i] - 80);
+		captureAnchor();
+	}
+
 	// Jump to a highlighted message (from search or a reply preview).
 	$effect(() => {
 		const id = app.highlight;
@@ -224,6 +264,11 @@
 								<div class="h-px flex-1 bg-line"></div>
 							</div>
 						{/if}
+					{:else if r.kind === 'new'}
+						<div class="relative mx-4 mt-3 flex items-center" role="separator" aria-label="New messages">
+							<div class="h-px flex-1 bg-danger/70"></div>
+							<span class="rounded-l rounded-r-sm bg-danger px-1.5 text-[0.62rem] leading-4 font-bold tracking-wide text-white uppercase">New</span>
+						</div>
 					{:else}
 						<MessageRow msg={r.msg} grouped={r.grouped} parent={r.parent} />
 					{/if}
@@ -232,6 +277,15 @@
 		</div>
 		<div class="h-2"></div>
 	</div>
+
+	{#if newMsg && dividerAbove}
+		<div class="pop absolute inset-x-4 top-2 z-10 flex items-center gap-2 rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-on-accent shadow-lg shadow-black/25">
+			<button class="flex-1 text-left" onclick={jumpToNew}>New messages since {new Date(newMsg.ts).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' })}</button>
+			<button class="flex items-center gap-1 hover:underline" onclick={() => app.activeConv && app.activeChannel && app.markRead(app.activeConv, app.activeChannel)}>
+				Mark as read <Icon name="check" size={13} />
+			</button>
+		</div>
+	{/if}
 
 	{#if !atBottom}
 		<button class="pop absolute right-5 bottom-3 flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent shadow-lg shadow-black/25" onclick={toBottom}>

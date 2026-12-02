@@ -4,6 +4,8 @@
 	import type { Member, Role } from '#lib/types.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { memberMenu } from '#lib/menus.ts';
 
 	const c = $derived(app.community);
 
@@ -32,7 +34,7 @@
 			{#if g.role?.icon}<span>{g.role.icon}</span>{/if}{g.role?.name ?? 'Members'} — <span class="font-normal">{g.members.length}</span>
 		</h3>
 		{#each g.members as m (m.id)}
-			<button class="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-bg-3/70" onclick={() => (app.modal = { kind: 'member', member: m.id })}>
+			<button class="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-bg-3/70" onclick={() => (app.modal = { kind: 'member', member: m.id })} use:contextmenu={() => memberMenu(m.id)}>
 				<Avatar id={m.id} name={m.name} size={32} color={m.color} />
 				<div class="min-w-0 flex-1">
 					<div class="flex items-center gap-1 text-sm font-medium" style:color={inkColor(m.color)}>
@@ -41,7 +43,9 @@
 						{#if m.owner}<span title="Community owner" class="shrink-0"><Icon name="crown" size={13} class="text-warn" /></span>{/if}
 						{#if m.id === c?.myId}<span class="shrink-0 text-xs font-normal text-faint">(you)</span>{/if}
 					</div>
-					{#if m.timeoutUntil > now}
+					{#if app.isBlocked(m.id)}
+						<div class="text-[0.7rem] text-faint">blocked</div>
+					{:else if m.timeoutUntil > now}
 						<div class="text-[0.7rem] text-warn">timed out</div>
 					{:else if m.nick}
 						<div class="truncate text-[0.7rem] text-faint">{m.displayName}</div>

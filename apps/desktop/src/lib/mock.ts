@@ -220,7 +220,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions' }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {} }
 	};
 	const muted = new Set<string>();
 
@@ -661,6 +661,9 @@ export function mockBackend(): Backend {
 			emit({ type: 'devicesChanged' }, { type: 'linkEnded', reason: 'linked' });
 		},
 		mark_read: () => undefined,
+		open_url: (a) => {
+			window.open(String(a.url), '_blank', 'noopener');
+		},
 		touch: () => undefined,
 		set_busy: () => undefined,
 		notify: () => undefined,
@@ -779,6 +782,11 @@ export function mockBackend(): Backend {
 			emit({ type: 'messageUpserted', conv: a.conv, message: structuredClone(m) });
 		},
 		typing: () => undefined,
+		pinned: (a) => {
+			const conv = get(a.conv);
+			const ch = conv.channels.find((x) => x.id === a.channel);
+			return structuredClone((ch?.pins ?? []).map((id) => findMsg(conv, id)).filter((m): m is Message => !!m));
+		},
 		search: (a) => {
 			const q = String(a.query).toLowerCase();
 			const out: Message[] = [];

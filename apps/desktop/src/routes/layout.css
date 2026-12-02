@@ -251,6 +251,30 @@
 	color: var(--color-accent-2);
 	text-decoration: underline;
 	text-underline-offset: 2px;
+	cursor: pointer;
+}
+/* ||spoilers||: hidden until clicked. */
+.md .spoiler {
+	background: var(--color-bg-4);
+	color: transparent;
+	border-radius: 0.25rem;
+	padding: 0 0.15rem;
+	cursor: pointer;
+	transition: color 0.12s, background 0.12s;
+}
+.md .spoiler * {
+	visibility: hidden;
+}
+.md .spoiler:hover {
+	background: color-mix(in oklab, var(--color-bg-4) 80%, var(--color-text));
+}
+.md .spoiler.shown {
+	background: color-mix(in oklab, var(--color-bg-4) 55%, transparent);
+	color: inherit;
+	cursor: text;
+}
+.md .spoiler.shown * {
+	visibility: visible;
 }
 .md code {
 	font-family: var(--font-mono);

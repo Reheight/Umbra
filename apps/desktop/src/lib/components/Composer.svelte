@@ -4,6 +4,7 @@
 	import { fmtBytes } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
+	import EmojiPicker from './EmojiPicker.svelte';
 
 	let text = $state('');
 	let files = $state<File[]>([]);
@@ -43,6 +44,56 @@
 		void app.replyTo;
 		queueMicrotask(() => input?.focus());
 	});
+
+	// Drafts: keep unsent text per channel while switching.
+	const chKey = $derived(app.activeConv && app.activeChannel ? `${app.activeConv}:${app.activeChannel}` : '');
+	let draftKey = '';
+	$effect.pre(() => {
+		const k = chKey;
+		if (k === draftKey) return;
+		if (draftKey) {
+			if (text.trim()) app.drafts[draftKey] = text;
+			else delete app.drafts[draftKey];
+		}
+		draftKey = k;
+		text = app.drafts[k] ?? '';
+		files = [];
+		queueMicrotask(grow);
+	});
+
+	// Text from elsewhere (Mention, Quote): insert at the caret.
+	let lastInsert = 0;
+	$effect(() => {
+		const r = app.insertReq;
+		if (!r || r.n === lastInsert || !input) return;
+		lastInsert = r.n;
+		const a = input.selectionStart ?? text.length;
+		const b = input.selectionEnd ?? a;
+		const pre = text.slice(0, a);
+		const lead = pre && !/\s$/.test(pre) ? (r.text.startsWith('>') ? '\n' : ' ') : '';
+		text = pre + lead + r.text + text.slice(b);
+		const at = (pre + lead + r.text).length;
+		queueMicrotask(() => {
+			input.focus();
+			input.setSelectionRange(at, at);
+			grow();
+		});
+	});
+
+	// Slowmode: members without Manage messages or Manage channels wait between posts.
+	let now = $state(Date.now());
+	const slow = $derived(!app.conv?.isDm && (ch?.slowmode ?? 0) > 0 && !hasPerm(perms, P.MANAGE_MESSAGES) && !hasPerm(perms, P.MANAGE_CHANNELS) ? ch!.slowmode : 0);
+	const waitLeft = $derived(slow ? Math.max(0, Math.ceil(((app.lastSent[chKey] ?? 0) + slow * 1000 - now) / 1000)) : 0);
+	$effect(() => {
+		if (!slow) return;
+		const t = setInterval(() => (now = Date.now()), 500);
+		return () => clearInterval(t);
+	});
+
+	let emoji = $state(false);
+	function addEmoji(e: string) {
+		app.insert(e);
+	}
 
 	// @mention autocomplete: the word after an `@` just before the caret.
 	let at = $state<{ start: number; query: string } | null>(null);
@@ -87,12 +138,17 @@
 
 	async function submit() {
 		if (sending) return;
+		if (waitLeft > 0) {
+			app.toast('info', `Slowmode: wait ${waitLeft} s`);
+			return;
+		}
 		const t = text.trim();
 		if (!t && !files.length) return;
 		sending = true;
 		const fs = files;
 		text = '';
 		files = [];
+		delete app.drafts[chKey];
 		queueMicrotask(grow);
 		try {
 			if (fs.length) {
@@ -240,11 +296,22 @@
 			rows="1"
 			class="max-h-80 min-h-11 flex-1 resize-none bg-transparent py-2.5 text-[0.95rem] leading-6 outline-none placeholder:text-faint"
 		></textarea>
+		<div class="relative mb-1.5 shrink-0">
+			<button class="icon-btn" onclick={() => (emoji = !emoji)} disabled={!canSend} title="Emoji" aria-expanded={emoji}><Icon name="smile" size={19} /></button>
+			{#if emoji}
+				<EmojiPicker class="absolute right-0 bottom-11" onpick={addEmoji} onclose={() => (emoji = false)} />
+			{/if}
+		</div>
 		<button class="icon-btn mb-1.5 shrink-0 {text.trim() || files.length ? 'bg-accent! text-on-accent!' : ''}" onclick={submit} disabled={!canSend || sending} title="Send">
 			<Icon name="send" size={18} />
 		</button>
 	</div>
 	<div class="flex h-6 items-center gap-1.5 px-1 text-xs text-muted">
+		{#if slow}
+			<span class="ml-auto flex items-center gap-1 {waitLeft ? 'text-warn' : 'text-faint'} order-last" title="Slowmode is on: one message every {slow} s">
+				<Icon name="clock" size={11} /> {waitLeft ? `${waitLeft} s` : `Slowmode ${slow} s`}
+			</span>
+		{/if}
 		{#if typers.length}
 			<span class="flex gap-0.5">
 				{#each [0, 1, 2] as i (i)}<span class="typing-dot size-1.5 rounded-full bg-muted" style="animation-delay:{i * 0.15}s"></span>{/each}

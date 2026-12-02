@@ -5,20 +5,36 @@
 	import { fmtBytes, fmtFull, fmtStamp, fmtTime, inkColor } from '#lib/util.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import EmojiPicker from './EmojiPicker.svelte';
+	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { memberMenu, messageMenu } from '#lib/menus.ts';
+	import { quickReactions, useEmoji } from '#lib/emoji.ts';
 
 	let { msg, grouped, parent }: { msg: Message; grouped: boolean; parent: Message | null } = $props();
 
-	const QUICK = ['👍', '❤️', '😂', '🔐', '🎉', '👀'];
 	let picker = $state(false);
+	let full = $state(false);
+	let quick = $state<string[]>([]);
 	let draft = $state('');
+	let showBlocked = $state(false);
 
 	const editing = $derived(app.editing === msg.id);
+	const blockedAuthor = $derived(!msg.mine && app.isBlocked(msg.author));
+	// Editing can start elsewhere (the ↑ key, the menu): load the text then.
+	let seededFor = '';
+	$effect.pre(() => {
+		if (editing && seededFor !== msg.id) {
+			seededFor = msg.id;
+			draft = msg.text;
+		} else if (!editing) seededFor = '';
+	});
 	const canModerate = $derived(hasPerm(app.channel?.myPerms ?? app.community?.myPerms ?? 0, P.MANAGE_MESSAGES));
 	const hidden = $derived(msg.retracted || msg.removedByMods);
 	const nameColor = $derived(inkColor(msg.authorColor));
 
 	function startEdit() {
 		draft = msg.text;
+		seededFor = msg.id;
 		app.editing = msg.id;
 	}
 
@@ -35,22 +51,34 @@
 		} else if (e.key === 'Escape') app.editing = null;
 	}
 
-	function remove() {
-		if (msg.mine) {
-			app.confirm('Delete message?', 'Everyone’s client will drop the text. Copies already on other devices can’t be forcibly erased.', async () => {
-				await app.retract(msg.id);
-			});
-		} else {
-			app.confirm('Remove message for the community?', 'This is a moderation action recorded in the public audit log, and can be reversed by vote.', async () => {
-				await app.act({ type: 'deleteMessage', channel: msg.channel, message: msg.id, reason: '' }, 'Message removed');
-			});
-		}
+	function remove(e: MouseEvent) {
+		app.deleteMessage(msg, e.shiftKey);
 	}
 
 	function react(emoji: string) {
 		picker = false;
 		const r = msg.reactions.find((x) => x.emoji === emoji);
 		app.react(msg.id, emoji, !r?.mine);
+	}
+
+	function openPicker() {
+		quick = quickReactions(6);
+		picker = !picker;
+	}
+
+	/** Spoilers reveal on click; links are handled by the page. */
+	function bodyClick(e: MouseEvent) {
+		const sp = (e.target as HTMLElement).closest('.spoiler');
+		if (sp && !sp.classList.contains('shown')) {
+			e.preventDefault();
+			e.stopPropagation();
+			sp.classList.add('shown');
+		}
+	}
+
+	async function view(a: Attachment) {
+		const u = await app.try(() => load(a));
+		if (u) app.lightbox = { src: u, name: a.name };
 	}
 
 	// Attachments are fetched on demand and decrypted by the core.
@@ -103,10 +131,21 @@
 			: ''}"
 	role="article"
 	aria-label="Message from {msg.authorName}"
+	use:contextmenu={() =>
+		messageMenu(msg, {
+			edit: startEdit,
+			react: (e) => {
+				const r = msg.reactions.find((x) => x.emoji === e);
+				app.react(msg.id, e, !r?.mine);
+			},
+			more: () => {
+				full = true;
+			}
+		})}
 >
 	<div class="w-10 shrink-0">
 		{#if !grouped}
-			<button class="mt-0.5" onclick={() => (app.modal = { kind: 'member', member: msg.author })} aria-label="View {msg.authorName}">
+			<button class="mt-0.5" onclick={() => (app.modal = { kind: 'member', member: msg.author })} use:contextmenu={() => memberMenu(msg.author)} aria-label="View {msg.authorName}">
 				<Avatar id={msg.author} name={msg.authorName} color={msg.authorColor} />
 			</button>
 		{:else}
@@ -132,12 +171,17 @@
 		{/if}
 		{#if !grouped}
 			<div class="flex items-baseline gap-2">
-				<button class="font-semibold hover:underline" style:color={nameColor} onclick={() => (app.modal = { kind: 'member', member: msg.author })}>{msg.authorName}</button>
+				<button class="font-semibold hover:underline" style:color={nameColor} onclick={() => (app.modal = { kind: 'member', member: msg.author })} use:contextmenu={() => memberMenu(msg.author)}>{msg.authorName}</button>
 				<span class="text-[0.7rem] text-faint" title={fmtFull(msg.ts)}>{fmtStamp(msg.ts)}</span>
+				{#if msg.pinned}<span class="text-faint" title="Pinned"><Icon name="pin" size={12} /></span>{/if}
 			</div>
 		{/if}
 
-		{#if msg.retracted}
+		{#if blockedAuthor && !showBlocked}
+			<p class="text-sm text-faint italic">
+				Blocked message · <button class="not-italic text-accent-2 hover:underline" onclick={() => (showBlocked = true)}>Show</button>
+			</p>
+		{:else if msg.retracted}
 			<p class="text-sm text-faint italic">Message deleted by its author</p>
 		{:else if msg.removedByMods && !canModerate}
 			<p class="flex items-center gap-1.5 text-sm text-faint italic"><Icon name="eyeoff" size={14} /> Removed by community moderation</p>
@@ -146,7 +190,8 @@
 			<textarea class="input mt-1 min-h-10 resize-none text-[0.95rem]" bind:value={draft} onkeydown={editKey} autofocus rows={Math.min(8, draft.split('\n').length)}></textarea>
 			<p class="mt-1 text-[0.7rem] text-faint">escape to <button class="text-accent-2 hover:underline" onclick={() => (app.editing = null)}>cancel</button> · enter to <button class="text-accent-2 hover:underline" onclick={saveEdit}>save</button></p>
 		{:else}
-			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}">
+			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}" onclick={bodyClick}>
 				<!-- Sanitized by ammonia in umbra-core. -->
 				<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 				{@html msg.html}
@@ -157,7 +202,7 @@
 			{/if}
 		{/if}
 
-		{#if !hidden && msg.attachments.length}
+		{#if !hidden && !(blockedAuthor && !showBlocked) && msg.attachments.length}
 			<div class="mt-1.5 flex flex-wrap gap-2">
 				{#each msg.attachments as a (a.index)}
 					{#if blocked[a.index]}
@@ -166,7 +211,7 @@
 							<span>Hidden: this file is on a blocklist this community subscribes to.</span>
 						</div>
 					{:else if a.mime.startsWith('image/')}
-						<button class="block overflow-hidden rounded-lg border border-line bg-bg-0" onclick={() => download(a)} title="{a.name} · {fmtBytes(a.size)}">
+						<button class="block overflow-hidden rounded-lg border border-line bg-bg-0" onclick={() => view(a)} title="{a.name} · {fmtBytes(a.size)}">
 							<img use:lazyImage={a} alt={a.name} class="max-h-80 max-w-sm min-w-24 min-h-16 object-contain" />
 						</button>
 					{:else}
@@ -197,16 +242,40 @@
 		{/if}
 	</div>
 
+	{#if full}
+		<EmojiPicker
+			class="absolute top-4 right-4"
+			onpick={(e) => {
+				const r = msg.reactions.find((x) => x.emoji === e);
+				if (!r?.mine) app.react(msg.id, e, true);
+			}}
+			onclose={() => (full = false)}
+		/>
+	{/if}
 	{#if !hidden && !editing}
 		<div class="absolute -top-3 right-4 z-10 hidden items-center rounded-md border border-line bg-bg-2 shadow-md group-hover:flex {picker ? '!flex' : ''}">
 			{#if picker}
 				<div class="flex px-1">
-					{#each QUICK as e (e)}
-						<button class="grid size-8 place-items-center rounded text-lg hover:bg-bg-4" onclick={() => react(e)}>{e}</button>
+					{#each quick as e (e)}
+						<button
+							class="grid size-8 place-items-center rounded text-lg hover:bg-bg-4"
+							onclick={() => {
+								useEmoji(e);
+								react(e);
+							}}>{e}</button
+						>
 					{/each}
+					<button
+						class="grid size-8 place-items-center rounded text-faint hover:bg-bg-4 hover:text-text"
+						title="More reactions"
+						onclick={() => {
+							picker = false;
+							full = true;
+						}}><Icon name="plus" size={15} /></button
+					>
 				</div>
 			{/if}
-			<button class="icon-btn size-8" title="React" onclick={() => (picker = !picker)}><Icon name="smile" size={16} /></button>
+			<button class="icon-btn size-8" title="React" onclick={openPicker}><Icon name="smile" size={16} /></button>
 			<button class="icon-btn size-8" title="Reply" onclick={() => (app.replyTo = msg)}><Icon name="reply" size={16} /></button>
 			{#if msg.mine}
 				<button class="icon-btn size-8" title="Edit" onclick={startEdit}><Icon name="edit" size={16} /></button>

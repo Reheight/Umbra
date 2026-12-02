@@ -44,7 +44,21 @@ export interface Prefs {
 	lockWithSystem: boolean;
 	notifications: NotifyMode;
 	notifyOn: NotifyOn;
+	/** Show "Copy ID" in menus. */
+	devMode: boolean;
+	/** Private notes about members, keyed `conv:member`. */
+	notes: Record<string, string>;
+	/** Members hidden on this device, as `conv:member`. */
+	blocked: string[];
+	/** Per community (`conv`) or channel (`conv:channel`). */
+	notify: Record<string, NotifyLevel>;
+	/** Muted until (ms), per community or channel. */
+	muteUntil: Record<string, number>;
 }
+
+export type NotifyLevel = 'all' | 'mentions' | 'none';
+/** "Until I turn it back on". */
+export const FOREVER = 8_000_000_000_000_000;
 
 /** One device linked to this identity. */
 export interface Device {

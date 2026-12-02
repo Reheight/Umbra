@@ -16,8 +16,10 @@ import type {
 	Profile,
 	Settings,
 	Status,
-	UnlockInfo
+	UnlockInfo,
+	NotifyLevel
 } from './types';
+import { FOREVER, OWNER_RANK } from './types';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
 export type View = 'chat';
@@ -85,6 +87,22 @@ export class App {
 	/** Why the profile locked itself ('idle' or 'system'), shown on the lock screen. */
 	lockReason = $state<string | null>(null);
 	typing = $state<Record<string, { name: string; until: number }[]>>({});
+	/** Unsent text per channel, kept while switching (not across restarts). */
+	drafts: Record<string, string> = {};
+	/** The first unread message when a channel was opened: the "new" divider. */
+	newSince = $state<Record<string, string>>({});
+	/** Collapsed categories, by id. */
+	collapsed = $state<Record<string, boolean>>(loadJson('umbra-collapsed', {}));
+	/** Pinned-messages popover. */
+	pins = $state.raw<Message[] | null>(null);
+	/** Image lightbox. */
+	lightbox = $state<{ src: string; name: string } | null>(null);
+	/** Keyboard shortcut sheet. */
+	shortcuts = $state(false);
+	/** Text for the composer to insert at the caret (mentions, quotes). */
+	insertReq = $state<{ text: string; n: number } | null>(null);
+	/** When we last posted per channel, for the slowmode countdown. */
+	lastSent = $state<Record<string, number>>({});
 
 	/** Remembers the last channel per conversation. */
 	private lastChannel: Record<string, string> = {};
@@ -375,14 +393,21 @@ export class App {
 
 	async openChannel(id: string) {
 		if (!this.activeConv) return;
+		const k = key(this.activeConv, id);
+		const unread = this.unread[k] ?? 0;
 		this.activeChannel = id;
 		this.view = 'chat';
 		this.replyTo = null;
 		this.editing = null;
+		this.pins = null;
 		this.lastChannel[this.activeConv] = id;
-		this.clearUnread(key(this.activeConv, id));
+		this.clearUnread(k);
 		const log = this.logFor(this.activeConv, id);
 		if (log.messages.length === 0 && !log.loadedAll) await this.loadOlder();
+		// Mark where the unread messages start.
+		const first = unread > 0 ? log.messages[Math.max(0, log.messages.length - unread)] : null;
+		const { [k]: _old, ...rest } = this.newSince;
+		this.newSince = first ? { ...rest, [k]: first.id } : rest;
 	}
 
 	/** The open channel is in front of the user again: nothing in it is new. */
@@ -429,7 +454,10 @@ export class App {
 	private announce(conv: ConvSummary | undefined, m: Message, direct: boolean) {
 		const prefs = this.profile?.prefs;
 		if (!prefs || prefs.notifications === 'off' || conv?.muted) return;
-		if (prefs.notifyOn === 'mentions' && !direct) return;
+		if (conv && this.isMuted(conv.id, m.channel)) return;
+		const level = conv ? this.notifyLevel(conv.id, m.channel) : null;
+		if (level === 'none') return;
+		if ((level ?? prefs.notifyOn) === 'mentions' && !direct) return;
 		const now = Date.now();
 		// Not for history arriving during catch-up, and at most one every few seconds.
 		if (now - m.ts > 120_000 || now - this.lastNotify < 3000) return;
@@ -503,7 +531,7 @@ export class App {
 							this.unread = { ...this.unread, [k]: (this.unread[k] ?? 0) + 1 };
 							const conv = this.list.convs.find((c) => c.id === e.conv);
 							const direct = e.message.mentionsMe || (conv?.isDm ?? false);
-							if (direct && !conv?.muted) {
+							if (direct && !conv?.muted && !this.isMuted(e.conv, e.message.channel) && this.notifyLevel(e.conv, e.message.channel) !== 'none') {
 								this.mentions = { ...this.mentions, [k]: (this.mentions[k] ?? 0) + 1 };
 								this.syncBadge();
 							}
@@ -612,7 +640,10 @@ export class App {
 		const replyTo = this.replyTo?.id ?? null;
 		this.replyTo = null;
 		const m = await this.try(() => this.call<Message>('send_message', { conv, channel, text, replyTo }));
-		if (m) this.upsert(conv, m);
+		if (m) {
+			this.upsert(conv, m);
+			this.lastSent = { ...this.lastSent, [key(conv, channel)]: Date.now() };
+		}
 	}
 
 	async sendFile(file: File, caption: string) {
@@ -713,6 +744,217 @@ export class App {
 
 	memberName(id: string): string {
 		return this.community?.members.find((m) => m.id === id)?.name ?? id.slice(0, 8);
+	}
+
+	// ---- local preferences (encrypted on this device) ---------------------
+
+	get prefs(): Prefs | null {
+		return this.profile?.prefs ?? null;
+	}
+
+	async patchPrefs(p: Partial<Prefs>) {
+		const cur = this.profile?.prefs;
+		if (cur) await this.updatePrefs({ ...cur, ...p });
+	}
+
+	/** Muted by a timer (or "until turned back on") at community or channel level. */
+	isMuted(conv: string, channel?: string): boolean {
+		const m = this.prefs?.muteUntil ?? {};
+		const now = Date.now();
+		return (m[conv] ?? 0) > now || (!!channel && (m[key(conv, channel)] ?? 0) > now);
+	}
+
+	muteFor(target: string, ms: number | null) {
+		const m = { ...(this.prefs?.muteUntil ?? {}) };
+		for (const [k, v] of Object.entries(m)) if (v < Date.now()) delete m[k];
+		if (ms === null) delete m[target];
+		else m[target] = ms >= FOREVER ? FOREVER : Date.now() + ms;
+		return this.patchPrefs({ muteUntil: m });
+	}
+
+	/** The notification level that applies: channel, then community, then null (global setting). */
+	notifyLevel(conv: string, channel?: string): NotifyLevel | null {
+		const n = this.prefs?.notify ?? {};
+		return (channel ? n[key(conv, channel)] : undefined) ?? n[conv] ?? null;
+	}
+
+	setNotify(target: string, level: NotifyLevel | null) {
+		const n = { ...(this.prefs?.notify ?? {}) };
+		if (level) n[target] = level;
+		else delete n[target];
+		return this.patchPrefs({ notify: n });
+	}
+
+	note(member: string): string {
+		return this.activeConv ? (this.prefs?.notes[key(this.activeConv, member)] ?? '') : '';
+	}
+
+	setNote(member: string, text: string) {
+		if (!this.activeConv) return;
+		const n = { ...(this.prefs?.notes ?? {}) };
+		const k = key(this.activeConv, member);
+		if (text.trim()) n[k] = text.trim().slice(0, 256);
+		else delete n[k];
+		return this.patchPrefs({ notes: n });
+	}
+
+	isBlocked(member: string, conv = this.activeConv): boolean {
+		return !!conv && (this.prefs?.blocked ?? []).includes(key(conv, member));
+	}
+
+	toggleBlock(member: string) {
+		if (!this.activeConv) return;
+		const k = key(this.activeConv, member);
+		const b = this.prefs?.blocked ?? [];
+		const on = !b.includes(k);
+		this.toast('info', on ? `${this.memberName(member)} is blocked on this device` : `${this.memberName(member)} is unblocked`);
+		return this.patchPrefs({ blocked: on ? [...b, k] : b.filter((x) => x !== k) });
+	}
+
+	toggleCollapsed(id: string) {
+		this.collapsed = { ...this.collapsed, [id]: !this.collapsed[id] };
+		localStorage.setItem('umbra-collapsed', JSON.stringify(this.collapsed));
+	}
+
+	// ---- read state ---------------------------------------------------------
+
+	markRead(conv: string, channel?: string) {
+		for (const k of Object.keys(this.unread)) if (channel ? k === key(conv, channel) : k.startsWith(conv + ':')) this.clearUnread(k);
+		for (const k of Object.keys(this.mentions)) if (channel ? k === key(conv, channel) : k.startsWith(conv + ':')) this.clearUnread(k);
+		const ns = { ...this.newSince };
+		for (const k of Object.keys(ns)) if (channel ? k === key(conv, channel) : k.startsWith(conv + ':')) delete ns[k];
+		this.newSince = ns;
+	}
+
+	/** Treat this message and everything after it as unread. */
+	markUnread(m: Message) {
+		if (!this.activeConv) return;
+		const k = key(this.activeConv, m.channel);
+		const log = this.logFor(this.activeConv, m.channel);
+		const i = log.messages.findIndex((x) => x.id === m.id);
+		if (i < 0) return;
+		this.unread = { ...this.unread, [k]: log.messages.length - i };
+		this.newSince = { ...this.newSince, [k]: m.id };
+	}
+
+	/** Ask the composer to insert text at the caret. */
+	insert(text: string) {
+		this.insertReq = { text, n: (this.insertReq?.n ?? 0) + 1 };
+	}
+
+	/** A member's rank: the owner outranks everyone, otherwise their highest role. */
+	rankOf(member: string): number {
+		const c = this.community;
+		const m = c?.members.find((x) => x.id === member);
+		if (!c || !m) return 0;
+		if (m.owner) return OWNER_RANK;
+		return Math.max(0, ...m.roles.map((id) => c.roles.find((r) => r.id === id)?.position ?? 0));
+	}
+
+	/** Discord's rule: you can act only on members below your highest role. */
+	outranks(member: string): boolean {
+		const c = this.community;
+		if (!c || member === c.myId) return false;
+		if (c.owner === c.myId) return true;
+		const m = c.members.find((x) => x.id === member);
+		return !!m && !m.owner && c.myRank > this.rankOf(member);
+	}
+
+	/** Delete your own message, or remove someone else's as a moderator. Shift skips the question. */
+	deleteMessage(m: Message, skipConfirm = false) {
+		const run = async () => {
+			if (m.mine) await this.retract(m.id);
+			else await this.act({ type: 'deleteMessage', channel: m.channel, message: m.id, reason: '' }, 'Message removed');
+		};
+		if (skipConfirm) return run();
+		if (m.mine) this.confirm('Delete message?', 'Everyone’s client drops the text. Copies already on other devices can’t be forcibly erased.', run);
+		else this.confirm('Remove message?', 'It is hidden from members and recorded in the audit log. Moderators can restore it.', run);
+	}
+
+	// ---- links ----------------------------------------------------------------
+
+	channelLink(channel: string, conv = this.activeConv): string {
+		return `umbra://ch/${conv}/${channel}`;
+	}
+
+	messageLink(m: Message, conv = this.activeConv): string {
+		return `umbra://msg/${conv}/${m.channel}/${m.id}`;
+	}
+
+	/** Follow an `umbra://msg/conv/channel/message` link. */
+	async openLink(href: string): Promise<boolean> {
+		const m = /^umbra:\/\/(msg|ch)\/([0-9a-f]{64})\/([0-9a-f]{32})(?:\/([0-9a-f]{32}))?$/i.exec(href.trim());
+		if (!m || (m[1] === 'msg') !== !!m[4]) return false;
+		const [, , conv, channel, id] = m;
+		if (!this.list.convs.some((c) => c.id === conv)) {
+			this.toast('warn', 'That message is in a conversation you are not in.');
+			return true;
+		}
+		if (this.activeConv !== conv) await this.openConv(conv);
+		if (!this.community?.channels.some((c) => c.id === channel)) {
+			this.toast('warn', 'You cannot see that channel.');
+			return true;
+		}
+		if (id) await this.jumpToId(channel, id);
+		else await this.openChannel(channel);
+		return true;
+	}
+
+	async jumpToId(channel: string, id: string) {
+		if (channel !== this.activeChannel) await this.openChannel(channel);
+		const log = this.log;
+		while (log && !log.messages.some((x) => x.id === id) && !log.loadedAll) await this.loadOlder();
+		if (!log?.messages.some((x) => x.id === id)) {
+			this.toast('warn', 'That message is not on this device.');
+			return;
+		}
+		this.highlight = id;
+		setTimeout(() => {
+			if (this.highlight === id) this.highlight = null;
+		}, 2400);
+	}
+
+	async loadPins() {
+		if (!this.activeConv || !this.activeChannel) return;
+		this.pins = (await this.try(() => this.call<Message[]>('pinned', { conv: this.activeConv, channel: this.activeChannel }))) ?? [];
+	}
+
+	// ---- keyboard navigation ---------------------------------------------------
+
+	/** Text channels in sidebar order. */
+	private orderedChannels(): Channel[] {
+		const c = this.community;
+		if (!c) return [];
+		const cats = new Map(c.categories.map((k) => [k.id, k.position]));
+		return c.channels
+			.filter((ch) => ch.kind !== 'voice')
+			.sort((a, b) => (a.category ? 1 + (cats.get(a.category) ?? 0) : 0) - (b.category ? 1 + (cats.get(b.category) ?? 0) : 0) || a.position - b.position);
+	}
+
+	stepChannel(d: 1 | -1, unreadOnly = false) {
+		const conv = this.activeConv;
+		if (!conv) return;
+		const list = this.orderedChannels().filter((ch) => !unreadOnly || ch.id === this.activeChannel || this.unreadFor(conv, ch.id));
+		if (!list.length) return;
+		const i = list.findIndex((ch) => ch.id === this.activeChannel);
+		const next = list[(i + d + list.length) % list.length];
+		if (next && next.id !== this.activeChannel) this.openChannel(next.id);
+	}
+
+	stepCommunity(d: 1 | -1) {
+		const list = this.communities;
+		if (!list.length) return;
+		const i = list.findIndex((c) => c.id === this.activeConv);
+		const next = list[(i + d + list.length) % list.length];
+		if (next) this.openConv(next.id);
+	}
+}
+
+function loadJson<T>(k: string, fallback: T): T {
+	try {
+		return JSON.parse(localStorage.getItem(k) ?? '') as T;
+	} catch {
+		return fallback;
 	}
 }
 
