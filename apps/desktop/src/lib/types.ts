@@ -94,6 +94,8 @@ export interface Channel {
 	overwrites: Overwrite[];
 	/** What you may do in this channel. */
 	myPerms: number;
+	/** This device holds the private channel's keys (always true for public channels). */
+	keys: boolean;
 }
 
 export interface Category {

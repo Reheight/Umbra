@@ -164,7 +164,8 @@ function channelDto(c: Conv, ch: RawChannel, me: string): Channel {
 		overwrites: structuredClone(owsOf(c, ch)),
 		categoryName: c.categories.find((k) => k.id === ch.category)?.name ?? '',
 		private: isPrivate(c, ch),
-		myPerms: N(channelPerms(c, me, ch))
+		myPerms: N(channelPerms(c, me, ch)),
+		keys: true
 	};
 }
 

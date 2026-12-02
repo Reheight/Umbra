@@ -346,12 +346,27 @@ impl Mls {
     }
 
     pub fn join(&self, welcome: &[u8]) -> Result<MlsGroup, CryptoError> {
+        self.join_inner(welcome, None)
+    }
+
+    /// Join from a Welcome only if it is for `group_id`; anything else is
+    /// refused before any group state is written.
+    pub fn join_expecting(&self, welcome: &[u8], group_id: &[u8]) -> Result<MlsGroup, CryptoError> {
+        self.join_inner(welcome, Some(group_id))
+    }
+
+    fn join_inner(&self, welcome: &[u8], expect: Option<&[u8]>) -> Result<MlsGroup, CryptoError> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(mls_err)?;
         let w = match msg.extract() {
             MlsMessageBodyIn::Welcome(w) => w,
             _ => return Err(CryptoError::Mls("not a welcome".into())),
         };
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None).map_err(mls_err)?;
+        if let Some(id) = expect
+            && staged.group_context().group_id().as_slice() != id
+        {
+            return Err(CryptoError::Mls("welcome is for another group".into()));
+        }
         let group = staged.into_group(&self.provider).map_err(mls_err)?;
         // Verify every member's identity binding before trusting the group.
         for m in group.members() {
@@ -417,6 +432,10 @@ impl Mls {
 
     pub fn has_pending_commit(&self, group: &MlsGroup) -> bool {
         group.pending_commit().is_some()
+    }
+
+    pub fn group_id(&self, group: &MlsGroup) -> Vec<u8> {
+        group.group_id().as_slice().to_vec()
     }
 
     pub fn epoch(&self, group: &MlsGroup) -> u64 {

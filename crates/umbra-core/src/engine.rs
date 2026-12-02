@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod calls;
+mod chans;
 mod devices;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -290,7 +291,9 @@ impl Core {
             // These ops were verified when they were first received, and the
             // store authenticates every row, so signatures aren't re-checked.
             ledger.load_trusted(store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect());
-            convs.insert(rec.id, Conv { rec, persona, mid, group, ledger, pending: None, retry: Vec::new() });
+            let mut conv = Conv::new(rec, persona, mid, group, ledger);
+            Self::load_chans(&store, &mls, &mut conv)?;
+            convs.insert(conv.rec.id, conv);
         }
         let mut pending_joins = HashMap::new();
         for key in store.keys_with_prefix("join/")? {
@@ -454,6 +457,7 @@ impl Core {
                     conv.rec.last_self_update = now;
                 }
                 outs.extend(self.drive(st, &id));
+                outs.extend(self.chan_tick(st, &id, now));
             }
             if period_of(now) != st.period {
                 st.period = period_of(now);
@@ -710,6 +714,18 @@ impl Core {
                         }
                         self.process_mls(st, &id, bytes, env_id, &mut outs);
                     }
+                    Wire::ChanCommit { channel, commit, welcome, .. } => {
+                        let seq = conv.sequencer();
+                        let from_seq = matches!(source, Source::Relay(u) if Some(u.trim_end_matches('/')) == seq.as_deref());
+                        if !from_seq {
+                            return Ok(outs);
+                        }
+                        self.inner.store.mark_seen(&env_id, now_ms())?;
+                        self.on_chan_commit(st, &id, channel, commit, welcome, &mut outs);
+                    }
+                    Wire::ChanApp { channel, data } => {
+                        self.on_chan_app(st, &id, channel, data, env_id, &mut outs);
+                    }
                     _ => {
                         self.inner.store.mark_seen(&env_id, now_ms())?;
                     }
@@ -828,7 +844,7 @@ impl Core {
         }
         match res {
             Ok(Incoming::Application { sender, data }) => match AppMessage::decode(&data) {
-                Ok(msg) => self.on_app(st, id, sender, msg, outs),
+                Ok(msg) => self.on_app(st, id, sender, msg, None, outs),
                 Err(_) => Handled::Done,
             },
             Ok(Incoming::Commit { added, removed, epoch, we_were_removed, own }) => {
@@ -879,6 +895,8 @@ impl Core {
         self.emit(CoreEvent::EpochChanged { conv: hx(id), epoch });
         self.reconcile(st, id);
         outs.extend(self.drive(st, id));
+        // Devices that left the community leave its private channels too.
+        outs.extend(self.sync_chans(st, id));
     }
 
     fn finalize_commit(&self, st: &mut St, id: &ConvId, p: PendingCommit, outs: &mut Vec<Out>) {
@@ -1051,10 +1069,28 @@ impl Core {
         outs
     }
 
-    fn on_app(&self, st: &mut St, id: &ConvId, sender: MemberId, msg: AppMessage, outs: &mut Vec<Out>) -> Handled {
+    /// An application message, from the community's group (`via: None`) or
+    /// from a private channel's own group.
+    fn on_app(
+        &self,
+        st: &mut St,
+        id: &ConvId,
+        sender: MemberId,
+        msg: AppMessage,
+        via: Option<ChannelId>,
+        outs: &mut Vec<Out>,
+    ) -> Handled {
         let conv = st.convs.get_mut(id).expect("exists");
         conv.rec.lamport = conv.rec.lamport.max(msg.lamport);
         let Some(state) = conv.ledger.state() else { return Handled::Defer };
+        // A private channel's content only counts when it comes through that
+        // channel's group, and a channel group carries nothing else.
+        match (via, msg.body.channel()) {
+            (Some(v), Some(c)) if v == c => {}
+            (Some(_), _) => return Handled::Done,
+            (None, Some(c)) if state.is_private(&c) => return Handled::Done,
+            _ => {}
+        }
         let known = state.members.contains_key(&sender);
         let banned = state.banned.contains_key(&sender) || state.departed.contains(&sender);
         match msg.body {
@@ -1166,6 +1202,13 @@ impl Core {
             AppBody::Ledger(ops) => {
                 self.ingest_ops(st, id, ops, outs);
             }
+            AppBody::ChannelKeyPackage { channel, key_package } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                self.on_chan_key_package(st, id, sender, channel, key_package);
+                outs.extend(self.sync_chans(st, id));
+            }
             AppBody::LedgerSync { heads } => {
                 let my_heads: Vec<OpHash> = conv.ledger.heads().copied().collect();
                 if heads != my_heads && known {
@@ -1243,6 +1286,7 @@ impl Core {
             self.reconcile(st, id);
             outs.extend(self.drive(st, id));
             self.refresh_subscriptions(st);
+            outs.extend(self.sync_chans(st, id));
             self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
             // Messages from new members may have been waiting on the ledger.
             self.drain_retry(st, id, outs);
@@ -1330,7 +1374,7 @@ impl Core {
             intents: vec![],
             last_self_update: now,
         };
-        let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
+        let conv = Conv::new(rec, persona, mid, Some(group), ledger);
         self.save_conv(&conv);
         self.sync_conv(&conv);
         let name = conv.name();
@@ -1358,9 +1402,14 @@ impl Core {
         if conv.rec.status != ConvStatus::Active {
             return Err(CoreError::Denied("you are no longer a member".into()));
         }
-        let group = conv.group.as_mut().ok_or(CoreError::NotFound("group"))?;
+        let private = body.channel().filter(|c| conv.ledger.state().is_some_and(|s| s.is_private(c)));
         conv.rec.lamport += 1;
         let msg = AppMessage { id: umbra_crypto::random_bytes(), lamport: conv.rec.lamport, ts: now_ms(), body };
+        if let Some(channel) = private {
+            let out = self.send_chan_app(st, id, channel, &msg)?;
+            return Ok((out, msg.id));
+        }
+        let group = conv.group.as_mut().ok_or(CoreError::NotFound("group"))?;
         let ct = mls.encrypt(group, &conv.mid, &msg.encode())?;
         let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::MlsApp(ct));
         let relays = conv.relays();
@@ -1488,6 +1537,7 @@ impl Core {
         self.apply_effects(st, id, &out.effects, out.replayed);
         self.reconcile(st, id);
         outs.extend(self.drive(st, id));
+        outs.extend(self.sync_chans(st, id));
         self.refresh_subscriptions(st);
         self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
         Ok((op, outs))
@@ -1685,8 +1735,9 @@ impl Core {
             .convs
             .values()
             .map(|c| {
-                let channels: Vec<ChannelDto> =
+                let mut channels: Vec<ChannelDto> =
                     c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
+                Self::mark_keys(c, &mut channels);
                 ConvSummary {
                     id: hx(&c.rec.id),
                     name: c.name(),
@@ -1773,7 +1824,8 @@ impl Core {
             c.overwrites = ChannelDto::category_overwrites(s, &id);
         }
         categories.sort_by_key(|c| c.position);
-        let channels = ChannelDto::visible(s, &me);
+        let mut channels = ChannelDto::visible(s, &me);
+        Self::mark_keys(c, &mut channels);
         let mod_log = if s.perms(&me).contains(Perms::VIEW_AUDIT_LOG) {
             s.mod_log
                 .iter()
@@ -1883,7 +1935,7 @@ impl Core {
             intents: vec![],
             last_self_update: now,
         };
-        let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
+        let conv = Conv::new(rec, persona, mid, Some(group), ledger);
         self.save_conv(&conv);
         self.sync_conv(&conv);
         st.convs.insert(id, conv);
@@ -2005,7 +2057,14 @@ impl Core {
             let mut st = self.inner.st.lock().await;
             let active = st.convs.get(&id).is_some_and(|c| c.rec.status == ConvStatus::Active);
             let outs = if active { self.author_op(&mut st, &id, OpKind::Leave).map(|(_, o)| o).unwrap_or_default() } else { vec![] };
-            st.convs.remove(&id);
+            if let Some(c) = st.convs.remove(&id) {
+                for ch in c.chans.keys() {
+                    let _ = st.mls.delete_group(&chans::chan_group_id(&id, ch));
+                }
+            }
+            for k in self.inner.store.keys_with_prefix(&format!("chan/{}/", hx(&id)))? {
+                self.inner.store.delete(&k)?;
+            }
             self.inner.store.delete(&format!("conv/{}", hx(&id)))?;
             self.inner.store.delete_conversation(&id)?;
             self.refresh_subscriptions(&mut st);
@@ -2153,6 +2212,9 @@ impl Core {
         let rows = self.inner.store.messages(&id, &channel, before, limit.clamp(1, 500))?;
         let st = self.inner.st.lock().await;
         let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        if c.ledger.state().is_some_and(|s| s.channels.contains_key(&channel) && !s.can_view(&c.my_id(), &channel)) {
+            return Ok(vec![]);
+        }
         Ok(rows
             .into_iter()
             .filter_map(|r| postcard::from_bytes::<StoredMessage>(&r.value).ok())
@@ -2177,7 +2239,17 @@ impl Core {
         })?;
         let st = self.inner.st.lock().await;
         let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
-        Ok(hits.iter().filter(|m| !c.ledger.state().is_some_and(|s| s.deleted_messages.contains(&(m.channel, m.id)))).map(|m| self.message_dto(c, m)).collect())
+        let me = c.my_id();
+        Ok(hits
+            .iter()
+            .filter(|m| {
+                !c.ledger.state().is_some_and(|s| {
+                    s.deleted_messages.contains(&(m.channel, m.id))
+                        || (s.channels.contains_key(&m.channel) && !s.can_view(&me, &m.channel))
+                })
+            })
+            .map(|m| self.message_dto(c, m))
+            .collect())
     }
 
     // ---- governance ------------------------------------------------------
@@ -2343,8 +2415,7 @@ impl Core {
         let id: ConvId = unhex(conv)?;
         let channel: ChannelId = unhex(channel)?;
         let st = self.inner.st.lock().await;
-        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
-        let g = c.group.as_ref().ok_or(CoreError::NotFound("group"))?;
+        let g = self.call_group(&st, &id, &channel)?;
         let key = st.mls.export(g, "umbra-sframe-v1", &channel, 32)?;
         Ok(CallKeyDto { epoch: st.mls.epoch(g), key: base64::engine::general_purpose::STANDARD.encode(key) })
     }

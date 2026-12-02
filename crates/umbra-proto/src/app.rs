@@ -39,6 +39,32 @@ pub enum AppBody {
     /// New routing secret after a removal, effective from `from_period`.
     RotateRouting { secret: [u8; 32], from_period: u64 },
     Call(CallSignal),
+    /// "Add this device to the private channel's group": a fresh KeyPackage
+    /// from a member who may view the channel.
+    ChannelKeyPackage {
+        channel: ChannelId,
+        #[serde(with = "serde_bytes")]
+        key_package: Vec<u8>,
+    },
+}
+
+impl AppBody {
+    /// The channel this message belongs to, if any. Messages for a private
+    /// channel travel in that channel's own group.
+    pub fn channel(&self) -> Option<ChannelId> {
+        match self {
+            AppBody::Chat { channel, .. }
+            | AppBody::Edit { channel, .. }
+            | AppBody::Retract { channel, .. }
+            | AppBody::React { channel, .. }
+            | AppBody::Typing { channel } => Some(*channel),
+            AppBody::Call(sig) => Some(sig.channel),
+            AppBody::Ledger(_)
+            | AppBody::LedgerSync { .. }
+            | AppBody::RotateRouting { .. }
+            | AppBody::ChannelKeyPackage { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

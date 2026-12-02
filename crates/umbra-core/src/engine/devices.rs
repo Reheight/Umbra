@@ -682,7 +682,7 @@ impl Core {
                 intents: vec![],
                 last_self_update: now,
             };
-            let c = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
+            let c = Conv::new(rec, persona, mid, Some(group), ledger);
             self.save_conv(&c);
             st.convs.insert(conv, c);
         }

@@ -1,6 +1,6 @@
 //! Per-conversation state (community or DM) and its persisted record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use umbra_crypto::{
@@ -78,9 +78,62 @@ pub struct Conv {
     pub ledger: Ledger,
     pub pending: Option<PendingCommit>,
     pub retry: Vec<RetryItem>,
+    /// Private channels' own groups, by channel.
+    pub chans: HashMap<ChannelId, Chan>,
+}
+
+/// A queued change to a private channel's group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChanIntent {
+    /// Found the group (no one else seems to have).
+    Create,
+    /// Add one device, from the KeyPackage it published.
+    Add { key_package: Vec<u8> },
+    /// Remove leaves (devices) that may no longer view the channel.
+    Remove { leaves: Vec<Vec<u8>> },
+    SelfUpdate,
+}
+
+/// What we keep about a private channel's group (the MLS state itself lives
+/// in the MLS store under the channel's group id).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChanRecord {
+    /// We are a member of the group (our founding commit, or a Welcome, was
+    /// confirmed).
+    pub established: bool,
+    /// Some group for this channel has been seen on the sequencer, so nobody
+    /// should found another.
+    pub exists: bool,
+    pub intents: Vec<ChanIntent>,
+    /// When we last published a KeyPackage asking to be added, and when we
+    /// first did.
+    pub asked: u64,
+    pub first_asked: u64,
+    pub last_update: u64,
+}
+
+pub struct ChanPending {
+    pub intent: ChanIntent,
+    pub commit_hash: [u8; 32],
+    pub created: u64,
+}
+
+#[derive(Default)]
+pub struct Chan {
+    pub rec: ChanRecord,
+    pub group: Option<MlsGroup>,
+    pub pending: Option<ChanPending>,
+    pub retry: Vec<RetryItem>,
+    /// KeyPackages published by viewers who want in, by leaf key. Kept in
+    /// memory only; devices ask again until they are added.
+    pub kps: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Conv {
+    pub fn new(rec: ConvRecord, persona: Persona, mid: MlsIdentity, group: Option<MlsGroup>, ledger: Ledger) -> Self {
+        Self { rec, persona, mid, group, ledger, pending: None, retry: Vec::new(), chans: HashMap::new() }
+    }
+
     pub fn relays(&self) -> Vec<String> {
         match self.ledger.state() {
             Some(s) if !s.relays.is_empty() => s.relays.clone(),

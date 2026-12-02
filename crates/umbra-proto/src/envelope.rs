@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use umbra_crypto::{aead::SymKey, kdf, kem::SealedBox};
-use umbra_ledger::{OpHash, SignedOp};
+use umbra_ledger::{ChannelId, OpHash, SignedOp};
 
 use crate::{ProtoError, padding};
 
@@ -94,6 +94,25 @@ pub enum Wire {
     SelfSync(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Device linking, on a mailbox derived from the one-time link code.
     Pair(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// A commit to a private channel's own MLS group, with the Welcome for
+    /// anyone it adds. Like [`Wire::MlsCommit`], only the sequencer's copy
+    /// counts, so every member sees the same order. `create` marks the commit
+    /// that founded the group.
+    ChanCommit {
+        channel: ChannelId,
+        #[serde(with = "serde_bytes")]
+        commit: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        welcome: Vec<u8>,
+        create: bool,
+    },
+    /// An MLS application message in a private channel's group. Members of
+    /// the community who cannot see the channel cannot decrypt it.
+    ChanApp {
+        channel: ChannelId,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

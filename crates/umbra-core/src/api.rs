@@ -150,6 +150,8 @@ pub struct ChannelDto {
     pub overwrites: Vec<OverwriteDto>,
     /// What the local member may do here.
     pub my_perms: u64,
+    /// This device holds the channel's keys (always true for public ones).
+    pub keys: bool,
 }
 
 impl ChannelDto {
@@ -173,6 +175,7 @@ impl ChannelDto {
             pins: c.pins.iter().map(|p| hx(p)).collect(),
             overwrites: overwrite_dtos(s.overwrites(c)),
             my_perms: s.channel_perms(me, &c.id).bits(),
+            keys: true,
         }
     }
 

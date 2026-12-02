@@ -12,12 +12,15 @@
 	let sending = $state(false);
 
 	const ch = $derived(app.channel);
-	const perms = $derived(app.community?.myPerms ?? 0);
+	// Channel permissions (with overwrites), not just the community-wide ones.
+	const perms = $derived(ch?.myPerms ?? app.community?.myPerms ?? 0);
+	const noKeys = $derived(!!ch?.private && !ch.keys);
 	const me = $derived(app.community?.members.find((m) => m.id === app.community?.myId));
 	const timedOut = $derived((me?.timeoutUntil ?? 0) > Date.now());
 	const canSend = $derived(
 		app.community?.status === 'active' &&
 			!timedOut &&
+			!noKeys &&
 			(app.conv?.isDm || (hasPerm(perms, P.SEND_MESSAGES) && (ch?.kind !== 'announcement' || hasPerm(perms, P.MANAGE_CHANNELS))))
 	);
 	const canAttach = $derived(app.conv?.isDm || hasPerm(perms, P.ATTACH_FILES));
@@ -28,7 +31,9 @@
 				? 'You are timed out'
 				: app.community?.status !== 'active'
 					? 'You are no longer a member'
-					: 'You do not have permission to post here'
+					: noKeys
+						? 'Waiting for this private channel’s keys from another member…'
+						: 'You do not have permission to post here'
 			: `Message ${app.conv?.isDm ? '@' + app.conv.name : '#' + (ch?.name ?? '')}`
 	);
 
