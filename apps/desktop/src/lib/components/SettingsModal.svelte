@@ -5,6 +5,7 @@
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
+	import SignInSettings from './SignInSettings.svelte';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -17,8 +18,6 @@
 	let relays = $state(s.relays.join('\n'));
 	let ice = $state(s.iceServers.join('\n'));
 	let boot = $state(s.p2pBootstrap.join('\n'));
-	let pass = $state('');
-	let pass2 = $state('');
 
 	const lines = (t: string) =>
 		t
@@ -42,17 +41,12 @@
 			await app.refreshStatus();
 		}
 	}
-
-	async function changePass() {
-		await app.try(() => app.call('change_passphrase', { passphrase: pass }), 'Passphrase changed');
-		pass = pass2 = '';
-	}
 </script>
 
 <Modal title="Settings" onclose={onclose} width={720}>
 	<div class="flex min-h-[420px] gap-5">
 		<nav class="flex w-40 shrink-0 flex-col gap-0.5">
-			{#each [['identity', 'Identity', 'fingerprint'], ['network', 'Privacy & network', 'globe'], ['security', 'Security', 'lock'], ['about', 'Cryptography', 'shieldcheck']] as [id, label, icon] (id)}
+			{#each [['identity', 'Identity', 'fingerprint'], ['network', 'Privacy & network', 'globe'], ['security', 'Sign-in & security', 'lock'], ['about', 'Cryptography', 'shieldcheck']] as [id, label, icon] (id)}
 				<button class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/60 hover:text-text'}" onclick={() => (tab = id as Tab)}>
 					<Icon name={icon} size={15} />{label}
 				</button>
@@ -63,7 +57,7 @@
 			</button>
 		</nav>
 
-		<div class="min-w-0 flex-1">
+		<div class="max-h-[70vh] min-w-0 flex-1 overflow-y-auto pr-1">
 			{#if tab === 'identity' && p}
 				<div class="mb-5 flex items-center gap-4">
 					<Avatar id={p.homeId} name={p.displayName} size={56} />
@@ -132,12 +126,7 @@
 				</div>
 				<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={saveNetwork}>Apply</button></div>
 			{:else if tab === 'security'}
-				<p class="mb-4 text-sm text-muted">Everything on this device (keys, MLS state, messages) is encrypted under a key wrapped by your passphrase with Argon2id.</p>
-				<label class="label" for="np">New passphrase</label>
-				<input id="np" type="password" class="input mb-3" bind:value={pass} autocomplete="new-password" />
-				<label class="label" for="np2">Confirm</label>
-				<input id="np2" type="password" class="input mb-4" bind:value={pass2} autocomplete="new-password" />
-				<button class="btn btn-primary" disabled={pass.length < 8 || pass !== pass2} onclick={changePass}>Change passphrase</button>
+				<SignInSettings />
 			{:else}
 				<div class="flex flex-col gap-3 text-sm">
 					{#each [['Group messaging', 'MLS (RFC 9420): MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519. Forward secrecy and post-compromise security through epochs.'], ['Key agreement', 'X-Wing hybrid KEM (ML-KEM-768 + X25519). Secure if either half holds.'], ['Identity signatures', 'Hybrid Ed25519 + ML-DSA-65. Both must verify. Every signature is domain-separated.'], ['Metadata', 'Rotating daily mailbox IDs, sealed outer envelopes, padded size buckets, optional Tor.'], ['Media', 'WebRTC with SFrame-style AES-256-GCM per frame. Keys come from the MLS exporter, so they rotate with each epoch.'], ['At rest', 'XChaCha20-Poly1305 per value, bound to its table and row, under an Argon2id-wrapped data key.'], ['Governance', 'Signed, hash-linked op DAG. Every client replays it in the same order and gets the same state.']] as [t, d] (t)}

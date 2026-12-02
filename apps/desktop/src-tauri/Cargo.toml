@@ -16,6 +16,8 @@ tauri-build = { version = "2.8.0", features = [] }
 umbra-core = { workspace = true, features = ["p2p"] }
 umbra-crypto.workspace = true
 umbra-ledger.workspace = true
+umbra-auth.workspace = true
+zeroize.workspace = true
 tauri = { version = "2.13.0", features = [] }
 tokio.workspace = true
 serde.workspace = true

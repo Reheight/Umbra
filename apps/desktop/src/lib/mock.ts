@@ -277,6 +277,12 @@ export function mockBackend(): Backend {
 		}
 	}
 
+	let methodSeq = 1;
+	let requiredKey: number | null = null;
+	let methods: { id: number; kind: string; label: string; created: number; standalone: boolean }[] = [
+		{ id: 1, kind: 'passphrase', label: 'Passphrase', created: Math.floor(Date.now() / 1000), standalone: true }
+	];
+
 	const handlers: Record<string, (a: any) => unknown> = {
 		profile_exists: () => created,
 		create_profile: (a) => {
@@ -304,6 +310,27 @@ export function mockBackend(): Backend {
 		set_display_name: (a) => (profile.displayName = a.name),
 		update_settings: (a) => Object.assign(settings, a.settings),
 		change_passphrase: () => undefined,
+		unlock_info: () => ({ methods: structuredClone(methods), requiredKey, retryAfter: 0, helloAvailable: true, fido2Available: true }),
+		unlock_slot: (a) => handlers.unlock({ passphrase: `slot ${a.id}` }),
+		enroll_method: (a) => {
+			const label = a.kind === 'device' ? 'This device' : a.kind === 'hello' ? 'Windows Hello' : a.label || 'Security key';
+			const m = { id: ++methodSeq, kind: a.kind, label, created: Math.floor(Date.now() / 1000), standalone: true };
+			methods.push(m);
+			return m;
+		},
+		remove_method: (a) => {
+			methods = methods.filter((m) => m.id !== a.id);
+		},
+		set_key_required: (a) => {
+			if (a.required) {
+				methods = methods.filter((m) => m.kind === 'passphrase' || m.id === a.id);
+				methods.forEach((m) => (m.standalone = m.kind === 'passphrase'));
+				requiredKey = a.id;
+			} else {
+				methods.forEach((m) => (m.standalone = true));
+				requiredKey = null;
+			}
+		},
 		status: () => ({ relays: settings.relays.map((r) => [r, true]), peers: 3, anonymity: settings.anonymity }),
 		conversations: list,
 		community: (a) => structuredClone(get(a.conv).c),

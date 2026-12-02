@@ -2,7 +2,7 @@
 	import { app } from '#lib/state.svelte.ts';
 	import { errText } from '#lib/backend.ts';
 	import { copy } from '#lib/util.ts';
-	import type { Anonymity, Settings } from '#lib/types.ts';
+	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import logo from '#lib/assets/favicon.svg';
 
@@ -74,7 +74,43 @@
 
 	function unlock(e: SubmitEvent) {
 		e.preventDefault();
-		run(() => app.unlock(pass));
+		run(() => app.unlock(pass)).then(loadInfo);
+	}
+
+	// ---- saved unlock methods (lock screen) -------------------------------
+	let info = $state<UnlockInfo | null>(null);
+	let wait = $state(0);
+	const quick = $derived(info?.methods.filter((m) => m.kind !== 'passphrase' && m.standalone) ?? []);
+	const needsKey = $derived(info != null && info.requiredKey !== null);
+	const METHOD: Record<SlotKind, [icon: string, text: string]> = {
+		passphrase: ['lock', 'Passphrase'],
+		device: ['monitor', 'Use this device'],
+		hello: ['fingerprint', 'Unlock with Windows Hello'],
+		fido2: ['key', 'Unlock with security key']
+	};
+
+	async function loadInfo() {
+		if (app.phase !== 'locked') return;
+		try {
+			info = await app.call<UnlockInfo>('unlock_info');
+			wait = info.retryAfter;
+		} catch {
+			info = null;
+		}
+	}
+	if (app.phase === 'locked') loadInfo();
+
+	$effect(() => {
+		if (wait <= 0) return;
+		const t = setTimeout(() => (wait = Math.max(0, wait - 1)), 1000);
+		return () => clearTimeout(t);
+	});
+
+	function unlockSlot(id: number) {
+		run(() => app.unlockSlot(id)).then(() => {
+			if (error === 'cancelled') error = '';
+			loadInfo();
+		});
 	}
 
 	function finish() {
@@ -195,12 +231,27 @@
 					<!-- svelte-ignore a11y_autofocus -->
 					<input id="unlock" type="password" class="input" bind:value={pass} autofocus autocomplete="current-password" />
 				</div>
+				{#if needsKey}
+					<p class="flex items-center gap-2 text-sm text-muted"><Icon name="key" size={15} class="text-secure" /> This profile also needs its security key. You will be asked to touch it.</p>
+				{/if}
 				{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
-				<button class="btn btn-primary" disabled={busy || !pass}>
+				{#if wait > 0}<p class="rounded-lg bg-warn/10 p-2.5 text-sm text-warn">Too many failed attempts. Try again in {wait} s.</p>{/if}
+				<button class="btn btn-primary" disabled={busy || !pass || wait > 0}>
 					<Icon name="lock" size={16} />
 					{busy ? 'Unlocking…' : 'Unlock'}
 				</button>
 			</form>
+			{#if quick.length > 0}
+				<div class="my-4 flex items-center gap-3 text-xs text-faint"><span class="h-px flex-1 bg-line"></span>or<span class="h-px flex-1 bg-line"></span></div>
+				<div class="flex flex-col gap-2">
+					{#each quick as m (m.id)}
+						<button class="btn w-full" disabled={busy || wait > 0} onclick={() => unlockSlot(m.id)}>
+							<Icon name={METHOD[m.kind][0]} size={16} />
+							{METHOD[m.kind][1]}{m.kind === 'fido2' ? ` (${m.label})` : ''}
+						</button>
+					{/each}
+				</div>
+			{/if}
 		{/if}
 	</div>
 </div>

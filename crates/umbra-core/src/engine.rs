@@ -23,7 +23,7 @@ use umbra_proto::{
     AppBody, AppMessage, Attachment, CallSignal, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
 };
-use umbra_store::Store;
+use umbra_store::{SlotInfo, SlotParams, Store, Unlock};
 
 use crate::{
     CoreError, Result,
@@ -168,10 +168,32 @@ impl Core {
     }
 
     pub async fn unlock(data_dir: &Path, passphrase: &str, params: PassphraseParams) -> Result<Self> {
+        Self::unlock_with(data_dir, Unlock::Passphrase { passphrase, second: None }, params).await
+    }
+
+    /// The unlock methods enrolled for the profile in `data_dir`, readable
+    /// while locked.
+    pub fn unlock_methods(data_dir: &Path, params: PassphraseParams) -> Result<Vec<SlotInfo>> {
         if !Self::profile_exists(data_dir) {
             return Err(CoreError::NoProfile);
         }
-        let store = Store::open(&db_path(data_dir), passphrase, params)?;
+        Ok(Store::slots_at(&db_path(data_dir), params)?)
+    }
+
+    /// Seconds until the next unlock attempt is allowed after repeated failures.
+    pub fn retry_after(data_dir: &Path) -> u64 {
+        if !Self::profile_exists(data_dir) {
+            return 0;
+        }
+        Store::retry_after(&db_path(data_dir)).unwrap_or(0)
+    }
+
+    /// Unlock with any enrolled method (passphrase, device, Hello, hardware key).
+    pub async fn unlock_with(data_dir: &Path, unlock: Unlock<'_>, params: PassphraseParams) -> Result<Self> {
+        if !Self::profile_exists(data_dir) {
+            return Err(CoreError::NoProfile);
+        }
+        let store = Store::open_with(&db_path(data_dir), unlock, params)?;
         let root_bytes: [u8; 32] = store
             .get_raw("root")?
             .ok_or(CoreError::NoProfile)?
@@ -1236,11 +1258,50 @@ impl Core {
         self.restart_net().await
     }
 
-    pub async fn change_passphrase(&self, new: &str) -> Result<()> {
+    /// `second` is the hardware-key secret when a key is required.
+    pub async fn change_passphrase(&self, new: &str, second: Option<&[u8; 32]>) -> Result<()> {
         if new.chars().count() < 8 {
             return Err(CoreError::BadInput("passphrase must be at least 8 characters".into()));
         }
-        Ok(self.inner.store.change_passphrase(new, PassphraseParams::INTERACTIVE)?)
+        Ok(self.inner.store.change_passphrase_with(new, PassphraseParams::INTERACTIVE, second)?)
+    }
+
+    // ---- unlock methods ---------------------------------------------------
+
+    pub fn slots(&self) -> Result<Vec<SlotInfo>> {
+        Ok(self.inner.store.slots()?)
+    }
+
+    /// The hardware-key slot required alongside the passphrase, if any.
+    pub fn required_key(&self) -> Result<Option<i64>> {
+        Ok(self.inner.store.required_key()?)
+    }
+
+    /// Enroll an unlock method whose provider released `secret`.
+    pub fn add_slot(&self, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
+        Ok(self.inner.store.add_slot(clean_name(label).as_str(), params, secret)?)
+    }
+
+    pub fn remove_slot(&self, id: i64) -> Result<()> {
+        Ok(self.inner.store.remove_slot(id)?)
+    }
+
+    /// Require hardware key `slot` together with the passphrase from now on.
+    pub fn require_key(&self, passphrase: &str, slot: i64, secret: &[u8; 32]) -> Result<()> {
+        if !self.inner.store.verify_passphrase(passphrase, None)? {
+            return Err(CoreError::Denied("wrong passphrase".into()));
+        }
+        Ok(self.inner.store.require_key(passphrase, PassphraseParams::INTERACTIVE, slot, secret)?)
+    }
+
+    /// Let the passphrase (and other methods) unlock on their own again.
+    /// `secret` is the required key's secret: it proves possession and keeps
+    /// the key enrolled as a standalone method.
+    pub fn relax_key(&self, passphrase: &str, secret: &[u8; 32]) -> Result<()> {
+        if !self.inner.store.verify_passphrase(passphrase, Some(secret))? {
+            return Err(CoreError::Denied("wrong passphrase or key".into()));
+        }
+        Ok(self.inner.store.relax_key(passphrase, PassphraseParams::INTERACTIVE, Some(secret))?)
     }
 
     pub async fn status(&self) -> StatusDto {

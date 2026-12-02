@@ -2,6 +2,29 @@
 
 export type Anonymity = 'standard' | 'high';
 
+export type SlotKind = 'passphrase' | 'device' | 'hello' | 'fido2';
+
+/** One enrolled way to unlock this profile on this machine. */
+export interface UnlockMethod {
+	id: number;
+	kind: SlotKind;
+	label: string;
+	/** Unix seconds. */
+	created: number;
+	/** False for a security key that only works together with the passphrase. */
+	standalone: boolean;
+}
+
+export interface UnlockInfo {
+	methods: UnlockMethod[];
+	/** Security key that must accompany the passphrase, if any. */
+	requiredKey: number | null;
+	/** Seconds until another unlock attempt is allowed. */
+	retryAfter: number;
+	helloAvailable: boolean;
+	fido2Available: boolean;
+}
+
 export interface Settings {
 	relays: string[];
 	anonymity: Anonymity;

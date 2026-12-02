@@ -1,0 +1,24 @@
+[package]
+name = "umbra-auth"
+description = "Platform unlock providers for Umbra: OS credential store, Windows Hello, FIDO2 hardware keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra-crypto.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Security_Credentials",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_UI_WindowsAndMessaging",
+] }

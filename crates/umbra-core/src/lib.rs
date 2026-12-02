@@ -32,6 +32,7 @@ mod markdown;
 
 pub use api::*;
 pub use engine::Core;
+pub use umbra_store::{SlotInfo, SlotKind, SlotParams, Unlock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

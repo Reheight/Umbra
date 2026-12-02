@@ -15,6 +15,7 @@ umbra-ledger = { path = "crates/umbra-ledger" }
 umbra-store = { path = "crates/umbra-store" }
 umbra-net = { path = "crates/umbra-net" }
 umbra-core = { path = "crates/umbra-core" }
+umbra-auth = { path = "crates/umbra-auth" }
 
 openmls = { version = "=0.10.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "=0.5.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }

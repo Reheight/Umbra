@@ -14,6 +14,7 @@ import type {
 	Profile,
 	Settings,
 	Status,
+	UnlockInfo,
 	VoteChoice
 } from './types';
 import { isLowImpact, mayActDirectly } from './types';
@@ -116,6 +117,7 @@ export class App {
 		this.demo = this.be.demo;
 		try {
 			const exists = await this.be.call<boolean>('profile_exists');
+			if (exists && (await this.autoUnlock())) return;
 			this.phase = exists ? 'locked' : 'onboarding';
 		} catch (e) {
 			this.toast('error', errText(e));
@@ -144,6 +146,28 @@ export class App {
 	async unlock(passphrase: string) {
 		await this.call('unlock', { passphrase });
 		await this.enter();
+	}
+
+	/** Unlock with a saved method: this device, Windows Hello or a security key. */
+	async unlockSlot(id: number) {
+		await this.call('unlock_slot', { id });
+		await this.enter();
+	}
+
+	/**
+	 * On launch, use "stay signed in" silently if it is enrolled. Hello and
+	 * security keys show a system prompt, so the lock screen offers those.
+	 */
+	private async autoUnlock(): Promise<boolean> {
+		try {
+			const info = await this.call<UnlockInfo>('unlock_info');
+			const dev = info.methods.find((m) => m.kind === 'device' && m.standalone);
+			if (!dev || info.retryAfter > 0) return false;
+			await this.unlockSlot(dev.id);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	async lock() {

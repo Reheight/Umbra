@@ -1,6 +1,8 @@
 //! Tauri shell: thin command layer over `umbra-core`. All cryptography,
 //! storage and networking run in Rust. The webview only renders.
 
+mod auth;
+
 use std::{path::PathBuf, time::Duration};
 
 use base64::Engine as _;
@@ -17,18 +19,18 @@ use umbra_core::{
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_ledger::VoteChoice;
 
-struct AppState {
-    core: RwLock<Option<Core>>,
-    data_dir: PathBuf,
+pub(crate) struct AppState {
+    pub(crate) core: RwLock<Option<Core>>,
+    pub(crate) data_dir: PathBuf,
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
-fn e(err: impl std::fmt::Display) -> String {
+pub(crate) fn e(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
-async fn core(s: &State<'_, AppState>) -> R<Core> {
+pub(crate) async fn core(s: &State<'_, AppState>) -> R<Core> {
     s.core.read().await.clone().ok_or_else(|| "locked".to_string())
 }
 
@@ -61,16 +63,6 @@ async fn restore_profile(
     let c = Core::restore(&s.data_dir, &passphrase, &mnemonic, &display_name, settings, PassphraseParams::INTERACTIVE)
         .await
         .map_err(e)?;
-    *s.core.write().await = Some(c);
-    Ok(())
-}
-
-#[tauri::command]
-async fn unlock(s: State<'_, AppState>, passphrase: String) -> R<()> {
-    if s.core.read().await.is_some() {
-        return Ok(());
-    }
-    let c = Core::unlock(&s.data_dir, &passphrase, PassphraseParams::INTERACTIVE).await.map_err(e)?;
     *s.core.write().await = Some(c);
     Ok(())
 }
@@ -132,11 +124,6 @@ async fn set_display_name(s: State<'_, AppState>, name: String) -> R<()> {
 #[tauri::command]
 async fn update_settings(s: State<'_, AppState>, settings: Settings) -> R<()> {
     core(&s).await?.update_settings(settings).await.map_err(e)
-}
-
-#[tauri::command]
-async fn change_passphrase(s: State<'_, AppState>, passphrase: String) -> R<()> {
-    core(&s).await?.change_passphrase(&passphrase).await.map_err(e)
 }
 
 #[tauri::command]
@@ -353,13 +340,18 @@ pub fn run() {
             profile_exists,
             create_profile,
             restore_profile,
-            unlock,
+            auth::unlock,
+            auth::unlock_slot,
+            auth::unlock_info,
+            auth::enroll_method,
+            auth::remove_method,
+            auth::set_key_required,
             lock,
             subscribe,
             profile,
             set_display_name,
             update_settings,
-            change_passphrase,
+            auth::change_passphrase,
             status,
             conversations,
             community,

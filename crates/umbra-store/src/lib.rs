@@ -1,9 +1,10 @@
 //! # umbra-store
 //!
 //! Local SQLite database where every value is sealed with XChaCha20-Poly1305
-//! under a random 256-bit **data key**. The data key is wrapped by a key
-//! derived from the user's passphrase with Argon2id, so changing the
-//! passphrase only rewraps one key. AAD binds each ciphertext to its table
+//! under a random 256-bit **data key**. The data key is wrapped once per
+//! **key slot** (LUKS-style): a passphrase slot (Argon2id), and optionally a
+//! device slot (OS credential store), a Windows Hello slot and hardware-key
+//! slots. Adding or changing a method only rewraps that one key. AAD binds each ciphertext to its table
 //! and row key, so blobs can't be swapped between rows.
 //!
 //! Plaintext on disk is limited to: row keys (random IDs), per-conversation
@@ -13,15 +14,21 @@ use std::path::Path;
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use umbra_crypto::{aead::SymKey, kdf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),
-    #[error("wrong passphrase")]
-    WrongPassphrase,
+    #[error("wrong passphrase or key")]
+    WrongKey,
+    #[error("too many failed attempts; try again in {0} s")]
+    Throttled(u64),
+    #[error("this profile also needs its hardware key")]
+    NeedsHardwareKey(i64),
+    #[error("{0}")]
+    Policy(String),
     #[error("corrupt or tampered record")]
     Corrupt,
     #[error("encoding: {0}")]
@@ -42,6 +49,10 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS key_slots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, created INTEGER NOT NULL,
+    params BLOB NOT NULL, wrapped BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS ops (
     conv BLOB NOT NULL, hash BLOB NOT NULL, v BLOB NOT NULL,
@@ -67,57 +78,414 @@ pub struct MessageRow {
     pub value: Vec<u8>,
 }
 
+/// How a key slot derives the key that wraps the data key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotParams {
+    /// Argon2id over the passphrase. With `second_factor`, the wrapping key
+    /// also mixes in the secret of that hardware-key slot, so the passphrase
+    /// alone no longer opens the store.
+    Passphrase { salt: [u8; 16], m_cost_kib: u32, t_cost: u32, p_cost: u32, second_factor: Option<i64> },
+    /// Random secret kept in the OS credential store under `account`.
+    Device { account: String },
+    /// Secret derived from a Windows Hello signature over `challenge`.
+    Hello { key_name: String, challenge: [u8; 32] },
+    /// Secret from a FIDO2 authenticator's hmac-secret extension.
+    Fido2 { credential_id: Vec<u8>, salt: [u8; 32], rp_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlotKind {
+    Passphrase,
+    Device,
+    Hello,
+    Fido2,
+}
+
+impl SlotParams {
+    pub fn kind(&self) -> SlotKind {
+        match self {
+            Self::Passphrase { .. } => SlotKind::Passphrase,
+            Self::Device { .. } => SlotKind::Device,
+            Self::Hello { .. } => SlotKind::Hello,
+            Self::Fido2 { .. } => SlotKind::Fido2,
+        }
+    }
+}
+
+/// A way to unlock the store. Every slot wraps the same data key.
+#[derive(Debug, Clone)]
+pub struct SlotInfo {
+    pub id: i64,
+    pub label: String,
+    pub created: u64,
+    pub params: SlotParams,
+    /// False for a hardware key that only works together with the passphrase.
+    pub standalone: bool,
+}
+
+/// Credentials for [`Store::open_with`].
+pub enum Unlock<'a> {
+    /// `second` is the hardware-key secret when the passphrase slot requires one.
+    Passphrase { passphrase: &'a str, second: Option<&'a [u8; 32]> },
+    /// A secret released by the OS credential store, Windows Hello or a hardware key.
+    Secret { slot: i64, secret: &'a [u8; 32] },
+}
+
+const MAX_BACKOFF_SECS: u64 = 300;
+const FREE_ATTEMPTS: u64 = 3;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn secret_kek(secret: &[u8; 32]) -> SymKey {
+    SymKey::from_bytes(*kdf::derive::<32>(secret, b"umbra-slot", b"kek"))
+}
+
+fn passphrase_kek(passphrase: &str, p: &SlotParams, second: Option<&[u8; 32]>) -> Result<SymKey> {
+    let SlotParams::Passphrase { salt, m_cost_kib, t_cost, p_cost, second_factor } = p else {
+        return Err(StoreError::Corrupt);
+    };
+    let params = kdf::PassphraseParams { m_cost_kib: *m_cost_kib, t_cost: *t_cost, p_cost: *p_cost };
+    let stretched = kdf::passphrase_key(passphrase, salt, params)?;
+    match (second_factor, second) {
+        (None, _) => Ok(SymKey::from_bytes(*stretched)),
+        (Some(_), Some(s)) => {
+            let ikm = zeroize::Zeroizing::new([stretched.as_slice(), s.as_slice()].concat());
+            Ok(SymKey::from_bytes(*kdf::derive::<32>(&ikm, b"umbra-slot", b"2fa")))
+        }
+        (Some(id), None) => Err(StoreError::NeedsHardwareKey(*id)),
+    }
+}
+
+fn new_passphrase_params(params: kdf::PassphraseParams, second_factor: Option<i64>) -> SlotParams {
+    SlotParams::Passphrase {
+        salt: umbra_crypto::random_bytes(),
+        m_cost_kib: params.m_cost_kib,
+        t_cost: params.t_cost,
+        p_cost: params.p_cost,
+        second_factor,
+    }
+}
+
+fn enc<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    postcard::to_stdvec(v).map_err(|e| StoreError::Encoding(e.to_string()))
+}
+
+fn load_slots(conn: &Connection) -> Result<Vec<(SlotInfo, Vec<u8>)>> {
+    let mut st = conn.prepare("SELECT id, label, created, params, wrapped FROM key_slots ORDER BY id")?;
+    let rows = st.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, label, created, params, wrapped) = row?;
+        let params: SlotParams = postcard::from_bytes(&params).map_err(|_| StoreError::Corrupt)?;
+        out.push((SlotInfo { id, label, created: created as u64, params, standalone: !wrapped.is_empty() }, wrapped));
+    }
+    Ok(out)
+}
+
+fn insert_slot(conn: &Connection, label: &str, params: &SlotParams, wrapped: &[u8]) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO key_slots (label, created, params, wrapped) VALUES (?1, ?2, ?3, ?4)",
+        params![label, now_secs() as i64, enc(params)?, wrapped],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn delete_passphrase_slots(conn: &Connection) -> Result<()> {
+    for (s, _) in load_slots(conn)? {
+        if s.params.kind() == SlotKind::Passphrase {
+            conn.execute("DELETE FROM key_slots WHERE id=?1", params![s.id])?;
+        }
+    }
+    Ok(())
+}
+
+fn meta_u64(conn: &Connection, k: &str) -> Result<u64> {
+    let v: Option<Vec<u8>> = conn.query_row("SELECT v FROM meta WHERE k=?1", params![k], |r| r.get(0)).optional()?;
+    Ok(v.and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes).unwrap_or(0))
+}
+
+fn set_meta_u64(conn: &Connection, k: &str, v: u64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        params![k, v.to_le_bytes().to_vec()],
+    )?;
+    Ok(())
+}
+
+/// Move a v1 database (single passphrase key in `meta`) into slot form.
+/// v1 never stored its Argon2 parameters, so the caller supplies them.
+fn migrate_v1(conn: &Connection, params: kdf::PassphraseParams) -> Result<()> {
+    let salt: Option<Vec<u8>> = conn.query_row("SELECT v FROM meta WHERE k='salt'", [], |r| r.get(0)).optional()?;
+    let Some(salt) = salt else { return Ok(()) };
+    let salt: [u8; 16] = salt.try_into().map_err(|_| StoreError::Corrupt)?;
+    let wrapped: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='dek'", [], |r| r.get(0))?;
+    let p = SlotParams::Passphrase {
+        salt,
+        m_cost_kib: params.m_cost_kib,
+        t_cost: params.t_cost,
+        p_cost: params.p_cost,
+        second_factor: None,
+    };
+    let tx = conn.unchecked_transaction()?;
+    insert_slot(&tx, "Passphrase", &p, &wrapped)?;
+    tx.execute("DELETE FROM meta WHERE k IN ('salt', 'dek')", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Store {
-    /// Open or create the database at `path`. On creation, a new data key
-    /// is generated and wrapped under `passphrase`.
+    /// Open the database at `path` with a passphrase, creating it (with a
+    /// fresh data key in a passphrase slot) if it does not exist yet.
     pub fn open(path: &Path, passphrase: &str, params: kdf::PassphraseParams) -> Result<Self> {
         let conn = Connection::open(path)?;
-        Self::init(conn, passphrase, params)
+        Self::init(conn, Unlock::Passphrase { passphrase, second: None }, params, true)
+    }
+
+    /// Open an existing database with any enrolled unlock method.
+    pub fn open_with(path: &Path, unlock: Unlock<'_>, params: kdf::PassphraseParams) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn, unlock, params, false)
     }
 
     pub fn open_in_memory(passphrase: &str) -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, passphrase, kdf::PassphraseParams::TEST)
+        Self::init(
+            Connection::open_in_memory()?,
+            Unlock::Passphrase { passphrase, second: None },
+            kdf::PassphraseParams::TEST,
+            true,
+        )
     }
 
     pub fn exists(path: &Path) -> bool {
         path.exists()
     }
 
-    fn init(conn: Connection, passphrase: &str, params: kdf::PassphraseParams) -> Result<Self> {
+    /// The unlock methods enrolled in the database at `path`, readable while
+    /// locked. `params` is only used to migrate a v1 database.
+    pub fn slots_at(path: &Path, params: kdf::PassphraseParams) -> Result<Vec<SlotInfo>> {
+        let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        let salt: Option<Vec<u8>> =
-            conn.query_row("SELECT v FROM meta WHERE k='salt'", [], |r| r.get(0)).optional()?;
-        let key = match salt {
-            Some(salt) => {
-                let salt: [u8; 16] = salt.try_into().map_err(|_| StoreError::Corrupt)?;
-                let kek = SymKey::from_bytes(*kdf::passphrase_key(passphrase, &salt, params)?);
-                let wrapped: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='dek'", [], |r| r.get(0))?;
-                let dek = kek.open(b"umbra-dek", &wrapped).map_err(|_| StoreError::WrongPassphrase)?;
-                SymKey::from_bytes(dek.try_into().map_err(|_| StoreError::Corrupt)?)
+        migrate_v1(&conn, params)?;
+        Ok(load_slots(&conn)?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// Seconds until another unlock attempt is allowed (0 = now).
+    pub fn retry_after(path: &Path) -> Result<u64> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(meta_u64(&conn, "not_before")?.saturating_sub(now_secs()))
+    }
+
+    fn init(conn: Connection, unlock: Unlock<'_>, params: kdf::PassphraseParams, create: bool) -> Result<Self> {
+        conn.execute_batch(SCHEMA)?;
+        migrate_v1(&conn, params)?;
+        let slots = load_slots(&conn)?;
+        if slots.is_empty() {
+            let Unlock::Passphrase { passphrase, .. } = unlock else { return Err(StoreError::WrongKey) };
+            if !create {
+                return Err(StoreError::Corrupt);
             }
-            None => {
-                let salt: [u8; 16] = umbra_crypto::random_bytes();
-                let kek = SymKey::from_bytes(*kdf::passphrase_key(passphrase, &salt, params)?);
-                let dek = SymKey::random();
-                conn.execute("INSERT INTO meta (k, v) VALUES ('salt', ?1)", params![salt.to_vec()])?;
-                conn.execute(
-                    "INSERT INTO meta (k, v) VALUES ('dek', ?1)",
-                    params![kek.seal(b"umbra-dek", dek.as_bytes())],
-                )?;
-                dek
+            let p = new_passphrase_params(params, None);
+            let dek = SymKey::random();
+            let wrapped = passphrase_kek(passphrase, &p, None)?.seal(b"umbra-dek", dek.as_bytes());
+            insert_slot(&conn, "Passphrase", &p, &wrapped)?;
+            return Ok(Self { conn: Mutex::new(conn), key: dek });
+        }
+
+        let wait = meta_u64(&conn, "not_before")?.saturating_sub(now_secs());
+        if wait > 0 {
+            return Err(StoreError::Throttled(wait));
+        }
+
+        let mut needs_key = None;
+        let mut found: Option<Vec<u8>> = None;
+        match unlock {
+            Unlock::Passphrase { passphrase, second } => {
+                for (s, wrapped) in slots.iter().filter(|(s, _)| s.params.kind() == SlotKind::Passphrase) {
+                    let kek = match passphrase_kek(passphrase, &s.params, second) {
+                        Ok(k) => k,
+                        Err(StoreError::NeedsHardwareKey(id)) => {
+                            needs_key = Some(id);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let Ok(dek) = kek.open(b"umbra-dek", wrapped) else { continue };
+                    if let SlotParams::Passphrase { m_cost_kib, t_cost, second_factor, .. } = &s.params
+                        && (*m_cost_kib < params.m_cost_kib || *t_cost < params.t_cost)
+                    {
+                        // Defaults were raised since this slot was written: rewrap.
+                        let p = new_passphrase_params(params, *second_factor);
+                        let w = passphrase_kek(passphrase, &p, second)?.seal(b"umbra-dek", &dek);
+                        conn.execute(
+                            "UPDATE key_slots SET params=?1, wrapped=?2 WHERE id=?3",
+                            params![enc(&p)?, w, s.id],
+                        )?;
+                    }
+                    found = Some(dek);
+                    break;
+                }
             }
+            Unlock::Secret { slot, secret } => {
+                if let Some((_, wrapped)) = slots.iter().find(|(s, w)| s.id == slot && !w.is_empty()) {
+                    found = secret_kek(secret).open(b"umbra-dek", wrapped).ok();
+                }
+            }
+        }
+
+        let Some(dek) = found else {
+            if let Some(id) = needs_key {
+                // Nothing was tested yet, so this does not count as a failed attempt.
+                return Err(StoreError::NeedsHardwareKey(id));
+            }
+            let fails = meta_u64(&conn, "fails")? + 1;
+            set_meta_u64(&conn, "fails", fails)?;
+            if fails > FREE_ATTEMPTS {
+                let backoff = (1u64 << (fails - FREE_ATTEMPTS).min(16)).min(MAX_BACKOFF_SECS);
+                set_meta_u64(&conn, "not_before", now_secs() + backoff)?;
+            }
+            return Err(StoreError::WrongKey);
         };
+        if meta_u64(&conn, "fails")? != 0 {
+            set_meta_u64(&conn, "fails", 0)?;
+            set_meta_u64(&conn, "not_before", 0)?;
+        }
+        let key = SymKey::from_bytes(dek.try_into().map_err(|_| StoreError::Corrupt)?);
         Ok(Self { conn: Mutex::new(conn), key })
+    }
+
+    // ---- unlock methods ---------------------------------------------------
+
+    pub fn slots(&self) -> Result<Vec<SlotInfo>> {
+        Ok(load_slots(&self.conn.lock())?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// The hardware-key slot that must accompany the passphrase, if any.
+    pub fn required_key(&self) -> Result<Option<i64>> {
+        Ok(self.slots()?.iter().find_map(|s| match &s.params {
+            SlotParams::Passphrase { second_factor, .. } => *second_factor,
+            _ => None,
+        }))
+    }
+
+    /// Does `passphrase` (plus the hardware-key secret when one is required)
+    /// open the passphrase slot? Used before re-wrapping under it.
+    pub fn verify_passphrase(&self, passphrase: &str, second: Option<&[u8; 32]>) -> Result<bool> {
+        for (s, wrapped) in load_slots(&self.conn.lock())? {
+            if s.params.kind() != SlotKind::Passphrase {
+                continue;
+            }
+            if passphrase_kek(passphrase, &s.params, second)?.open(b"umbra-dek", &wrapped).is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Enroll another unlock method whose provider released `secret`.
+    pub fn add_slot(&self, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
+        if params.kind() == SlotKind::Passphrase {
+            return Err(StoreError::Policy("use change_passphrase for the passphrase".into()));
+        }
+        if self.required_key()?.is_some() {
+            return Err(StoreError::Policy(
+                "a hardware key is required for every unlock, so other methods are disabled".into(),
+            ));
+        }
+        let wrapped = secret_kek(secret).seal(b"umbra-dek", self.key.as_bytes());
+        insert_slot(&self.conn.lock(), label, &params, &wrapped)
+    }
+
+    pub fn remove_slot(&self, id: i64) -> Result<()> {
+        let slots = self.slots()?;
+        let Some(s) = slots.iter().find(|s| s.id == id) else { return Ok(()) };
+        if s.params.kind() == SlotKind::Passphrase {
+            return Err(StoreError::Policy("the passphrase cannot be removed".into()));
+        }
+        if self.required_key()? == Some(id) {
+            return Err(StoreError::Policy("this key is required for every unlock; switch the policy first".into()));
+        }
+        self.conn.lock().execute("DELETE FROM key_slots WHERE id=?1", params![id])?;
+        Ok(())
     }
 
     /// Re-wrap the data key under a new passphrase.
     pub fn change_passphrase(&self, new: &str, params: kdf::PassphraseParams) -> Result<()> {
-        let salt: [u8; 16] = umbra_crypto::random_bytes();
-        let kek = SymKey::from_bytes(*kdf::passphrase_key(new, &salt, params)?);
+        self.change_passphrase_with(new, params, None)
+    }
+
+    /// As [`Self::change_passphrase`]; `second` must be the hardware-key
+    /// secret when a key is required.
+    pub fn change_passphrase_with(
+        &self,
+        new: &str,
+        params: kdf::PassphraseParams,
+        second: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        let p = new_passphrase_params(params, self.required_key()?);
+        let wrapped = passphrase_kek(new, &p, second)?.seal(b"umbra-dek", self.key.as_bytes());
         let c = self.conn.lock();
         let tx = c.unchecked_transaction()?;
-        tx.execute("UPDATE meta SET v=?1 WHERE k='salt'", params![salt.to_vec()])?;
-        tx.execute("UPDATE meta SET v=?1 WHERE k='dek'", params![kek.seal(b"umbra-dek", self.key.as_bytes())])?;
+        delete_passphrase_slots(&tx)?;
+        insert_slot(&tx, "Passphrase", &p, &wrapped)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Require hardware key `slot` together with the passphrase for every
+    /// unlock. Removes every other method, and the key alone stops working.
+    pub fn require_key(
+        &self,
+        passphrase: &str,
+        params: kdf::PassphraseParams,
+        slot: i64,
+        secret: &[u8; 32],
+    ) -> Result<()> {
+        let c = self.conn.lock();
+        let slots = load_slots(&c)?;
+        let Some((_, wrapped)) = slots.iter().find(|(s, _)| s.id == slot && s.params.kind() == SlotKind::Fido2) else {
+            return Err(StoreError::Policy("not a hardware key".into()));
+        };
+        // Prove the secret really belongs to this slot before depending on it.
+        if wrapped.is_empty() || secret_kek(secret).open(b"umbra-dek", wrapped).is_err() {
+            return Err(StoreError::WrongKey);
+        }
+        let p = new_passphrase_params(params, Some(slot));
+        let w = passphrase_kek(passphrase, &p, Some(secret))?.seal(b"umbra-dek", self.key.as_bytes());
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM key_slots WHERE id<>?1", params![slot])?;
+        tx.execute("UPDATE key_slots SET wrapped=x'' WHERE id=?1", params![slot])?;
+        insert_slot(&tx, "Passphrase", &p, &w)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Back to "any method unlocks". With `secret`, the hardware key stays
+    /// enrolled as a standalone method; without it, the key is removed.
+    pub fn relax_key(&self, passphrase: &str, params: kdf::PassphraseParams, secret: Option<&[u8; 32]>) -> Result<()> {
+        let Some(slot) = self.required_key()? else { return Ok(()) };
+        let p = new_passphrase_params(params, None);
+        let w = passphrase_kek(passphrase, &p, None)?.seal(b"umbra-dek", self.key.as_bytes());
+        let c = self.conn.lock();
+        let tx = c.unchecked_transaction()?;
+        delete_passphrase_slots(&tx)?;
+        match secret {
+            Some(s) => {
+                tx.execute(
+                    "UPDATE key_slots SET wrapped=?1 WHERE id=?2",
+                    params![secret_kek(s).seal(b"umbra-dek", self.key.as_bytes()), slot],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM key_slots WHERE id=?1", params![slot])?;
+            }
+        }
+        insert_slot(&tx, "Passphrase", &p, &w)?;
         tx.commit()?;
         Ok(())
     }
@@ -355,7 +723,7 @@ mod tests {
             let s = Store::open(&p, "correct horse", PassphraseParams::TEST).unwrap();
             s.put("greeting", &"hello".to_string()).unwrap();
         }
-        assert!(matches!(Store::open(&p, "wrong", PassphraseParams::TEST), Err(StoreError::WrongPassphrase)));
+        assert!(matches!(Store::open(&p, "wrong", PassphraseParams::TEST), Err(StoreError::WrongKey)));
         let s = Store::open(&p, "correct horse", PassphraseParams::TEST).unwrap();
         assert_eq!(s.get::<String>("greeting").unwrap().unwrap(), "hello");
         s.change_passphrase("new pass", PassphraseParams::TEST).unwrap();
@@ -365,6 +733,93 @@ mod tests {
         // plaintext never hits the disk
         let raw = std::fs::read(&p).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"hello"));
+    }
+
+    #[test]
+    fn slots_unlock_and_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.db");
+        let t = PassphraseParams::TEST;
+        let dev = [7u8; 32];
+        let fido = [9u8; 32];
+        let (dev_id, fido_id);
+        {
+            let s = Store::open(&p, "pass-one", t).unwrap();
+            s.put("x", &1u32).unwrap();
+            dev_id = s.add_slot("This device", SlotParams::Device { account: "a".into() }, &dev).unwrap();
+            fido_id = s
+                .add_slot("Key", SlotParams::Fido2 { credential_id: vec![1], salt: [2; 32], rp_id: "umbra".into() }, &fido)
+                .unwrap();
+            assert!(s.remove_slot(1).is_err(), "passphrase slot must stay");
+        }
+        assert_eq!(Store::slots_at(&p, t).unwrap().len(), 3);
+        // every slot opens the same data
+        for (slot, secret) in [(dev_id, &dev), (fido_id, &fido)] {
+            let s = Store::open_with(&p, Unlock::Secret { slot, secret }, t).unwrap();
+            assert_eq!(s.get::<u32>("x").unwrap(), Some(1));
+        }
+        assert!(matches!(Store::open_with(&p, Unlock::Secret { slot: dev_id, secret: &fido }, t), Err(StoreError::WrongKey)));
+
+        // require the hardware key: other methods vanish, neither factor works alone
+        let s = Store::open(&p, "pass-one", t).unwrap();
+        assert!(matches!(s.require_key("pass-one", t, fido_id, &dev), Err(StoreError::WrongKey)));
+        s.require_key("pass-one", t, fido_id, &fido).unwrap();
+        assert!(s.add_slot("d", SlotParams::Device { account: "b".into() }, &dev).is_err());
+        drop(s);
+        assert!(matches!(Store::open(&p, "pass-one", t), Err(StoreError::NeedsHardwareKey(id)) if id == fido_id));
+        assert!(matches!(Store::open_with(&p, Unlock::Secret { slot: fido_id, secret: &fido }, t), Err(StoreError::WrongKey)));
+        assert!(matches!(Store::open_with(&p, Unlock::Secret { slot: dev_id, secret: &dev }, t), Err(StoreError::WrongKey)));
+        let both = Unlock::Passphrase { passphrase: "pass-one", second: Some(&fido) };
+        let s = Store::open_with(&p, both, t).unwrap();
+        assert_eq!(s.get::<u32>("x").unwrap(), Some(1));
+        s.change_passphrase_with("pass-two", t, Some(&fido)).unwrap();
+        s.relax_key("pass-two", t, Some(&fido)).unwrap();
+        drop(s);
+        assert!(Store::open(&p, "pass-two", t).is_ok());
+        assert!(Store::open_with(&p, Unlock::Secret { slot: fido_id, secret: &fido }, t).is_ok());
+    }
+
+    #[test]
+    fn v1_database_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.db");
+        let t = PassphraseParams::TEST;
+        let dek = SymKey::random();
+        {
+            // Lay the file out the way v1 did: salt + wrapped key in `meta`.
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let salt: [u8; 16] = umbra_crypto::random_bytes();
+            let kek = SymKey::from_bytes(*kdf::passphrase_key("old", &salt, t).unwrap());
+            conn.execute("INSERT INTO meta (k, v) VALUES ('salt', ?1)", params![salt.to_vec()]).unwrap();
+            conn.execute("INSERT INTO meta (k, v) VALUES ('dek', ?1)", params![kek.seal(b"umbra-dek", dek.as_bytes())])
+                .unwrap();
+            let sealed = dek.seal(&aad("kv", b"k"), &postcard::to_stdvec(&5u32).unwrap());
+            conn.execute("INSERT INTO kv (k, v) VALUES ('k', ?1)", params![sealed]).unwrap();
+        }
+        let s = Store::open(&p, "old", t).unwrap();
+        assert_eq!(s.get::<u32>("k").unwrap(), Some(5));
+        assert_eq!(s.slots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_attempts_are_throttled_and_weak_params_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.db");
+        let t = PassphraseParams::TEST;
+        drop(Store::open(&p, "right", t).unwrap());
+        // stronger defaults: the slot is rewrapped on the next good unlock
+        let strong = PassphraseParams { m_cost_kib: 2048, t_cost: 2, p_cost: 1 };
+        let s = Store::open(&p, "right", strong).unwrap();
+        assert!(matches!(&s.slots().unwrap()[0].params, SlotParams::Passphrase { m_cost_kib: 2048, t_cost: 2, .. }));
+        drop(s);
+        for _ in 0..FREE_ATTEMPTS {
+            assert!(matches!(Store::open(&p, "wrong", t), Err(StoreError::WrongKey)));
+        }
+        assert_eq!(Store::retry_after(&p).unwrap(), 0);
+        assert!(matches!(Store::open(&p, "wrong", t), Err(StoreError::WrongKey)));
+        assert!(Store::retry_after(&p).unwrap() > 0);
+        assert!(matches!(Store::open(&p, "right", t), Err(StoreError::Throttled(_))));
     }
 
     #[test]

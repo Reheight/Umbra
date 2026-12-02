@@ -8,3 +8,5 @@ apps/desktop/.svelte-kit/
 *.log
 .env
 .env.*
+*.db-shm
+*.db-wal
