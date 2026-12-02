@@ -15,6 +15,7 @@ pub mod media;
 
 use std::{
     collections::HashSet,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -27,7 +28,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, State,
+        ConnectInfo, DefaultBodyLimit, Path, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -37,7 +38,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use umbra_proto::{
     MailboxId, pow,
     relay_api::{
@@ -60,6 +61,8 @@ pub struct RelayConfig {
     pub turn: Option<media::TurnConfig>,
     /// Forward media for large calls.
     pub sfu: Option<media::SfuConfig>,
+    /// Total blob storage; the oldest blobs are dropped to make room. 0 = no cap.
+    pub max_total_bytes: u64,
 }
 
 impl Default for RelayConfig {
@@ -75,8 +78,30 @@ impl Default for RelayConfig {
             policy_url: String::new(),
             turn: None,
             sfu: None,
+            max_total_bytes: 0,
         }
     }
+}
+
+/// A snapshot of what the relay is doing, for an operator's dashboard.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayStats {
+    pub blobs: u64,
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub ws_clients: u64,
+    pub posts: u64,
+    pub fetches: u64,
+    pub rejected_pow: u64,
+    pub takedowns: u64,
+    pub expired: u64,
+    pub evicted: u64,
+    pub turn_credentials: u64,
+    pub sfu_joins: u64,
+    pub sfu_clients: u64,
+    pub turn_port: Option<u16>,
+    pub sfu_addr: Option<String>,
 }
 
 #[derive(Default)]
@@ -89,6 +114,7 @@ struct Metrics {
     expired: AtomicU64,
     turn_creds: AtomicU64,
     sfu_joins: AtomicU64,
+    evicted: AtomicU64,
 }
 
 pub struct Relay {
@@ -98,6 +124,10 @@ pub struct Relay {
     metrics: Metrics,
     turn: OnceLock<media::Turn>,
     sfu: OnceLock<media::Sfu>,
+    /// Bytes of blob data stored (kept in step with the table).
+    bytes: AtomicU64,
+    /// Flipped once to end WebSocket sessions, so a graceful stop can finish.
+    stop: watch::Sender<bool>,
 }
 
 pub type Shared = Arc<Relay>;
@@ -118,7 +148,64 @@ impl Relay {
              CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);",
         )?;
         let (tx, _) = broadcast::channel(4096);
-        Ok(Arc::new(Self { cfg, db: Mutex::new(conn), tx, metrics: Metrics::default(), turn: OnceLock::new(), sfu: OnceLock::new() }))
+        let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(blob)), 0) FROM blobs", [], |r| r.get(0))?;
+        let (stop, _) = watch::channel(false);
+        Ok(Arc::new(Self {
+            cfg,
+            db: Mutex::new(conn),
+            tx,
+            metrics: Metrics::default(),
+            turn: OnceLock::new(),
+            sfu: OnceLock::new(),
+            bytes: AtomicU64::new(bytes as u64),
+            stop,
+        }))
+    }
+
+    pub fn config(&self) -> &RelayConfig {
+        &self.cfg
+    }
+
+    /// End live connections and stop the TURN server. The forwarder thread
+    /// ends when the relay is dropped.
+    pub async fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        if let Some(t) = self.turn.get() {
+            t.close().await;
+        }
+    }
+
+    /// Resolves once `shutdown` was called.
+    pub async fn stopped(&self) {
+        let mut rx = self.stop.subscribe();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    fn recount(&self, db: &Connection) {
+        let n: i64 = db.query_row("SELECT COALESCE(SUM(length(blob)), 0) FROM blobs", [], |r| r.get(0)).unwrap_or(0);
+        self.bytes.store(n as u64, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> RelayStats {
+        let m = &self.metrics;
+        let blobs: i64 = self.db.lock().query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0)).unwrap_or(0);
+        RelayStats {
+            blobs: blobs as u64,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            max_bytes: self.cfg.max_total_bytes,
+            ws_clients: m.ws_clients.load(Ordering::Relaxed),
+            posts: m.posts.load(Ordering::Relaxed),
+            fetches: m.fetches.load(Ordering::Relaxed),
+            rejected_pow: m.rejected_pow.load(Ordering::Relaxed),
+            takedowns: m.takedowns.load(Ordering::Relaxed),
+            expired: m.expired.load(Ordering::Relaxed),
+            evicted: m.evicted.load(Ordering::Relaxed),
+            turn_credentials: m.turn_creds.load(Ordering::Relaxed),
+            sfu_joins: m.sfu_joins.load(Ordering::Relaxed),
+            sfu_clients: self.sfu.get().map_or(0, |s| s.clients() as u64),
+            turn_port: self.turn_port(),
+            sfu_addr: self.sfu_addr().map(|a| a.to_string()),
+        }
     }
 
     /// Start the TURN server and the forwarder if they are configured. Until
@@ -162,17 +249,36 @@ impl Relay {
         if let Ok(seq) = db.query_row("SELECT seq FROM blobs WHERE env_id=?1", params![env_id.to_vec()], |r| r.get::<_, i64>(0)) {
             return Ok((seq as u64, false));
         }
+        let cap = self.cfg.max_total_bytes;
+        if cap > 0 && blob.len() as u64 > cap {
+            anyhow::bail!("blob larger than the storage cap");
+        }
+        // Make room under the storage cap: the oldest blobs go first.
+        if cap > 0 && self.bytes.load(Ordering::Relaxed) + blob.len() as u64 > cap {
+            while self.bytes.load(Ordering::Relaxed) + blob.len() as u64 > cap {
+                let n = db.execute("DELETE FROM blobs WHERE seq IN (SELECT seq FROM blobs ORDER BY seq LIMIT 64)", [])?;
+                self.metrics.evicted.fetch_add(n as u64, Ordering::Relaxed);
+                self.recount(&db);
+                if n == 0 {
+                    break;
+                }
+            }
+        }
         db.execute(
             "INSERT INTO blobs (mailbox, env_id, ts, blob) VALUES (?1, ?2, ?3, ?4)",
             params![mailbox.to_vec(), env_id.to_vec(), Self::now(), &blob],
         )?;
         let seq = db.last_insert_rowid() as u64;
+        self.bytes.fetch_add(blob.len() as u64, Ordering::Relaxed);
         // Enforce per-mailbox quota by evicting oldest
-        db.execute(
+        let n = db.execute(
             "DELETE FROM blobs WHERE mailbox=?1 AND seq NOT IN
                (SELECT seq FROM blobs WHERE mailbox=?1 ORDER BY seq DESC LIMIT ?2)",
             params![mailbox.to_vec(), self.cfg.max_per_mailbox as i64],
         )?;
+        if n > 0 {
+            self.recount(&db);
+        }
         drop(db);
         let _ = self.tx.send(Arc::new(StoredBlob { mailbox, seq, blob }));
         Ok((seq, true))
@@ -208,13 +314,22 @@ impl Relay {
     }
 
     pub fn takedown(&self, env_id: &[u8; 32]) -> anyhow::Result<bool> {
-        let n = self.db.lock().execute("DELETE FROM blobs WHERE env_id=?1", params![env_id.to_vec()])?;
+        let db = self.db.lock();
+        let n = db.execute("DELETE FROM blobs WHERE env_id=?1", params![env_id.to_vec()])?;
+        if n > 0 {
+            self.metrics.takedowns.fetch_add(1, Ordering::Relaxed);
+            self.recount(&db);
+        }
         Ok(n > 0)
     }
 
     pub fn gc(&self) -> anyhow::Result<usize> {
         let cutoff = Self::now() - self.cfg.ttl_secs as i64;
-        let n = self.db.lock().execute("DELETE FROM blobs WHERE ts < ?1", params![cutoff])?;
+        let db = self.db.lock();
+        let n = db.execute("DELETE FROM blobs WHERE ts < ?1", params![cutoff])?;
+        if n > 0 {
+            self.recount(&db);
+        }
         self.metrics.expired.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -224,6 +339,7 @@ pub fn router(relay: Shared) -> Router {
     let max = relay.cfg.max_blob;
     Router::new()
         .route("/v1/info", get(info))
+        .route("/v1/ip", get(caller_ip))
         .route("/v1/mbox/{mailbox}", post(post_blob))
         .route("/v1/fetch", post(fetch))
         .route("/v1/ws", get(ws))
@@ -235,8 +351,17 @@ pub fn router(relay: Shared) -> Router {
         .with_state(relay)
 }
 
-/// Spawn periodic TTL garbage collection.
-pub fn spawn_gc(relay: Shared) {
+/// Serve the relay on `listener` until `Relay::shutdown` is called. Records
+/// callers' addresses for `/v1/ip` (never stored).
+pub async fn serve(listener: tokio::net::TcpListener, relay: Shared) -> std::io::Result<()> {
+    let r2 = relay.clone();
+    axum::serve(listener, router(relay).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move { r2.stopped().await })
+        .await
+}
+
+/// Spawn periodic TTL garbage collection. Abort the handle to stop it.
+pub fn spawn_gc(relay: Shared) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -247,7 +372,7 @@ pub fn spawn_gc(relay: Shared) {
                 _ => {}
             }
         }
-    });
+    })
 }
 
 fn parse32(s: &str) -> Option<[u8; 32]> {
@@ -269,6 +394,16 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
         turn: r.turn.get().is_some(),
         sfu: r.sfu.get().is_some(),
     })
+}
+
+/// The caller's address as this relay sees it, so someone setting up a relay
+/// at home can learn their public IP. Needs the server to be started with
+/// `into_make_service_with_connect_info::<SocketAddr>()`.
+async fn caller_ip(req: Request) -> Response {
+    match req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        Some(ConnectInfo(addr)) => axum::Json(serde_json::json!({ "ip": addr.ip().to_canonical().to_string() })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
@@ -386,7 +521,6 @@ async fn takedown(State(r): State<Shared>, Path(id): Path<String>, headers: Head
     let Some(env_id) = parse32(&id) else { return StatusCode::BAD_REQUEST.into_response() };
     match r.takedown(&env_id) {
         Ok(true) => {
-            r.metrics.takedowns.fetch_add(1, Ordering::Relaxed);
             tracing::info!(env_id = %id, "takedown");
             StatusCode::NO_CONTENT.into_response()
         }
@@ -424,9 +558,14 @@ async fn ws_session(r: Shared, sock: WebSocket) {
     r.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = sock.split();
     let mut rx = r.tx.subscribe();
+    let mut stop = r.stop.subscribe();
     let mut subs: HashSet<MailboxId> = HashSet::new();
     loop {
+        if *stop.borrow() {
+            break;
+        }
         tokio::select! {
+            _ = stop.changed() => break,
             msg = stream.next() => {
                 let Some(Ok(msg)) = msg else { break };
                 let Message::Binary(b) = msg else {

@@ -3,7 +3,9 @@
 
 mod auth;
 mod devices;
+mod relay_host;
 mod system;
+mod tray;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -349,9 +351,22 @@ pub fn run() {
                 Some(d) => PathBuf::from(d),
                 None => app.path().app_data_dir()?.join("profile"),
             };
+            // The bundled relay keeps its own plain config and database next to the profile.
+            app.manage(relay_host::HostState(relay_host::RelayHost::new(data_dir.join("relay"))));
             app.manage(AppState { core: RwLock::new(None), data_dir, activity: Default::default() });
             system::spawn_watchdog(app.handle().clone());
+            tray::setup(app.handle())?;
+            relay_host::autostart(app.handle());
             Ok(())
+        })
+        .on_window_event(|w, ev| {
+            // With a relay running in the background, closing hides to the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = ev
+                && tray::HIDE_ON_CLOSE.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = w.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             profile_exists,
@@ -405,6 +420,13 @@ pub fn run() {
             system::notify,
             system::set_badge,
             system::open_url,
+            relay_host::relay_status,
+            relay_host::relay_save,
+            relay_host::relay_start,
+            relay_host::relay_stop,
+            relay_host::relay_detect,
+            relay_host::relay_check,
+            relay_host::relay_takedown,
             call_servers,
             sfu_join,
             sfu_labels,

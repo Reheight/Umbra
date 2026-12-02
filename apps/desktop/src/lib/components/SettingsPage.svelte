@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import Toggle from './Toggle.svelte';
+	import RelaySettings from './RelaySettings.svelte';
 	import type { Profile, Settings } from '#lib/types.ts';
 	import { copy } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
@@ -15,7 +16,7 @@
 
 	let { onclose }: { onclose: () => void } = $props();
 
-	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys' | 'advanced';
+	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys' | 'advanced' | 'relay';
 	let tab = $state<Tab>('identity');
 	// label, icon, one-line description shown in the page header
 	const TABS: Record<Tab, [string, string, string]> = {
@@ -28,11 +29,13 @@
 		backup: ['Backup', 'download', 'An encrypted copy of this device'],
 		about: ['Cryptography', 'shieldcheck', 'What protects your messages'],
 		keys: ['Keyboard shortcuts', 'key', 'Get around without the mouse'],
+		relay: ['Relay', 'server', 'Host a relay from this computer'],
 		advanced: ['Advanced', 'settings', 'Developer mode and members you blocked']
 	};
 	const GROUPS: [string, Tab[]][] = [
 		['You', ['identity', 'look', 'notify']],
 		['Privacy and safety', ['network', 'security', 'devices', 'backup']],
+		['Hosting', ['relay']],
 		['Reference', ['about', 'keys', 'advanced']]
 	];
 	const SHORTCUTS: [string[], string][] = [
@@ -208,6 +211,8 @@
 					<DevicesSettings />
 				{:else if tab === 'backup'}
 					<BackupSettings />
+				{:else if tab === 'relay'}
+					<RelaySettings />
 				{:else if tab === 'advanced' && p}
 					<div class="flex flex-col gap-4 text-sm">
 						<div class="flex items-center gap-4 rounded-xl border border-line p-4">

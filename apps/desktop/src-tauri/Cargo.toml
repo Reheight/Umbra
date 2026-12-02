@@ -18,7 +18,7 @@ umbra-crypto.workspace = true
 umbra-ledger.workspace = true
 umbra-auth.workspace = true
 zeroize.workspace = true
-tauri = { version = "2.13.0", features = [] }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 tokio.workspace = true
 serde.workspace = true
@@ -26,3 +26,6 @@ serde_json.workspace = true
 base64.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+igd-next = { version = "0.18.0", features = ["aio_tokio"] }
+umbra-relay = { version = "0.2.0", path = "../../../crates/umbra-relay" }
+umbra-net = { version = "0.2.0", path = "../../../crates/umbra-net" }

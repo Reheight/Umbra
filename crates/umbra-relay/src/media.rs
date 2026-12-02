@@ -211,6 +211,11 @@ impl Turn {
         self.port
     }
 
+    /// Stop serving and release the UDP socket.
+    pub async fn close(&self) {
+        let _ = self._server.close().await;
+    }
+
     pub fn credentials(&self) -> anyhow::Result<TurnCreds> {
         let (username, credential) = generate_long_term_credentials(&self.secret, TURN_TTL).map_err(|e| anyhow::anyhow!("turn: {e}"))?;
         Ok(TurnCreds { username, credential, ttl_secs: TURN_TTL.as_secs(), port: self.port })

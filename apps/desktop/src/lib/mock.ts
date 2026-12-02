@@ -197,6 +197,73 @@ function view(c: Conv, me: string): Community {
 	};
 }
 
+// ---- the bundled relay, simulated -------------------------------------------
+const relayHost = {
+	running: false,
+	started: null as number | null,
+	publicIp: null as string | null,
+	log: [] as { ts: number; level: 'info' | 'error'; text: string }[],
+	config: {
+		autostart: false,
+		scope: 'computer' as 'computer' | 'lan' | 'internet',
+		port: 7700,
+		name: 'umbra-relay',
+		ttlDays: 14,
+		maxMb: 2048,
+		powBits: 14,
+		policyUrl: '',
+		turn: false,
+		turnPort: 3478,
+		turnMinPort: 49160,
+		turnMaxPort: 49200,
+		sfu: false,
+		sfuPort: 7701,
+		publicHost: '',
+		upnp: false,
+		keepRunning: true
+	}
+};
+function relayLog(level: 'info' | 'error', text: string) {
+	relayHost.log = [...relayHost.log.slice(-199), { ts: Date.now(), level, text }];
+}
+function relayStatus() {
+	const c = relayHost.config;
+	const ip = c.scope === 'computer' ? '127.0.0.1' : c.scope === 'lan' ? '192.168.1.20' : c.publicHost || relayHost.publicIp;
+	const up = relayHost.started ? (Date.now() - relayHost.started) / 1000 : 0;
+	return {
+		running: relayHost.running,
+		busy: false,
+		config: { ...c },
+		error: null,
+		started: relayHost.started,
+		url: ip ? `http://${ip}:${c.port}` : null,
+		localUrl: `http://127.0.0.1:${c.port}`,
+		lanIp: '192.168.1.20',
+		publicIp: relayHost.publicIp,
+		upnp: relayHost.running && c.scope === 'internet' && c.upnp ? `Mapped TCP ${c.port}` : null,
+		stats: relayHost.running
+			? {
+					blobs: Math.floor(120 + up * 3),
+					bytes: Math.floor((120 + up * 3) * 6100),
+					maxBytes: c.maxMb * 1024 * 1024,
+					wsClients: 3,
+					posts: Math.floor(up * 3),
+					fetches: Math.floor(up * 5),
+					rejectedPow: 0,
+					takedowns: 0,
+					expired: 0,
+					evicted: 0,
+					turnCredentials: c.turn ? 2 : 0,
+					sfuJoins: 0,
+					sfuClients: 0,
+					turnPort: c.turn ? c.turnPort : null,
+					sfuAddr: c.sfu ? `${ip}:${c.sfuPort}` : null
+				}
+			: null,
+		log: relayHost.log
+	};
+}
+
 export function mockBackend(): Backend {
 	let listener: ((e: CoreEvent[]) => void) | null = null;
 	const emit = (...e: CoreEvent[]) => setTimeout(() => listener?.(e), 0);
@@ -661,6 +728,35 @@ export function mockBackend(): Backend {
 			emit({ type: 'devicesChanged' }, { type: 'linkEnded', reason: 'linked' });
 		},
 		mark_read: () => undefined,
+		relay_status: () => relayStatus(),
+		relay_save: (a) => {
+			relayHost.config = { ...(a.config as typeof relayHost.config) };
+			relayLog('info', 'Settings saved');
+			return relayStatus();
+		},
+		relay_start: () => {
+			relayHost.running = true;
+			relayHost.started = Date.now();
+			relayLog('info', `Started on ${relayHost.config.scope === 'computer' ? '127.0.0.1' : '0.0.0.0'}:${relayHost.config.port}`);
+			return relayStatus();
+		},
+		relay_stop: () => {
+			relayHost.running = false;
+			relayHost.started = null;
+			relayLog('info', 'Stopped');
+			return relayStatus();
+		},
+		relay_detect: () => {
+			relayHost.publicIp = '203.0.113.7';
+			relayLog('info', 'Public address is 203.0.113.7');
+			return relayHost.publicIp;
+		},
+		relay_check: () => {
+			const s = relayStatus();
+			if (!s.url) throw new Error('no address to check yet');
+			return s.url;
+		},
+		relay_takedown: () => false,
 		open_url: (a) => {
 			window.open(String(a.url), '_blank', 'noopener');
 		},

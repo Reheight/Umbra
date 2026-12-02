@@ -523,3 +523,61 @@ export function requiredPerm(a: ActionInput): number {
 			return P.MANAGE_CHANNELS;
 	}
 }
+
+// ---- bundled relay (Settings → Relay) ----------------------------------------
+
+export type RelayScope = 'computer' | 'lan' | 'internet';
+
+export interface RelayHostConfig {
+	autostart: boolean;
+	scope: RelayScope;
+	port: number;
+	name: string;
+	ttlDays: number;
+	/** Storage cap in MB; 0 = none. */
+	maxMb: number;
+	powBits: number;
+	policyUrl: string;
+	turn: boolean;
+	turnPort: number;
+	turnMinPort: number;
+	turnMaxPort: number;
+	sfu: boolean;
+	sfuPort: number;
+	publicHost: string;
+	upnp: boolean;
+	keepRunning: boolean;
+}
+
+export interface RelayStats {
+	blobs: number;
+	bytes: number;
+	maxBytes: number;
+	wsClients: number;
+	posts: number;
+	fetches: number;
+	rejectedPow: number;
+	takedowns: number;
+	expired: number;
+	evicted: number;
+	turnCredentials: number;
+	sfuJoins: number;
+	sfuClients: number;
+	turnPort: number | null;
+	sfuAddr: string | null;
+}
+
+export interface RelayHostStatus {
+	running: boolean;
+	busy: boolean;
+	config: RelayHostConfig;
+	error: string | null;
+	started: number | null;
+	url: string | null;
+	localUrl: string;
+	lanIp: string | null;
+	publicIp: string | null;
+	upnp: string | null;
+	stats: RelayStats | null;
+	log: { ts: number; level: 'info' | 'error'; text: string }[];
+}

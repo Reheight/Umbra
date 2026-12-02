@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 use umbra_relay::{
     Relay, RelayConfig,
     media::{SfuConfig, TurnConfig},
-    router, spawn_gc,
+    serve, spawn_gc,
 };
 
 /// Umbra relay: stores opaque ciphertext under rotating mailbox IDs.
@@ -54,6 +54,9 @@ struct Args {
     /// Last UDP port TURN may relay from.
     #[arg(long, env = "UMBRA_RELAY_TURN_MAX_PORT", default_value_t = 49999)]
     turn_max_port: u16,
+    /// Storage cap in megabytes; the oldest blobs are dropped to make room. 0 = none.
+    #[arg(long, env = "UMBRA_RELAY_MAX_MB", default_value_t = 0)]
+    max_mb: u64,
 }
 
 #[tokio::main]
@@ -78,15 +81,18 @@ async fn main() -> anyhow::Result<()> {
         policy_url: a.policy_url,
         turn,
         sfu,
+        max_total_bytes: a.max_mb * 1024 * 1024,
         ..Default::default()
     })?;
     relay.start_media().await?;
     spawn_gc(relay.clone());
     let listener = tokio::net::TcpListener::bind(&a.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, "umbra relay listening");
-    axum::serve(listener, router(relay)).with_graceful_shutdown(async {
+    let r2 = relay.clone();
+    tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+        r2.shutdown().await;
+    });
+    serve(listener, relay).await?;
     Ok(())
 }
