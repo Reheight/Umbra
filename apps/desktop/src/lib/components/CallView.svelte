@@ -3,6 +3,7 @@
 	import { app } from '#lib/state.svelte.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import Modal from './Modal.svelte';
 
 	function media(node: HTMLMediaElement, src: MediaStream | null) {
 		node.srcObject = src;
@@ -24,6 +25,34 @@
 	const cols = $derived(tiles <= 1 ? 1 : tiles <= 4 ? 2 : 3);
 	const localVideo = $derived(call.screen ? call.screenStream : call.video ? call.local : null);
 </script>
+
+{#if call.permRequest}
+	{@const kinds = call.permRequest.kinds}
+	{@const what = kinds.length === 2 ? 'microphone and camera' : kinds[0] === 'mic' ? 'microphone' : 'camera'}
+	<Modal title="Allow Umbra to use your {what}?" onclose={() => call.answerPermission(false)}>
+		<div class="flex flex-col gap-3 text-sm" data-testid="media-permission">
+			{#each kinds as k (k)}
+				<div class="flex items-start gap-3 rounded-lg bg-bg-0 p-3">
+					<Icon name={k === 'mic' ? 'mic' : 'video'} size={18} class="mt-0.5 text-accent" />
+					<div>
+						<div class="font-semibold">{k === 'mic' ? 'Microphone' : 'Camera'}</div>
+						<div class="text-muted">
+							{k === 'mic' ? 'Used only while you are in a voice channel. Mute stops sending your voice.' : 'Used only while your camera is switched on in a call.'}
+						</div>
+					</div>
+				</div>
+			{/each}
+			<p class="text-muted">
+				Audio and video are encrypted on this device before they are sent, so only people in the call can hear or see you. Nothing is recorded. You can withdraw this in Settings → Privacy & network.
+			</p>
+			<p class="text-xs text-faint">Your system may show its own prompt the first time as well.</p>
+		</div>
+		{#snippet footer()}
+			<button class="btn" onclick={() => call.answerPermission(false)}>Not now</button>
+			<button class="btn btn-primary" onclick={() => call.answerPermission(true)}>Allow</button>
+		{/snippet}
+	</Modal>
+{/if}
 
 <!-- Remote audio always plays while in a call, expanded or not. -->
 {#each call.peers as p (p.id)}

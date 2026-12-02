@@ -6,6 +6,7 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import SignInSettings from './SignInSettings.svelte';
+	import { call, type MediaKind } from '#lib/call.svelte.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -85,6 +86,20 @@
 					</span>
 				</label>
 			{:else if tab === 'network'}
+				<div class="label">Microphone and camera</div>
+				<div class="mb-4 flex flex-col gap-2">
+					{#each [['mic', 'Microphone', 'mic', 'Voice channels'], ['cam', 'Camera', 'video', 'Video in calls']] as [k, title, icon, use] (k)}
+						{@const on = call.consent[k as MediaKind]}
+						<div class="flex items-center gap-3 rounded-lg bg-bg-0 p-3 text-sm">
+							<Icon name={icon} size={17} class={on ? 'text-secure' : 'text-faint'} />
+							<div class="min-w-0 flex-1">
+								<div class="font-semibold">{title}</div>
+								<div class="text-xs text-faint">{use} · {on ? 'Allowed' : 'Umbra will ask before using it'}</div>
+							</div>
+							<button class="btn btn-ghost {on ? 'text-danger' : ''}" onclick={() => call.setConsent(k as MediaKind, !on)}>{on ? 'Withdraw' : 'Allow'}</button>
+						</div>
+					{/each}
+				</div>
 				<span class="label">Anonymity level</span>
 				<div class="mb-4 grid grid-cols-2 gap-2">
 					{#each [['standard', 'Standard', 'Relays and direct P2P (mDNS, DHT, hole punching). Peers can see your IP.'], ['high', 'High', 'All relay traffic through Tor. P2P off. Calls only through TURN relays.']] as [v, t, d] (v)}

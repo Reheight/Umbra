@@ -33,6 +33,29 @@ export interface Peer {
 
 type CallEv = Extract<CoreEvent, { type: 'call' }>;
 
+/** Devices Umbra asks for before it ever touches them. */
+export type MediaKind = 'mic' | 'cam';
+const CONSENT_KEY = 'umbra-media-consent';
+
+function loadConsent(): Record<MediaKind, boolean> {
+	try {
+		const v = JSON.parse(localStorage.getItem(CONSENT_KEY) ?? '{}');
+		return { mic: v.mic === true, cam: v.cam === true };
+	} catch {
+		return { mic: false, cam: false };
+	}
+}
+
+/** Turn a getUserMedia failure into something a person can act on. */
+function mediaError(e: unknown, what: string): string {
+	const name = e instanceof DOMException ? e.name : '';
+	if (name === 'NotAllowedError' || name === 'SecurityError')
+		return `Your system is blocking the ${what}. On Windows, open Settings → Privacy & security → ${what === 'camera' ? 'Camera' : 'Microphone'} and turn on "Let desktop apps access your ${what}", then try again.`;
+	if (name === 'NotFoundError' || name === 'OverconstrainedError') return `No ${what} was found. Plug one in and try again.`;
+	if (name === 'NotReadableError' || name === 'AbortError') return `The ${what} is in use by another app or could not be started.`;
+	return `The ${what} is unavailable: ${e instanceof Error ? e.message : e}`;
+}
+
 const supportsScript = typeof window !== 'undefined' && 'RTCRtpScriptTransform' in window;
 const supportsStreams = typeof window !== 'undefined' && 'createEncodedStreams' in (globalThis.RTCRtpSender?.prototype ?? {});
 export const e2eeSupported = supportsScript || supportsStreams;
@@ -53,6 +76,10 @@ class CallController {
 	/** Who is in which voice channel, learned from signals (for the sidebar). */
 	roster = $state<Record<string, { id: string; name: string; seen: number }[]>>({});
 	expanded = $state(false);
+	/** What the user has allowed Umbra to use on this device. */
+	consent = $state<Record<MediaKind, boolean>>(loadConsent());
+	/** A pending in-app permission question, shown by CallView. */
+	permRequest = $state<{ kinds: MediaKind[]; resolve: (ok: boolean) => void } | null>(null);
 	/** Frame counters from the SFrame worker, for the diagnostics readout. */
 	e2ee = $state({ encrypted: 0, decrypted: 0, failed: 0, noKey: 0 });
 
@@ -90,6 +117,40 @@ class CallController {
 		this.roster = { ...this.roster, [k]: gone ? cur : [...cur, { id, name, seen: Date.now() }] };
 	}
 
+	// ---- permission ---------------------------------------------------
+
+	/**
+	 * Ask before the first use of the microphone or camera. Nothing is
+	 * captured until the user says yes here; the choice is remembered on
+	 * this device and can be withdrawn in Settings.
+	 */
+	private async ensure(kinds: MediaKind[]): Promise<boolean> {
+		const missing = kinds.filter((k) => !this.consent[k]);
+		if (missing.length === 0) return true;
+		this.permRequest?.resolve(false);
+		const ok = await new Promise<boolean>((resolve) => (this.permRequest = { kinds: missing, resolve }));
+		this.permRequest = null;
+		if (ok) for (const k of missing) this.setConsent(k, true);
+		return ok;
+	}
+
+	answerPermission(ok: boolean) {
+		this.permRequest?.resolve(ok);
+	}
+
+	/** Allow or withdraw access. Withdrawing stops any capture in progress. */
+	async setConsent(kind: MediaKind, on: boolean) {
+		this.consent = { ...this.consent, [kind]: on };
+		try {
+			localStorage.setItem(CONSENT_KEY, JSON.stringify(this.consent));
+		} catch {
+			/* storage unavailable: the choice lasts for this session */
+		}
+		if (on) return;
+		if (kind === 'cam' && this.video) await this.toggleVideo();
+		if (kind === 'mic' && this.active) await this.leave();
+	}
+
 	// ---- lifecycle ----------------------------------------------------
 
 	async join(conv: string, channel: string, name: string, withVideo = false) {
@@ -104,6 +165,7 @@ class CallController {
 			app.toast('warn', `Mesh calls are limited to ${MESH_LIMIT} people. The relay SFU for larger calls is not available yet.`);
 			return;
 		}
+		if (!(await this.ensure(withVideo ? ['mic', 'cam'] : ['mic']))) return;
 		this.connecting = true;
 		try {
 			this.local = await navigator.mediaDevices.getUserMedia({
@@ -112,7 +174,7 @@ class CallController {
 			});
 		} catch (e) {
 			this.connecting = false;
-			app.toast('error', `Microphone/camera unavailable: ${e instanceof Error ? e.message : e}`);
+			app.toast('error', mediaError(e, 'microphone'));
 			return;
 		}
 		this.conv = conv;
@@ -245,6 +307,7 @@ class CallController {
 			this.video = false;
 			if (!this.screen) await this.setVideoTrack(null);
 		} else {
+			if (!(await this.ensure(['cam']))) return;
 			try {
 				const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
 				const t = s.getVideoTracks()[0];
@@ -252,7 +315,7 @@ class CallController {
 				this.video = true;
 				if (!this.screen) await this.setVideoTrack(t);
 			} catch (e) {
-				app.toast('error', `Camera unavailable: ${e instanceof Error ? e.message : e}`);
+				app.toast('error', mediaError(e, 'camera'));
 			}
 		}
 		this.local = new MediaStream(this.local.getTracks());
