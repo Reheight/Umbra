@@ -24,10 +24,12 @@ use umbra_proto::{
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
 };
 use umbra_store::{SlotInfo, SlotParams, Store, Unlock};
+use zeroize::Zeroizing;
 
 use crate::{
     CoreError, Result,
     api::*,
+    backup,
     conv::{Conv, ConvId, ConvRecord, ConvStatus, Intent, PendingCommit, RetryItem, StoredMessage},
     markdown,
 };
@@ -37,6 +39,43 @@ const COMMIT_TIMEOUT_MS: u64 = 45_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
 const CHUNK: usize = 1024 * 1024 - 64;
 pub const MAX_FILE: usize = 25 * 1024 * 1024;
+/// Shared blocklists: refresh interval, retry after a failure, size limits.
+const BLOCKLIST_REFRESH_MS: u64 = 6 * 3_600_000;
+const BLOCKLIST_RETRY_MS: u64 = 15 * 60_000;
+const BLOCKLIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+const BLOCKLIST_MAX_HASHES: usize = 200_000;
+/// Cached attachment files are left out of backups (they can be fetched again).
+const BACKUP_SKIP: &[&str] = &["file/"];
+
+/// A community's fetched blocklist, as persisted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BlocklistRecord {
+    lists: Vec<String>,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// In-memory blocklist state for one community.
+#[derive(Default)]
+struct Blocklist {
+    /// The policy URLs these hashes were fetched for.
+    lists: Vec<String>,
+    hashes: Arc<HashSet<[u8; 32]>>,
+    last_attempt: u64,
+    ok: bool,
+    fetching: bool,
+}
+
+/// One hash per line: 64 hex characters (SHA-256 of the file), optionally
+/// followed by a comment. Lines starting with `#` are ignored.
+pub fn parse_blocklist(text: &str) -> Vec<[u8; 32]> {
+    text.lines()
+        .filter_map(|l| {
+            let tok = l.split('#').next()?.split_whitespace().next()?;
+            (tok.len() == 64).then(|| hex::decode(tok).ok()?.try_into().ok()).flatten()
+        })
+        .take(BLOCKLIST_MAX_HASHES)
+        .collect()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Profile {
@@ -92,6 +131,9 @@ struct Inner {
     home: Persona,
     st: Mutex<St>,
     net: PMutex<Option<NetHub>>,
+    prefs: PMutex<Prefs>,
+    muted: PMutex<HashSet<ConvId>>,
+    blocklists: PMutex<HashMap<ConvId, Blocklist>>,
     events: broadcast::Sender<CoreEvent>,
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -220,12 +262,9 @@ impl Core {
                     let _ = mls.clear_pending(g);
                 }
             let mut ledger = Ledger::new(rec.id, rec.genesis);
-            let mut ops: Vec<SignedOp> =
-                store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect();
-            ops.sort_by_key(|o| o.op.lamport);
-            for op in ops {
-                let _ = ledger.insert(op);
-            }
+            // These ops were verified when they were first received, and the
+            // store authenticates every row, so signatures aren't re-checked.
+            ledger.load_trusted(store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect());
             convs.insert(rec.id, Conv { rec, persona, mid, group, ledger, pending: None, retry: Vec::new() });
         }
         let mut pending_joins = HashMap::new();
@@ -238,6 +277,21 @@ impl Core {
         for key in store.keys_with_prefix("dmreq/")? {
             if let Some(p) = store.get::<DmRequest>(&key)? {
                 dm_requests.insert(p.id, p);
+            }
+        }
+
+        let prefs: Prefs =
+            store.get_raw("prefs")?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let muted: HashSet<ConvId> =
+            store.keys_with_prefix("mute/")?.iter().filter_map(|k| unhex(&k["mute/".len()..]).ok()).collect();
+        let mut blocklists = HashMap::new();
+        for key in store.keys_with_prefix("blocklist/")? {
+            if let (Ok(id), Some(rec)) = (unhex::<32>(&key["blocklist/".len()..]), store.get::<BlocklistRecord>(&key)?) {
+                // `last_attempt: 0` makes the first tick refresh it.
+                blocklists.insert(
+                    id,
+                    Blocklist { lists: rec.lists, hashes: Arc::new(rec.hashes.into_iter().collect()), ok: true, ..Default::default() },
+                );
             }
         }
 
@@ -258,6 +312,9 @@ impl Core {
                     period: period_of(now_ms()),
                 }),
                 net: PMutex::new(None),
+                prefs: PMutex::new(prefs),
+                muted: PMutex::new(muted),
+                blocklists: PMutex::new(blocklists),
                 events,
                 data_dir: data_dir.to_owned(),
             }),
@@ -372,8 +429,96 @@ impl Core {
                 self.refresh_subscriptions(st);
             }
             let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
+            self.refresh_blocklists(st, now);
         }
         self.flush(outs).await;
+    }
+
+    // ------------------------------------------------------------------
+    // shared blocklists
+
+    /// Start a background fetch for every community whose blocklist policy
+    /// changed or whose copy is stale. Fetches go through the configured proxy.
+    fn refresh_blocklists(&self, st: &St, now: u64) {
+        let socks5 = st.profile.settings.socks5.clone().filter(|s| !s.trim().is_empty());
+        let mut bl = self.inner.blocklists.lock();
+        for (id, conv) in &st.convs {
+            let lists: Vec<String> = match conv.ledger.state() {
+                Some(s) if conv.rec.status == ConvStatus::Active => s.blocklists.clone(),
+                _ => Vec::new(),
+            };
+            if lists.is_empty() {
+                if bl.remove(id).is_some() {
+                    let _ = self.inner.store.delete(&format!("blocklist/{}", hx(id)));
+                }
+                continue;
+            }
+            let e = bl.entry(*id).or_default();
+            if e.fetching {
+                continue;
+            }
+            let changed = e.lists != lists;
+            if changed {
+                // Never apply hashes fetched for a different policy.
+                e.lists = lists.clone();
+                e.hashes = Arc::default();
+                e.ok = false;
+            }
+            let wait = if e.ok { BLOCKLIST_REFRESH_MS } else { BLOCKLIST_RETRY_MS };
+            if !changed && e.last_attempt != 0 && now.saturating_sub(e.last_attempt) < wait {
+                continue;
+            }
+            e.fetching = true;
+            e.last_attempt = now;
+            let (weak, id, socks5) = (Arc::downgrade(&self.inner), *id, socks5.clone());
+            tokio::spawn(async move {
+                let mut hashes = HashSet::new();
+                let mut ok = true;
+                for url in &lists {
+                    match umbra_net::relay::fetch_text(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
+                        Ok(text) => hashes.extend(parse_blocklist(&text)),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "blocklist fetch failed");
+                            ok = false;
+                        }
+                    }
+                    if hashes.len() >= BLOCKLIST_MAX_HASHES {
+                        break;
+                    }
+                }
+                let Some(inner) = weak.upgrade() else { return };
+                let mut bl = inner.blocklists.lock();
+                let Some(e) = bl.get_mut(&id) else { return };
+                e.fetching = false;
+                if e.lists != lists {
+                    // Policy changed while we were fetching: the next tick refetches.
+                    e.last_attempt = 0;
+                    return;
+                }
+                e.ok = ok;
+                // A failed refresh keeps the previous hashes rather than unblocking.
+                if ok || hashes.len() > e.hashes.len() {
+                    let rec = BlocklistRecord { lists, hashes: hashes.iter().copied().collect() };
+                    let _ = inner.store.put(&format!("blocklist/{}", hx(&id)), &rec);
+                    e.hashes = Arc::new(hashes);
+                }
+                drop(bl);
+                let _ = inner.events.send(CoreEvent::ConvUpdated { conv: hx(&id) });
+            });
+        }
+        bl.retain(|id, _| st.convs.contains_key(id));
+    }
+
+    /// Refuse content whose SHA-256 is on the community's shared blocklist.
+    fn check_blocked(&self, conv: &ConvId, data: &[u8]) -> Result<()> {
+        let hashes = match self.inner.blocklists.lock().get(conv) {
+            Some(b) if !b.hashes.is_empty() => b.hashes.clone(),
+            _ => return Ok(()),
+        };
+        if hashes.contains(&umbra_crypto::sha256(data)) {
+            return Err(CoreError::Denied("blocked: this file is on a blocklist this community subscribes to".into()));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1161,6 +1306,27 @@ impl Core {
         let moderator = state.is_some_and(|s| s.perms(&me).allows(umbra_ledger::Perms::DELETE_MESSAGES));
         let hidden = m.retracted || (removed && !moderator);
         let text = if hidden { String::new() } else { m.text.clone() };
+        let mine = m.author == me;
+        let (html, mut mentions_me) = if text.is_empty() {
+            (String::new(), false)
+        } else if !text.contains('@') {
+            (markdown::render(&text), false)
+        } else {
+            let mut names: Vec<markdown::Mention> = state
+                .map(|s| s.members.values().map(|x| markdown::Mention { name: x.display_name.clone(), me: x.id == me }).collect())
+                .unwrap_or_default();
+            // `@everyone` only counts from people who manage the community.
+            if state.is_some_and(|s| !s.is_dm && s.perms(&m.author).allows(umbra_ledger::Perms::MANAGE_COMMUNITY)) {
+                names.push(markdown::Mention { name: "everyone".into(), me: true });
+            }
+            markdown::render_with(&text, &names)
+        };
+        if !hidden
+            && !mentions_me
+            && let Some(parent) = m.reply_to.and_then(|r| self.get_message(&conv.rec.id, &r))
+        {
+            mentions_me = parent.author == me;
+        }
         MessageDto {
             id: hx(&m.id),
             channel: hx(&m.channel),
@@ -1169,7 +1335,7 @@ impl Core {
             author_color: color,
             ts: m.ts,
             lamport: m.lamport,
-            html: if text.is_empty() { String::new() } else { markdown::render(&text) },
+            html,
             text,
             reply_to: m.reply_to.map(|r| hx(&r)),
             attachments: if hidden {
@@ -1189,7 +1355,8 @@ impl Core {
                 .collect(),
             removed_by_mods: removed,
             retracted: m.retracted,
-            mine: m.author == me,
+            mine,
+            mentions_me: mentions_me && !mine,
         }
     }
 
@@ -1239,7 +1406,98 @@ impl Core {
             fingerprint: self.inner.home.sig.verifying_key().fingerprint(),
             card: card.encode(),
             settings: st.profile.settings.clone(),
+            prefs: self.prefs(),
         }
+    }
+
+    /// Device-local preferences (auto-lock, notifications).
+    pub fn prefs(&self) -> Prefs {
+        self.inner.prefs.lock().clone()
+    }
+
+    pub fn update_prefs(&self, mut p: Prefs) -> Result<()> {
+        p.auto_lock_minutes = p.auto_lock_minutes.min(24 * 60);
+        let bytes = serde_json::to_vec(&p).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        self.inner.store.put_raw("prefs", &bytes)?;
+        *self.inner.prefs.lock() = p;
+        Ok(())
+    }
+
+    /// Silence notifications for one conversation on this device.
+    pub fn set_muted(&self, conv: &str, muted: bool) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let key = format!("mute/{}", hx(&id));
+        if muted {
+            self.inner.store.put_raw(&key, &[1])?;
+            self.inner.muted.lock().insert(id);
+        } else {
+            self.inner.store.delete(&key)?;
+            self.inner.muted.lock().remove(&id);
+        }
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(())
+    }
+
+    // ---- backup -----------------------------------------------------------
+
+    /// Everything needed to carry on from this device, sealed under
+    /// `passphrase`: identity, group keys, ledgers, settings and (optionally)
+    /// message history. Cached attachment files are left out.
+    pub async fn export_backup(&self, passphrase: &str, history: bool, params: PassphraseParams) -> Result<Vec<u8>> {
+        if passphrase.chars().count() < 8 {
+            return Err(CoreError::BadInput("backup passphrase must be at least 8 characters".into()));
+        }
+        let dump = {
+            // Hold the state lock so group state and ledgers are consistent.
+            let st = self.inner.st.lock().await;
+            self.save_mls(&st);
+            self.inner.store.dump(BACKUP_SKIP, history)?
+        };
+        let pass = Zeroizing::new(passphrase.to_owned());
+        tokio::task::spawn_blocking(move || backup::seal(&dump, &pass, params))
+            .await
+            .map_err(|e| CoreError::BadInput(e.to_string()))?
+    }
+
+    /// Create the profile in `data_dir` from a backup file, protected by a
+    /// new local `passphrase`.
+    pub async fn import_backup(
+        data_dir: &Path,
+        bytes: &[u8],
+        backup_passphrase: &str,
+        passphrase: &str,
+        params: PassphraseParams,
+    ) -> Result<Self> {
+        if Self::profile_exists(data_dir) {
+            return Err(CoreError::ProfileExists);
+        }
+        let dump = backup::open(bytes, backup_passphrase)?;
+        if !dump.kv.iter().any(|(k, _)| k == "root") || !dump.kv.iter().any(|(k, _)| k == "profile") {
+            return Err(CoreError::BadInput("this backup does not contain a profile".into()));
+        }
+        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        let path = db_path(data_dir);
+        let filled = (|| -> Result<()> {
+            let store = Store::open(&path, passphrase, params)?;
+            store.restore(&dump)?;
+            // Rotate our keys in every group soon after restoring, in case the
+            // backup file was ever exposed.
+            for key in store.keys_with_prefix("conv/")? {
+                if let Some(mut rec) = store.get::<ConvRecord>(&key)? {
+                    rec.last_self_update = 0;
+                    store.put(&key, &rec)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = filled {
+            // Don't leave half a profile behind.
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+            }
+            return Err(e);
+        }
+        Self::unlock(data_dir, passphrase, params).await
     }
 
     pub async fn set_display_name(&self, name: &str) -> Result<()> {
@@ -1319,6 +1577,7 @@ impl Core {
 
     pub async fn conversations(&self) -> (Vec<ConvSummary>, Vec<PendingJoinDto>, Vec<DmRequestDto>) {
         let st = self.inner.st.lock().await;
+        let muted = self.inner.muted.lock().clone();
         let mut convs: Vec<ConvSummary> = st
             .convs
             .values()
@@ -1337,6 +1596,7 @@ impl Core {
                     my_id: hx(&c.my_id()),
                     member_count: c.ledger.state().map(|s| s.members.len()).unwrap_or(0),
                     channels,
+                    muted: muted.contains(&c.rec.id),
                 }
             })
             .collect();
@@ -1450,6 +1710,8 @@ impl Core {
             epoch: c.group.as_ref().map(|g| st.mls.epoch(g)).unwrap_or(0),
             ledger_ops: c.ledger.len(),
             founder: hx(&s.founder),
+            blocklists: s.blocklists.clone(),
+            blocked_hashes: self.inner.blocklists.lock().get(&id).map(|b| b.hashes.len()).unwrap_or(0),
         })
     }
 
@@ -1913,6 +2175,7 @@ impl Core {
             }
             c.relays()
         };
+        self.check_blocked(&id, &data)?;
         let key: [u8; 32] = umbra_crypto::random_bytes();
         let rs = file_routing(&key);
         let net = self.net().ok_or(CoreError::Net("offline".into()))?;
@@ -1951,6 +2214,7 @@ impl Core {
         };
         let cache_key = format!("file/{}", hx(&att.sha3));
         if let Some(b) = self.inner.store.get_raw(&cache_key)? {
+            self.check_blocked(&id, &b)?;
             return Ok((att.name, att.mime, b));
         }
         let net = self.net().ok_or(CoreError::Net("offline".into()))?;
@@ -1972,6 +2236,7 @@ impl Core {
         if umbra_crypto::hash(&[&data]) != att.sha3 {
             return Err(CoreError::Denied("attachment failed integrity check".into()));
         }
+        self.check_blocked(&id, &data)?;
         let _ = self.inner.store.put_raw(&cache_key, &data);
         Ok((att.name, att.mime, data))
     }

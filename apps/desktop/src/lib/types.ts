@@ -34,12 +34,25 @@ export interface Settings {
 	iceServers: string[];
 }
 
+export type NotifyMode = 'off' | 'private' | 'full';
+export type NotifyOn = 'mentions' | 'all';
+
+/** Device-local preferences. */
+export interface Prefs {
+	/** Lock after this many idle minutes; 0 = never. */
+	autoLockMinutes: number;
+	lockWithSystem: boolean;
+	notifications: NotifyMode;
+	notifyOn: NotifyOn;
+}
+
 export interface Profile {
 	displayName: string;
 	homeId: string;
 	fingerprint: string;
 	card: string;
 	settings: Settings;
+	prefs: Prefs;
 }
 
 export type ChannelKind = 'text' | 'voice' | 'announcement';
@@ -61,6 +74,8 @@ export interface ConvSummary {
 	myId: string;
 	memberCount: number;
 	channels: Channel[];
+	/** Notifications are silenced for this conversation on this device. */
+	muted: boolean;
 }
 
 export interface PendingJoin {
@@ -163,6 +178,9 @@ export interface Community {
 	epoch: number;
 	ledgerOps: number;
 	founder: string;
+	blocklists: string[];
+	/** Hashes this device loaded from the community's shared blocklists. */
+	blockedHashes: number;
 }
 
 export interface Attachment {
@@ -195,6 +213,8 @@ export interface Message {
 	removedByMods: boolean;
 	retracted: boolean;
 	mine: boolean;
+	/** Someone else's message that mentions or replies to the local user. */
+	mentionsMe: boolean;
 }
 
 export type CallSignal =

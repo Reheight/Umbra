@@ -19,6 +19,7 @@ umbra-ledger.workspace = true
 umbra-auth.workspace = true
 zeroize.workspace = true
 tauri = { version = "2.13.0", features = [] }
+tauri-plugin-notification = "2"
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

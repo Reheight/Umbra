@@ -17,9 +17,11 @@
 
 use zeroize::Zeroizing;
 
+pub mod clipboard;
 pub mod device;
 pub mod fido2;
 pub mod hello;
+pub mod session;
 
 pub type Secret = Zeroizing<[u8; 32]>;
 

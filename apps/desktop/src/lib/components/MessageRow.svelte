@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
+	import { errText } from '#lib/backend.ts';
 	import { P, hasPerm, type Attachment, type Message } from '#lib/types.ts';
 	import { fmtBytes, fmtFull, fmtStamp, fmtTime, hexColor } from '#lib/util.ts';
 	import Avatar from './Avatar.svelte';
@@ -54,9 +55,17 @@
 
 	// Attachments are fetched on demand and decrypted by the core.
 	const urls = $state<Record<number, string>>({});
+	const blocked = $state<Record<number, boolean>>({});
 	async function load(a: Attachment) {
 		if (urls[a.index]) return urls[a.index];
-		const buf = await app.backend.attachment(app.activeConv!, msg.id, a.index);
+		let buf: ArrayBuffer;
+		try {
+			buf = await app.backend.attachment(app.activeConv!, msg.id, a.index);
+		} catch (e) {
+			// The core refuses files on a blocklist the community subscribes to.
+			if (errText(e).includes('blocked')) blocked[a.index] = true;
+			throw e;
+		}
 		const u = URL.createObjectURL(new Blob([buf], { type: a.mime }));
 		urls[a.index] = u;
 		return u;
@@ -89,7 +98,9 @@
 <div
 	class="group relative flex gap-4 px-4 hover:bg-bg-2/60 {grouped ? 'py-0.5' : 'mt-3 pt-1 pb-0.5'} {app.highlight === msg.id ? 'flash' : ''} {app.replyTo?.id === msg.id
 		? 'bg-accent/8 shadow-[inset_2px_0_0_var(--color-accent)]'
-		: ''}"
+		: msg.mentionsMe
+			? 'bg-warn/6 shadow-[inset_2px_0_0_var(--color-warn)]'
+			: ''}"
 	role="article"
 	aria-label="Message from {msg.authorName}"
 >
@@ -149,7 +160,12 @@
 		{#if !hidden && msg.attachments.length}
 			<div class="mt-1.5 flex flex-wrap gap-2">
 				{#each msg.attachments as a (a.index)}
-					{#if a.mime.startsWith('image/')}
+					{#if blocked[a.index]}
+						<div class="flex w-80 items-center gap-3 rounded-lg border border-line bg-bg-2 p-3 text-sm text-faint" data-testid="blocked-attachment">
+							<Icon name="eyeoff" size={22} class="shrink-0" />
+							<span>Hidden: this file is on a blocklist this community subscribes to.</span>
+						</div>
+					{:else if a.mime.startsWith('image/')}
 						<button class="block overflow-hidden rounded-lg border border-line bg-bg-0" onclick={() => download(a)} title="{a.name} · {fmtBytes(a.size)}">
 							<img use:lazyImage={a} alt={a.name} class="max-h-80 max-w-sm min-w-24 min-h-16 object-contain" />
 						</button>

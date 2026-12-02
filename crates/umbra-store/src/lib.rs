@@ -69,6 +69,37 @@ CREATE TABLE IF NOT EXISTS cursors (relay TEXT NOT NULL, mailbox BLOB NOT NULL, 
 CREATE TABLE IF NOT EXISTS seen (id BLOB PRIMARY KEY, ts INTEGER NOT NULL) WITHOUT ROWID;
 "#;
 
+/// The decrypted contents of a store, for backup and restore.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Dump {
+    pub kv: Vec<(String, Vec<u8>)>,
+    pub ops: Vec<([u8; 32], [u8; 32], Vec<u8>)>,
+    pub messages: Vec<DumpMessage>,
+    pub cursors: Vec<(String, [u8; 32], u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DumpMessage {
+    pub conv: [u8; 32],
+    pub id: [u8; 16],
+    pub channel: [u8; 16],
+    pub lamport: u64,
+    pub ts: u64,
+    pub value: Vec<u8>,
+}
+
+impl Drop for Dump {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (_, v) in &mut self.kv {
+            v.zeroize();
+        }
+        for m in &mut self.messages {
+            m.value.zeroize();
+        }
+    }
+}
+
 /// A stored message row (the decrypted value is opaque to the store).
 #[derive(Debug, Clone)]
 pub struct MessageRow {
@@ -663,6 +694,82 @@ impl Store {
         Ok(())
     }
 
+    // ---- backup ---------------------------------------------------------------
+
+    /// Every row, decrypted, for an encrypted backup. `skip_kv` drops keys with
+    /// that prefix (such as cached files); `history` includes messages.
+    pub fn dump(&self, skip_kv: &[&str], history: bool) -> Result<Dump> {
+        let c = self.conn.lock();
+        let mut d = Dump::default();
+        {
+            let mut st = c.prepare("SELECT k, v FROM kv ORDER BY k")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let k: String = r.get(0)?;
+                if skip_kv.iter().any(|p| k.starts_with(p)) {
+                    continue;
+                }
+                let v = self.open_val("kv", k.as_bytes(), &r.get::<_, Vec<u8>>(1)?)?;
+                d.kv.push((k, v));
+            }
+        }
+        {
+            let mut st = c.prepare("SELECT conv, hash, v FROM ops")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let conv: [u8; 32] = r.get::<_, Vec<u8>>(0)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                let hash: [u8; 32] = r.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                let rk = [conv.as_slice(), hash.as_slice()].concat();
+                d.ops.push((conv, hash, self.open_val("ops", &rk, &r.get::<_, Vec<u8>>(2)?)?));
+            }
+        }
+        if history {
+            let mut st = c.prepare("SELECT conv, id, channel, lamport, ts, v FROM messages")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let conv: [u8; 32] = r.get::<_, Vec<u8>>(0)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                let id: [u8; 16] = r.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                let channel: [u8; 16] = r.get::<_, Vec<u8>>(2)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                let rk = [conv.as_slice(), id.as_slice()].concat();
+                d.messages.push(DumpMessage {
+                    conv,
+                    id,
+                    channel,
+                    lamport: r.get::<_, i64>(3)? as u64,
+                    ts: r.get::<_, i64>(4)? as u64,
+                    value: self.open_val("msg", &rk, &r.get::<_, Vec<u8>>(5)?)?,
+                });
+            }
+        }
+        {
+            let mut st = c.prepare("SELECT relay, mailbox, seq FROM cursors")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let mailbox: [u8; 32] = r.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| StoreError::Corrupt)?;
+                d.cursors.push((r.get(0)?, mailbox, r.get::<_, i64>(2)? as u64));
+            }
+        }
+        Ok(d)
+    }
+
+    /// Write a [`Dump`] into this (normally fresh) store, sealing every row
+    /// under this store's own data key.
+    pub fn restore(&self, d: &Dump) -> Result<()> {
+        for (k, v) in &d.kv {
+            self.put_raw(k, v)?;
+        }
+        for (conv, hash, v) in &d.ops {
+            self.put_op(conv, hash, v)?;
+        }
+        for m in &d.messages {
+            self.put_message(&m.conv, &m.channel, &m.id, m.lamport, m.ts, &m.value)?;
+        }
+        for (relay, mailbox, seq) in &d.cursors {
+            self.set_cursor(relay, mailbox, *seq)?;
+        }
+        Ok(())
+    }
+
     // ---- relay cursors / dedupe -------------------------------------------
 
     pub fn cursor(&self, relay: &str, mailbox: &[u8; 32]) -> Result<u64> {
@@ -714,6 +821,29 @@ fn aad(table: &str, rowkey: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use umbra_crypto::kdf::PassphraseParams;
+
+    #[test]
+    fn dump_and_restore_into_a_new_store() {
+        let a = Store::open_in_memory("one").unwrap();
+        a.put_raw("root", b"secret").unwrap();
+        a.put_raw("file/abc", b"cached").unwrap();
+        a.put_op(&[1; 32], &[2; 32], b"op").unwrap();
+        a.put_message(&[1; 32], &[3; 16], &[4; 16], 7, 9, b"hello").unwrap();
+        a.set_cursor("http://r", &[5; 32], 11).unwrap();
+
+        let b = Store::open_in_memory("two").unwrap();
+        b.restore(&a.dump(&["file/"], true).unwrap()).unwrap();
+        assert_eq!(b.get_raw("root").unwrap().unwrap(), b"secret");
+        assert!(b.get_raw("file/abc").unwrap().is_none());
+        assert_eq!(b.ops(&[1; 32]).unwrap(), vec![b"op".to_vec()]);
+        assert_eq!(b.get_message(&[1; 32], &[4; 16]).unwrap().unwrap().value, b"hello");
+        assert_eq!(b.cursor("http://r", &[5; 32]).unwrap(), 11);
+
+        let c = Store::open_in_memory("three").unwrap();
+        c.restore(&a.dump(&[], false).unwrap()).unwrap();
+        assert!(c.get_message(&[1; 32], &[4; 16]).unwrap().is_none());
+        assert!(c.get_raw("file/abc").unwrap().is_some());
+    }
 
     #[test]
     fn wrong_passphrase_and_reopen() {

@@ -20,8 +20,11 @@ There is no company server in the loop. Anyone can run a relay, and relays store
 | `crates/umbra-store` | Encrypted local SQLite storage (per-value XChaCha20-Poly1305 under an Argon2id-wrapped key) |
 | `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, takedown endpoint, metrics |
 | `crates/umbra-net` | Relay client (optionally via SOCKS5/Tor) and libp2p (gossipsub, mDNS, Kademlia, relay/DCUtR) |
-| `crates/umbra-core` | App engine: joins, commits, sync, messages, files, governance, call keys |
+| `crates/umbra-core` | App engine: joins, commits, sync, messages, files, governance, call keys, mentions, blocklists, encrypted backups |
+| `crates/umbra-auth` | Platform code: OS credential store, Windows Hello, FIDO2 keys, session-lock detection, protected clipboard |
 | `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack |
+| `scripts/check.ps1` | Runs everything: clippy, all tests, the UI type check and `cargo audit` |
+| `fuzz/` | cargo-fuzz targets for the wire decoders (nightly, Linux). The same properties run on stable in `crates/*/tests/robustness.rs` |
 
 ## Running it
 
@@ -96,8 +99,10 @@ These are real gaps, not polish items:
 - **No built-in TURN/STUN.** Calls need a STUN/TURN server you configure in Settings. In high-anonymity mode, calls use TURN only.
 - **Tor** works through an external SOCKS5 proxy (for example, Tor Browser or the tor daemon). It is not embedded.
 - **Multi-device** linking is not implemented. One device per identity.
-- **Restoring from the phrase** recovers your identities but not your memberships or history. Re-join with invites.
-- **Shared blocklists** can be set in policy, but clients do not yet fetch or apply them.
+- **Restoring from the phrase** recovers your identities but not your memberships or history. An encrypted backup file (Settings → Backup) restores both. A backup is a copy of one device, not a second device: run only one copy, and expect a backup older than about two weeks to need fresh invites, because group keys move on and relays only keep two weeks of traffic.
+- **Shared blocklists** match exact files only (one SHA-256 per line). They are checked when a file is sent or downloaded, so a blocked file's name and size still appear in the message. Each client fetches the lists itself through its proxy settings; the list's host can see that someone fetched it.
+- **No ledger checkpoints.** Every member keeps and replays the whole governance log. Launch no longer re-verifies signatures of ops already in the local store, but a new member still downloads and verifies everything. A checkpoint that new members could trust without replaying needs a finality rule the ledger does not have yet.
+- **Notifications** are local only (no push service), so nothing arrives while Umbra is closed or locked.
 - **Disk encryption** is app-level (per-value AEAD) rather than SQLCipher. Metadata such as row counts and approximate sizes is visible to someone with the file.
 - **Permission bit 62 (Administrator)** exceeds JavaScript's safe-integer precision. The UI handles it arithmetically, but treat it carefully when you extend the UI.
 - **No external audit.** OpenMLS's post-quantum ciphersuite is a release candidate.

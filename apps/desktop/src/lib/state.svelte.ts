@@ -11,6 +11,7 @@ import type {
 	ConvSummary,
 	CoreEvent,
 	Message,
+	Prefs,
 	Profile,
 	Settings,
 	Status,
@@ -68,6 +69,10 @@ export class App {
 	searchResults = $state.raw<Message[] | null>(null);
 
 	unread = $state<Record<string, number>>({});
+	/** Unseen mentions, replies to me and direct messages, per channel. */
+	mentions = $state<Record<string, number>>({});
+	/** Why the profile locked itself ('idle' or 'system'), shown on the lock screen. */
+	lockReason = $state<string | null>(null);
 	typing = $state<Record<string, { name: string; until: number }[]>>({});
 
 	/** Remembers the last channel per conversation. */
@@ -75,6 +80,9 @@ export class App {
 	private logs = new Map<string, ChannelLog>();
 	private be!: Backend;
 	private toastId = 0;
+	private lastTouch = 0;
+	private lastNotify = 0;
+	private badge = 0;
 	private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Hooks for the call controller (set by call.svelte.ts). */
 	onCallEvent: ((e: Extract<CoreEvent, { type: 'call' }>) => void) | null = null;
@@ -115,6 +123,7 @@ export class App {
 	async init() {
 		this.be = await backend();
 		this.demo = this.be.demo;
+		this.watch();
 		try {
 			const exists = await this.be.call<boolean>('profile_exists');
 			if (exists && (await this.autoUnlock())) return;
@@ -172,16 +181,93 @@ export class App {
 
 	async lock() {
 		await this.call('lock');
+		this.lockReason = null;
+		this.clearSession();
+	}
+
+	/** Forget everything that was decrypted and show the lock screen. */
+	private clearSession() {
 		this.logs.clear();
 		this.community = null;
 		this.activeConv = null;
 		this.activeChannel = null;
+		this.searchResults = null;
+		this.replyTo = null;
+		this.editing = null;
+		this.modal = null;
+		this.unread = {};
+		this.mentions = {};
+		this.typing = {};
+		this.list = { convs: [], pending: [], dmRequests: [] };
+		this.profile = null;
+		this.syncBadge();
 		this.phase = 'locked';
+	}
+
+	/**
+	 * Report input to the shell (it runs the idle timer, so a throttled or
+	 * hidden window cannot delay locking) and react when it locks the profile.
+	 */
+	private watch() {
+		const touch = () => {
+			const now = Date.now();
+			if (now - this.lastTouch < 15_000) return;
+			this.lastTouch = now;
+			this.be.call('touch').catch(() => {});
+		};
+		for (const ev of ['pointerdown', 'pointermove', 'keydown', 'wheel']) window.addEventListener(ev, touch, { passive: true, capture: true });
+		window.addEventListener('focus', () => this.seen());
+		this.be
+			.onLocked((reason) => {
+				if (this.phase !== 'ready') return;
+				this.lockReason = reason;
+				this.clearSession();
+			})
+			.catch(() => {});
+	}
+
+	async updatePrefs(prefs: Prefs) {
+		const ok = await this.try(async () => {
+			await this.call('update_prefs', { prefs });
+			return true;
+		});
+		if (ok && this.profile) this.profile = { ...this.profile, prefs };
+	}
+
+	async setMuted(conv: string, muted: boolean) {
+		await this.try(() => this.call('set_muted', { conv, muted }), muted ? 'Notifications muted' : 'Notifications unmuted');
+		await this.refreshList();
+		if (muted) {
+			const m = { ...this.mentions };
+			for (const k of Object.keys(m)) if (k.startsWith(conv + ':')) delete m[k];
+			this.mentions = m;
+			this.syncBadge();
+		}
+	}
+
+	/**
+	 * Copy a secret. On the desktop it is kept out of clipboard history and
+	 * cleared automatically; returns the seconds until then, or null when only
+	 * the plain clipboard was available.
+	 */
+	async copySecret(text: string): Promise<number | null> {
+		try {
+			return await this.call<number>('copy_secret', { text });
+		} catch {
+			await navigator.clipboard.writeText(text);
+			return null;
+		}
+	}
+
+	async importBackup(bytes: Uint8Array, backupPassphrase: string, passphrase: string) {
+		await this.be.importBackup(bytes, backupPassphrase, passphrase);
+		await this.enter();
 	}
 
 	/** After unlock or create: subscribe, load lists, pick a conversation. */
 	async enter() {
 		await this.be.subscribe((evs) => this.handle(evs));
+		this.lockReason = null;
 		this.profile = await this.call<Profile>('profile');
 		await this.refreshList();
 		await this.refreshStatus();
@@ -265,14 +351,59 @@ export class App {
 		this.replyTo = null;
 		this.editing = null;
 		this.lastChannel[this.activeConv] = id;
-		const k = key(this.activeConv, id);
+		this.clearUnread(key(this.activeConv, id));
+		const log = this.logFor(this.activeConv, id);
+		if (log.messages.length === 0 && !log.loadedAll) await this.loadOlder();
+	}
+
+	/** The open channel is in front of the user again: nothing in it is new. */
+	private seen() {
+		if (this.phase !== 'ready' || !this.activeConv || !this.activeChannel || this.view !== 'chat') return;
+		this.clearUnread(key(this.activeConv, this.activeChannel));
+	}
+
+	private clearUnread(k: string) {
 		if (this.unread[k]) {
 			const u = { ...this.unread };
 			delete u[k];
 			this.unread = u;
 		}
-		const log = this.logFor(this.activeConv, id);
-		if (log.messages.length === 0 && !log.loadedAll) await this.loadOlder();
+		if (this.mentions[k]) {
+			const m = { ...this.mentions };
+			delete m[k];
+			this.mentions = m;
+		}
+		this.syncBadge();
+	}
+
+	mentionsFor(conv: string, channel?: string): number {
+		if (channel) return this.mentions[key(conv, channel)] ?? 0;
+		let n = 0;
+		for (const [k, v] of Object.entries(this.mentions)) if (k.startsWith(conv + ':')) n += v;
+		return n;
+	}
+
+	/** Taskbar dot and window-title count for waiting mentions and DMs. */
+	private syncBadge() {
+		const n = Object.values(this.mentions).reduce((a, b) => a + b, 0);
+		if (n === this.badge) return;
+		this.badge = n;
+		this.be.call('set_badge', { count: n }).catch(() => {});
+	}
+
+	/** Desktop notification for a new message, as far as the preferences allow. */
+	private announce(conv: ConvSummary | undefined, m: Message, direct: boolean) {
+		const prefs = this.profile?.prefs;
+		if (!prefs || prefs.notifications === 'off' || conv?.muted) return;
+		if (prefs.notifyOn === 'mentions' && !direct) return;
+		const now = Date.now();
+		// Not for history arriving during catch-up, and at most one every few seconds.
+		if (now - m.ts > 120_000 || now - this.lastNotify < 3000) return;
+		this.lastNotify = now;
+		const full = prefs.notifications === 'full';
+		const title = full ? (conv && !conv.isDm ? `${m.authorName} in ${conv.name}` : m.authorName) : 'Umbra';
+		const body = full ? m.text.slice(0, 140) || 'Sent an attachment' : direct ? 'You have a new mention or direct message' : 'New message';
+		this.be.call('notify', { title, body, attention: direct }).catch(() => {});
 	}
 
 	unreadFor(conv: string, channel?: string): number {
@@ -334,7 +465,16 @@ export class App {
 					if (added && !e.message.mine) {
 						const k = key(e.conv, e.message.channel);
 						const visible = e.conv === this.activeConv && e.message.channel === this.activeChannel && this.view === 'chat' && document.hasFocus();
-						if (!visible) this.unread = { ...this.unread, [k]: (this.unread[k] ?? 0) + 1 };
+						if (!visible) {
+							this.unread = { ...this.unread, [k]: (this.unread[k] ?? 0) + 1 };
+							const conv = this.list.convs.find((c) => c.id === e.conv);
+							const direct = e.message.mentionsMe || (conv?.isDm ?? false);
+							if (direct && !conv?.muted) {
+								this.mentions = { ...this.mentions, [k]: (this.mentions[k] ?? 0) + 1 };
+								this.syncBadge();
+							}
+							this.announce(conv, e.message, direct);
+						}
 						const t = this.typing[k];
 						if (t) this.typing = { ...this.typing, [k]: t.filter((x) => x.name !== e.message.authorName) };
 					}

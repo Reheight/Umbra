@@ -18,6 +18,12 @@ export interface Backend {
 	subscribe(cb: (evs: CoreEvent[]) => void): Promise<void>;
 	sendFile(meta: FileMeta, bytes: Uint8Array): Promise<Message>;
 	attachment(conv: string, message: string, index: number): Promise<ArrayBuffer>;
+	/** The profile, sealed under `passphrase`, as the bytes of a backup file. */
+	exportBackup(passphrase: string, history: boolean): Promise<ArrayBuffer>;
+	/** Create the profile from a backup file and unlock it. */
+	importBackup(bytes: Uint8Array, backupPassphrase: string, passphrase: string): Promise<void>;
+	/** Called when the shell locks the profile on its own (idle, or the OS session locked). */
+	onLocked(cb: (reason: string) => void): Promise<void>;
 	readonly demo: boolean;
 }
 
@@ -39,7 +45,14 @@ async function tauriBackend(): Promise<Backend> {
 			await invoke('subscribe', { onEvent: ch });
 		},
 		sendFile: (meta, bytes) => invoke('send_file', bytes, { headers: { 'x-meta': b64url(JSON.stringify(meta)) } }),
-		attachment: (conv, message, index) => invoke('attachment', { conv, message, index })
+		attachment: (conv, message, index) => invoke('attachment', { conv, message, index }),
+		exportBackup: (passphrase, history) => invoke('export_backup', { passphrase, history }),
+		importBackup: (bytes, backupPassphrase, passphrase) =>
+			invoke('import_backup', bytes, { headers: { 'x-meta': b64url(JSON.stringify({ backupPassphrase, passphrase })) } }),
+		async onLocked(cb) {
+			const { listen } = await import('@tauri-apps/api/event');
+			await listen<string>('umbra-locked', (e) => cb(e.payload));
+		}
 	};
 }
 

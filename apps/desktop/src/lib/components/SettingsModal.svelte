@@ -6,11 +6,14 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import SignInSettings from './SignInSettings.svelte';
+	import LockSettings from './LockSettings.svelte';
+	import NotifySettings from './NotifySettings.svelte';
+	import BackupSettings from './BackupSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
-	type Tab = 'identity' | 'network' | 'security' | 'about';
+	type Tab = 'identity' | 'network' | 'security' | 'notify' | 'backup' | 'about';
 	let tab = $state<Tab>('identity');
 	const p = $derived(app.profile);
 
@@ -47,7 +50,7 @@
 <Modal title="Settings" onclose={onclose} width={720}>
 	<div class="flex min-h-[420px] gap-5">
 		<nav class="flex w-40 shrink-0 flex-col gap-0.5">
-			{#each [['identity', 'Identity', 'fingerprint'], ['network', 'Privacy & network', 'globe'], ['security', 'Sign-in & security', 'lock'], ['about', 'Cryptography', 'shieldcheck']] as [id, label, icon] (id)}
+			{#each [['identity', 'Identity', 'fingerprint'], ['network', 'Privacy & network', 'globe'], ['security', 'Sign-in & security', 'lock'], ['notify', 'Notifications', 'bell'], ['backup', 'Backup', 'download'], ['about', 'Cryptography', 'shieldcheck']] as [id, label, icon] (id)}
 				<button class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/60 hover:text-text'}" onclick={() => (tab = id as Tab)}>
 					<Icon name={icon} size={15} />{label}
 				</button>
@@ -141,7 +144,12 @@
 				</div>
 				<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={saveNetwork}>Apply</button></div>
 			{:else if tab === 'security'}
+				<LockSettings />
 				<SignInSettings />
+			{:else if tab === 'notify'}
+				<NotifySettings />
+			{:else if tab === 'backup'}
+				<BackupSettings />
 			{:else}
 				<div class="flex flex-col gap-3 text-sm">
 					{#each [['Group messaging', 'MLS (RFC 9420): MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519. Forward secrecy and post-compromise security through epochs.'], ['Key agreement', 'X-Wing hybrid KEM (ML-KEM-768 + X25519). Secure if either half holds.'], ['Identity signatures', 'Hybrid Ed25519 + ML-DSA-65. Both must verify. Every signature is domain-separated.'], ['Metadata', 'Rotating daily mailbox IDs, sealed outer envelopes, padded size buckets, optional Tor.'], ['Media', 'WebRTC with SFrame-style AES-256-GCM per frame. Keys come from the MLS exporter, so they rotate with each epoch.'], ['At rest', 'XChaCha20-Poly1305 per value, bound to its table and row, under an Argon2id-wrapped data key.'], ['Governance', 'Signed, hash-linked op DAG. Every client replays it in the same order and gets the same state.']] as [t, d] (t)}

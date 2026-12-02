@@ -27,6 +27,13 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     buf
 }
 
+/// Plain SHA-256 of `data`, as printed by `sha256sum`. Used only where an
+/// outside format calls for it (shared attachment blocklists).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
+}
+
 /// SHA3-256 convenience hash.
 pub fn hash(parts: &[&[u8]]) -> [u8; 32] {
     use sha3::{Digest, Sha3_256};

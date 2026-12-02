@@ -33,8 +33,12 @@ function esc(s: string) {
 	return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 }
 
+function mention(h: string): string {
+	return h.replace(/@you\b/g, '<span class="mention me">@you</span>');
+}
+
 function md(s: string): string {
-	return (
+	return mention(
 		'<p>' +
 		esc(s)
 			.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
@@ -63,8 +67,10 @@ export function mockBackend(): Backend {
 		homeId: me,
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
-		settings
+		settings,
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions' }
 	};
+	const muted = new Set<string>();
 
 	const people: Member[] = [
 		['ada', 0x8b7cf6],
@@ -136,7 +142,9 @@ export function mockBackend(): Backend {
 			relays: settings.relays,
 			epoch: 42,
 			ledgerOps: 318,
-			founder: founderIsMe ? me : people[0].id
+			founder: founderIsMe ? me : people[0].id,
+			blocklists: [],
+			blockedHashes: 0
 		};
 		const msgs = new Map<string, Message[]>();
 		const lines = [
@@ -174,7 +182,8 @@ export function mockBackend(): Backend {
 				reactions: i % 9 === 0 ? [{ emoji: '🔐', count: 2 + (i % 4), mine: false }] : [],
 				removedByMods: i === 40,
 				retracted: false,
-				mine: a.id === me
+				mine: a.id === me,
+				mentionsMe: a.id !== me && /@you\b/.test(text)
 			});
 		}
 		msgs.set(general, list);
@@ -233,7 +242,8 @@ export function mockBackend(): Backend {
 			status: c.status,
 			myId: c.myId,
 			memberCount: c.members.length,
-			channels: c.channels
+			channels: c.channels,
+			muted: muted.has(c.id)
 		})),
 		pending: [],
 		dmRequests: []
@@ -263,7 +273,8 @@ export function mockBackend(): Backend {
 			reactions: [],
 			removedByMods: false,
 			retracted: false,
-			mine: author.id === me
+			mine: author.id === me,
+			mentionsMe: author.id !== me && /@you\b/.test(text)
 		};
 		arr.push(m);
 		conv.msgs.set(channel, arr);
@@ -310,6 +321,20 @@ export function mockBackend(): Backend {
 		set_display_name: (a) => (profile.displayName = a.name),
 		update_settings: (a) => Object.assign(settings, a.settings),
 		change_passphrase: () => undefined,
+		update_prefs: (a) => Object.assign(profile.prefs, a.prefs),
+		set_muted: (a) => {
+			if (a.muted) muted.add(a.conv);
+			else muted.delete(a.conv);
+		},
+		touch: () => undefined,
+		set_busy: () => undefined,
+		notify: () => undefined,
+		set_badge: (a) => {
+			document.title = a.count ? `(${a.count}) Umbra` : 'Umbra';
+		},
+		copy_secret: () => {
+			throw 'demo mode: plain clipboard';
+		},
 		unlock_info: () => ({ methods: structuredClone(methods), requiredKey, retryAfter: 0, helloAvailable: true, fido2Available: true }),
 		unlock_slot: (a) => handlers.unlock({ passphrase: `slot ${a.id}` }),
 		enroll_method: (a) => {
@@ -520,6 +545,19 @@ export function mockBackend(): Backend {
 			const m = findMsg(get(conv), message) as any;
 			const b = m?._bytes as Uint8Array | undefined;
 			return b ? (b.slice().buffer as ArrayBuffer) : new ArrayBuffer(0);
+		},
+		async exportBackup() {
+			await new Promise((r) => setTimeout(r, 400));
+			return new TextEncoder().encode('UMBRABK1 demo backup: nothing real is stored in demo mode').buffer as ArrayBuffer;
+		},
+		async importBackup() {
+			created = true;
+			localStorage.setItem('umbra-demo', '1');
+			handlers.unlock({ passphrase: 'backup' });
+		},
+		async onLocked(cb) {
+			// Lets the demo show the automatic-lock screen: __umbraDemoLock('idle').
+			(window as unknown as Record<string, unknown>).__umbraDemoLock = cb;
 		}
 	};
 }

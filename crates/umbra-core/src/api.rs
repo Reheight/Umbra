@@ -54,6 +54,46 @@ impl Default for Settings {
     }
 }
 
+/// What a desktop notification may show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotifyMode {
+    Off,
+    /// "New message", with no names or text (safe on a lock screen).
+    #[default]
+    Private,
+    /// Sender, place and the start of the message.
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotifyOn {
+    /// Mentions, replies to you and direct messages.
+    #[default]
+    Mentions,
+    All,
+}
+
+/// Device-local preferences. Stored as JSON so fields can be added later
+/// without breaking older profiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Prefs {
+    /// Lock after this many minutes without input. 0 = never.
+    pub auto_lock_minutes: u32,
+    /// Lock when the operating system session locks or the machine sleeps.
+    pub lock_with_system: bool,
+    pub notifications: NotifyMode,
+    pub notify_on: NotifyOn,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { auto_lock_minutes: 15, lock_with_system: true, notifications: NotifyMode::Private, notify_on: NotifyOn::Mentions }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDto {
@@ -63,6 +103,7 @@ pub struct ProfileDto {
     /// Shareable contact card for DMs.
     pub card: String,
     pub settings: Settings,
+    pub prefs: Prefs,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -103,6 +144,8 @@ pub struct ConvSummary {
     pub my_id: String,
     pub member_count: usize,
     pub channels: Vec<ChannelDto>,
+    /// Notifications are silenced for this conversation on this device.
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -252,6 +295,10 @@ pub struct CommunityDto {
     pub epoch: u64,
     pub ledger_ops: usize,
     pub founder: String,
+    /// Shared blocklist URLs from community policy, and how many hashes the
+    /// last successful fetch gave this device.
+    pub blocklists: Vec<String>,
+    pub blocked_hashes: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -291,6 +338,8 @@ pub struct MessageDto {
     pub removed_by_mods: bool,
     pub retracted: bool,
     pub mine: bool,
+    /// Someone else's message that @-mentions the local user or replies to them.
+    pub mentions_me: bool,
 }
 
 /// UI → core: actions with string IDs.

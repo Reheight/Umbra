@@ -187,6 +187,23 @@ impl Ledger {
     }
 
     pub fn insert(&mut self, sop: SignedOp) -> Result<InsertOutcome, LedgerError> {
+        self.insert_inner(sop, true)
+    }
+
+    /// Rebuild a ledger from ops that this device already verified and kept
+    /// in its own authenticated store. Signatures are not checked again (that
+    /// is most of the cost of a replay); every other rule still applies.
+    /// Never use this for ops that came from the network.
+    pub fn load_trusted(&mut self, ops: Vec<SignedOp>) {
+        let mut keyed: Vec<((u64, OpHash), SignedOp)> = ops.into_iter().map(|o| ((o.op.lamport, o.hash()), o)).collect();
+        // Canonical order, so the state is folded once with no replays.
+        keyed.sort_by_key(|(k, _)| *k);
+        for (_, op) in keyed {
+            let _ = self.insert_inner(op, false);
+        }
+    }
+
+    fn insert_inner(&mut self, sop: SignedOp, verify: bool) -> Result<InsertOutcome, LedgerError> {
         let mut out = InsertOutcome::default();
         if sop.op.community != self.community {
             return Err(LedgerError::WrongCommunity);
@@ -199,7 +216,9 @@ impl Ledger {
         if matches!(sop.op.kind, OpKind::Genesis { .. }) && h != self.genesis_hash {
             return Err(LedgerError::BadGenesis);
         }
-        sop.verify().map_err(|_| LedgerError::BadSignature)?;
+        if verify {
+            sop.verify().map_err(|_| LedgerError::BadSignature)?;
+        }
 
         if sop.op.parents.iter().any(|p| !self.clocks.contains_key(p)) {
             if self.pending.len() >= MAX_PENDING {
@@ -468,6 +487,41 @@ mod tests {
         }
         .sign(&evil);
         assert!(matches!(l2.insert(fake), Err(LedgerError::BadGenesis)));
+    }
+
+    #[test]
+    fn trusted_load_matches_verified_replay() {
+        let mut s = setup(GovModel::FounderLed, 3);
+        let m0 = s.others[0].verifying_key().id();
+        let (op, _) = s.ledger.author(&s.founder, OpKind::Act(Action::Ban { member: m0, reason: "x".into() }), T0 + 50);
+        s.all_ops.push(op);
+        // A rejected op stays rejected when loaded without signature checks.
+        let (op, out) = s.ledger.author(&s.others[0], OpKind::SetProfile { display_name: "evil".into() }, T0 + 51);
+        assert_eq!(out.rejected.len(), 1);
+        s.all_ops.push(op);
+
+        let mut shuffled = s.all_ops.clone();
+        shuffled.reverse();
+        let mut t = Ledger::new(s.ledger.community(), s.ledger.genesis_hash());
+        t.load_trusted(shuffled);
+        assert_eq!(t.len(), s.ledger.len());
+        assert_eq!(
+            postcard::to_stdvec(t.state().unwrap()).unwrap(),
+            postcard::to_stdvec(s.ledger.state().unwrap()).unwrap()
+        );
+        assert_eq!(t.heads().collect::<Vec<_>>(), s.ledger.heads().collect::<Vec<_>>());
+
+        // Ops from another community or with a wrong genesis are still refused.
+        let other = HybridSigningKey::from_seed(&[77; 32]);
+        let (_, g2) = Ledger::found(
+            &other,
+            [43; 32],
+            Founding { name: "X".into(), model: GovModel::FounderLed, founder_name: "x".into(), relays: vec![], is_dm: false },
+            T0,
+        );
+        let mut u = Ledger::new(s.ledger.community(), s.ledger.genesis_hash());
+        u.load_trusted(vec![g2]);
+        assert!(u.is_empty());
     }
 
     #[test]

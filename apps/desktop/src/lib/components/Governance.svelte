@@ -45,7 +45,7 @@
 	// ---- policy editor ----
 	let rules = $state('');
 	let relays = $state('');
-	let blocklists = $state('');
+	let blocklists = $state(app.community?.blocklists.join('\n') ?? '');
 	let name = $state('');
 	let model = $state<GovModel['type']>('founderLed');
 	let threshold = $state(2);
@@ -350,7 +350,10 @@
 
 						<div class="card p-4">
 							<label class="label" for="bl">Shared blocklists</label>
-							<p class="mb-2 text-xs text-muted">URLs of hash blocklists. Each client filters matching attachments on its own device. Nothing is reported anywhere.</p>
+							<p class="mb-2 text-xs text-muted">URLs of hash blocklists: plain text, one SHA-256 (64 hex characters) per line. Each client fetches them through its own proxy settings and refuses matching files on its own device. Nothing is reported anywhere.</p>
+							{#if c.blocklists.length}
+								<p class="mb-2 text-xs text-secure" data-testid="blocklist-status">{c.blocklists.length} list{c.blocklists.length === 1 ? '' : 's'} in force · {c.blockedHashes} hash{c.blockedHashes === 1 ? '' : 'es'} loaded on this device</p>
+							{/if}
 							<textarea id="bl" class="input h-16 resize-y font-mono text-xs" bind:value={blocklists} placeholder="https://…"></textarea>
 							<div class="mt-2 flex justify-end">
 								<button

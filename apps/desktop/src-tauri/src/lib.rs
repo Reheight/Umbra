@@ -2,6 +2,7 @@
 //! storage and networking run in Rust. The webview only renders.
 
 mod auth;
+mod system;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -18,10 +19,12 @@ use umbra_core::{
 };
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_ledger::VoteChoice;
+use zeroize::Zeroizing;
 
 pub(crate) struct AppState {
     pub(crate) core: RwLock<Option<Core>>,
     pub(crate) data_dir: PathBuf,
+    pub(crate) activity: system::Activity,
 }
 
 pub(crate) type R<T> = Result<T, String>;
@@ -43,6 +46,7 @@ async fn profile_exists(s: State<'_, AppState>) -> R<bool> {
 
 #[tauri::command]
 async fn create_profile(s: State<'_, AppState>, passphrase: String, display_name: String, settings: Settings) -> R<String> {
+    let passphrase = Zeroizing::new(passphrase);
     if passphrase.chars().count() < 8 {
         return Err("passphrase must be at least 8 characters".into());
     }
@@ -60,6 +64,10 @@ async fn restore_profile(
     display_name: String,
     settings: Settings,
 ) -> R<()> {
+    let (passphrase, mnemonic) = (Zeroizing::new(passphrase), Zeroizing::new(mnemonic));
+    if passphrase.chars().count() < 8 {
+        return Err("passphrase must be at least 8 characters".into());
+    }
     let c = Core::restore(&s.data_dir, &passphrase, &mnemonic, &display_name, settings, PassphraseParams::INTERACTIVE)
         .await
         .map_err(e)?;
@@ -327,13 +335,15 @@ pub fn run() {
         )
         .init();
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // UMBRA_DATA_DIR lets you run several profiles side by side.
             let data_dir = match std::env::var_os("UMBRA_DATA_DIR") {
                 Some(d) => PathBuf::from(d),
                 None => app.path().app_data_dir()?.join("profile"),
             };
-            app.manage(AppState { core: RwLock::new(None), data_dir });
+            app.manage(AppState { core: RwLock::new(None), data_dir, activity: Default::default() });
+            system::spawn_watchdog(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -381,6 +391,15 @@ pub fn run() {
             decline_dm,
             call_key,
             call_signal,
+            system::touch,
+            system::set_busy,
+            system::update_prefs,
+            system::set_muted,
+            system::export_backup,
+            system::import_backup,
+            system::copy_secret,
+            system::notify,
+            system::set_badge,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Umbra")

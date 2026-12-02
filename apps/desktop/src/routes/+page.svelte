@@ -35,6 +35,12 @@
 		}
 	}
 
+	// While in a call the shell must not lock on idle or session lock.
+	$effect(() => {
+		const busy = call.active;
+		if (app.phase === 'ready') app.call('set_busy', { busy }).catch(() => {});
+	});
+
 	const relayOk = $derived(app.status.relays.some(([, ok]) => ok));
 </script>
 

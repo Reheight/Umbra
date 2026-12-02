@@ -1,0 +1,44 @@
+# Coverage-guided fuzz targets (cargo-fuzz / libFuzzer). Not part of the
+# main workspace: they need a nightly toolchain and are meant for Linux CI.
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run envelope
+#
+# The same properties run on stable, with random inputs, in
+# crates/*/tests/robustness.rs.
+[package]
+name = "umbra-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+umbra-proto = { path = "../crates/umbra-proto" }
+umbra-ledger = { path = "../crates/umbra-ledger" }
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "app_message"
+path = "fuzz_targets/app_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ledger_op"
+path = "fuzz_targets/ledger_op.rs"
+test = false
+doc = false
+bench = false

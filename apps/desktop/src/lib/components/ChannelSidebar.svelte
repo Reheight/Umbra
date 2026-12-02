@@ -108,6 +108,10 @@
 					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => (app.modal = 'channel')}>
 						<Icon name="plus" size={15} /> Create channel
 					</button>
+					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-bg-3" onclick={() => app.setMuted(c.id, !app.conv?.muted)}>
+						<Icon name={app.conv?.muted ? 'bell' : 'belloff'} size={15} />
+						{app.conv?.muted ? 'Unmute notifications' : 'Mute notifications'}
+					</button>
 					<div class="my-1 h-px bg-line"></div>
 					<button class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-danger hover:bg-danger hover:text-white" onclick={leave}>
 						<Icon name="logout" size={15} /> Leave community
@@ -150,7 +154,11 @@
 						>
 							<Icon name={icon(ch)} size={17} class="shrink-0 opacity-70" />
 							<span class="flex-1 truncate">{ch.name}</span>
-							{#if unread}<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.6rem] font-bold text-white">{unread}</span>{/if}
+							{#if app.mentionsFor(c.id, ch.id)}
+								<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.6rem] font-bold text-white" title="Mentions">{app.mentionsFor(c.id, ch.id)}</span>
+							{:else if unread}
+								<span class="size-2 rounded-full bg-text" title="{unread} unread"></span>
+							{/if}
 						</button>
 						{#if inCall.length}
 							<div class="mb-1 ml-7 flex flex-col gap-0.5">

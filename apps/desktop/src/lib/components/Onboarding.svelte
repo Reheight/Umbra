@@ -1,12 +1,11 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { errText } from '#lib/backend.ts';
-	import { copy } from '#lib/util.ts';
 	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import logo from '#lib/assets/favicon.svg';
 
-	type Step = 'welcome' | 'create' | 'restore' | 'mnemonic' | 'unlock';
+	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'mnemonic' | 'unlock';
 	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
 	let name = $state('');
 	let pass = $state('');
@@ -17,6 +16,8 @@
 	let relays = $state('http://127.0.0.1:7700');
 	let mnemonic = $state('');
 	let saved = $state(false);
+	let backupPass = $state('');
+	let backupFile = $state<File | null>(null);
 	let busy = $state(false);
 	let error = $state('');
 
@@ -63,6 +64,7 @@
 		if (!canCreate) return;
 		run(async () => {
 			mnemonic = await app.createProfile(pass, name.trim(), settings());
+			pass = pass2 = '';
 			step = 'mnemonic';
 		});
 	}
@@ -71,6 +73,31 @@
 		e.preventDefault();
 		run(() => app.restoreProfile(pass, phrase.trim().toLowerCase().replace(/\s+/g, ' '), name.trim() || 'anon', settings()));
 	}
+
+	const canImport = $derived(backupFile !== null && backupPass.length > 0 && pass.length >= 8 && pass === pass2);
+
+	function importBackup(e: SubmitEvent) {
+		e.preventDefault();
+		if (!canImport || !backupFile) return;
+		const file = backupFile;
+		run(async () => {
+			if (file.size > 512 * 1024 * 1024) throw 'That file is too large to be an Umbra backup.';
+			await app.importBackup(new Uint8Array(await file.arrayBuffer()), backupPass, pass);
+			backupPass = pass = pass2 = '';
+		});
+	}
+
+	async function copyPhrase() {
+		const secs = await app.copySecret(mnemonic).catch(() => undefined);
+		if (secs === undefined) app.toast('error', 'Could not copy. Write the phrase down instead.');
+		else if (secs === null) app.toast('warn', 'Copied. Clear your clipboard after saving it.');
+		else app.toast('info', `Copied. It is kept out of clipboard history and cleared in ${secs} seconds.`);
+	}
+
+	const LOCK_REASON: Record<string, string> = {
+		idle: 'Locked after a period without activity.',
+		system: 'Locked because the computer was locked or went to sleep.'
+	};
 
 	function unlock(e: SubmitEvent) {
 		e.preventDefault();
@@ -115,7 +142,10 @@
 
 	function finish() {
 		mnemonic = '';
-		run(() => app.enter());
+		run(() => app.enter()).then(() => {
+			// Locked itself while the phrase was on screen: go to the lock screen.
+			if (error === 'locked') app.phase = 'locked';
+		});
 	}
 </script>
 
@@ -139,6 +169,7 @@
 			<div class="flex flex-col gap-2">
 				<button class="btn btn-primary py-2.5" onclick={() => (step = 'create')}>Create a new identity</button>
 				<button class="btn py-2.5" onclick={() => (step = 'restore')}>Restore from recovery phrase</button>
+				<button class="btn py-2.5" onclick={() => (step = 'backup')}>Restore from a backup file</button>
 			</div>
 			{#if app.demo}
 				<p class="mt-5 flex items-start gap-2 rounded-lg bg-bg-3 p-3 text-xs text-muted">
@@ -209,6 +240,34 @@
 					</button>
 				</div>
 			</form>
+		{:else if step === 'backup'}
+			<form class="flex flex-col gap-4" onsubmit={importBackup} data-testid="import-backup">
+				<p class="text-sm text-muted">Restores your identity, community memberships, settings and any history saved in the file. Use this on one device only, and stop using the copy the backup came from.</p>
+				<div>
+					<label class="label" for="bfile">Backup file</label>
+					<input id="bfile" type="file" accept=".umbra,application/octet-stream" class="input text-sm file:mr-3 file:rounded file:border-0 file:bg-bg-4 file:px-2 file:py-1 file:text-text" onchange={(e) => (backupFile = e.currentTarget.files?.[0] ?? null)} />
+				</div>
+				<div>
+					<label class="label" for="bpass">Backup passphrase</label>
+					<input id="bpass" type="password" class="input" bind:value={backupPass} autocomplete="off" />
+					<p class="mt-1 text-xs text-faint">The one you chose when you saved the backup.</p>
+				</div>
+				<div>
+					<label class="label" for="npass">New passphrase for this device</label>
+					<input id="npass" type="password" class="input" bind:value={pass} autocomplete="new-password" />
+					<p class="mt-1 text-xs text-faint">At least 8 characters. Encrypts everything on this device.</p>
+				</div>
+				<div>
+					<label class="label" for="npass2">Confirm passphrase</label>
+					<input id="npass2" type="password" class="input" bind:value={pass2} autocomplete="new-password" />
+					{#if pass2 && pass !== pass2}<p class="mt-1 text-xs text-danger">Passphrases do not match</p>{/if}
+				</div>
+				{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
+				<div class="flex gap-2">
+					<button type="button" class="btn btn-ghost" onclick={() => (step = 'welcome')}>Back</button>
+					<button class="btn btn-primary flex-1" disabled={busy || !canImport}>{busy ? 'Restoring…' : 'Restore backup'}</button>
+				</div>
+			</form>
 		{:else if step === 'mnemonic'}
 			<h2 class="mb-1 font-bold">Your recovery phrase</h2>
 			<p class="mb-4 text-sm text-muted">This is the only way to recover your identity. Write it down offline. Anyone with it can impersonate you.</p>
@@ -217,7 +276,7 @@
 					<li class="flex gap-1.5 rounded px-1.5 py-1"><span class="w-5 text-right text-faint">{i + 1}</span>{w}</li>
 				{/each}
 			</ol>
-			<button class="btn btn-ghost mt-2 w-full text-xs" onclick={() => copy(mnemonic).then(() => app.toast('warn', 'Copied. Clear your clipboard after saving it.'))}>
+			<button class="btn btn-ghost mt-2 w-full text-xs" onclick={copyPhrase}>
 				<Icon name="copy" size={14} /> Copy to clipboard
 			</button>
 			<label class="mt-4 flex cursor-pointer items-center gap-2 text-sm">
@@ -226,6 +285,9 @@
 			<button class="btn btn-primary mt-4 w-full" disabled={!saved || busy} onclick={finish}>Continue</button>
 		{:else}
 			<form class="flex flex-col gap-4" onsubmit={unlock}>
+				{#if app.lockReason && LOCK_REASON[app.lockReason]}
+					<p class="flex items-center gap-2 rounded-lg bg-bg-3 p-2.5 text-sm text-muted" data-testid="lock-reason"><Icon name="clock" size={15} class="shrink-0 text-secure" /> {LOCK_REASON[app.lockReason]}</p>
+				{/if}
 				<div>
 					<label class="label" for="unlock">Passphrase</label>
 					<!-- svelte-ignore a11y_autofocus -->

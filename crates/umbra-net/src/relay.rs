@@ -141,3 +141,24 @@ pub async fn ws_recv(ws: &mut WsStream) -> Option<Result<WsServerMsg, RelayError
         }
     }
 }
+
+/// Download a small text document (such as a shared blocklist) through the
+/// same proxy settings as relay traffic. Reads at most `max` bytes.
+pub async fn fetch_text(socks5: Option<&str>, url: &str, max: usize) -> Result<String, RelayError> {
+    let u = url::Url::parse(url).map_err(|e| RelayError::Url(e.to_string()))?;
+    if !matches!(u.scheme(), "https" | "http") {
+        return Err(RelayError::Url(format!("unsupported scheme {}", u.scheme())));
+    }
+    let mut r = http_client(socks5)?.get(u).send().await?;
+    if !r.status().is_success() {
+        return Err(RelayError::Status(r.status().as_u16()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Err(RelayError::Url(format!("document is larger than {max} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
