@@ -41,7 +41,7 @@
 				<span class="block font-semibold">Lock with the computer</span>
 				<span class="block text-xs text-faint">Lock Umbra when you lock your session or the computer sleeps.</span>
 			</span>
-			<input type="checkbox" class="size-4 accent-[#8b7cf6]" checked={prefs.lockWithSystem} onchange={(e) => set({ lockWithSystem: e.currentTarget.checked })} />
+			<input type="checkbox" class="size-4 accent-accent" checked={prefs.lockWithSystem} onchange={(e) => set({ lockWithSystem: e.currentTarget.checked })} />
 		</label>
 	</div>
 	<p class="mt-2 text-xs text-faint">

@@ -49,18 +49,18 @@
 
 <svelte:window onclick={() => (menu = false)} />
 
-<aside class="flex w-60 shrink-0 flex-col bg-bg-1">
+<aside class="flex w-60 shrink-0 flex-col">
 	{#if isDm || !c}
-		<header class="flex h-12 items-center border-b border-bg-0 px-3 shadow-sm">
-			<button class="flex h-8 flex-1 items-center gap-2 rounded-md bg-bg-0 px-2 text-left text-sm text-muted" onclick={() => (app.modal = 'dm')}>
+		<header class="flex h-[3.75rem] items-center px-2">
+			<button class="flex h-8 flex-1 items-center gap-2 rounded-lg bg-bg-3 px-2.5 text-left text-sm text-muted hover:bg-bg-4" onclick={() => (app.modal = 'dm')}>
 				<Icon name="message" size={15} /> Start a conversation
 			</button>
 		</header>
 		<div class="flex-1 overflow-y-auto px-2 py-3">
 			{#if app.list.dmRequests.length}
-				<div class="label px-2">Message requests</div>
+				<div class="eyebrow px-2 pb-1">Message requests</div>
 				{#each app.list.dmRequests as r (r.id)}
-					<div class="mb-2 rounded-lg bg-bg-2 p-2.5 text-sm">
+					<div class="mb-2 rounded-xl border border-line bg-bg-1 p-2.5 text-sm">
 						<div class="font-semibold">{r.fromName}</div>
 						<div class="font-mono text-[0.7rem] text-faint">{shortFp(r.fingerprint)}</div>
 						{#if r.greeting}<p class="mt-1 text-muted">“{r.greeting}”</p>{/if}
@@ -71,22 +71,25 @@
 					</div>
 				{/each}
 			{/if}
-			<div class="label mt-1 px-2">Direct messages</div>
+			<div class="eyebrow mt-1 px-2 pb-1">Direct messages</div>
 			{#each app.dms as d (d.id)}
 				{@const active = d.id === app.activeConv}
-				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-2 hover:text-text'}" onclick={() => app.openConv(d.id)}>
+				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)}>
 					<Avatar id={d.id} name={d.name} size={32} />
 					<span class="flex-1 truncate">{d.name}</span>
 					{#if app.unreadFor(d.id)}<span class="size-2 rounded-full bg-danger"></span>{/if}
 				</button>
 			{:else}
-				<p class="px-2 text-sm text-faint">No conversations yet. Share your contact card from Settings, or paste someone else’s.</p>
+				<div class="mx-1 mt-1 rounded-xl border border-dashed border-bg-4 p-3 text-sm text-muted">
+					<p>No conversations yet.</p>
+					<p class="mt-1 text-xs text-faint">Share your contact card from Settings, or paste someone else’s with “Start a conversation”.</p>
+				</div>
 			{/each}
 		</div>
 	{:else}
 		<header class="relative">
 			<button
-				class="flex h-12 w-full items-center gap-2 border-b border-bg-0 px-4 text-left font-bold shadow-sm transition hover:bg-bg-2"
+				class="mt-2 flex h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-[1.02rem] font-semibold tracking-tight transition hover:bg-bg-3"
 				onclick={(e) => {
 					e.stopPropagation();
 					menu = !menu;
@@ -125,7 +128,7 @@
 				<p class="mb-3 rounded-lg bg-danger/10 p-2.5 text-xs text-danger">You were removed from this community. History stays readable on this device.</p>
 			{/if}
 			<button
-				class="mb-3 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left {app.view === 'governance' ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-2 hover:text-text'}"
+				class="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left {app.view === 'governance' ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
 				onclick={() => (app.view = 'governance')}
 			>
 				<Icon name="scale" size={17} />
@@ -134,7 +137,7 @@
 			</button>
 
 			{#each categories as [cat, chans] (cat)}
-				<button class="flex w-full items-center gap-0.5 px-1 pt-3 pb-1 text-[0.7rem] font-bold tracking-wider text-faint uppercase hover:text-muted" onclick={() => (collapsed[cat] = !collapsed[cat])}>
+				<button class="eyebrow flex w-full items-center gap-1 px-1 pt-4 pb-1 capitalize hover:text-muted" onclick={() => (collapsed[cat] = !collapsed[cat])}>
 					<Icon name="chevron" size={12} class="transition {collapsed[cat] ? '-rotate-90' : ''}" />
 					{cat}
 				</button>
@@ -144,11 +147,11 @@
 					{@const inCall = ch.kind === 'voice' ? call.inChannel(c.id, ch.id) : []}
 					{#if !collapsed[cat] || active || unread}
 						<button
-							class="group mb-px flex w-full items-center gap-1.5 rounded-md px-2 py-[5px] text-left {active
+							class="group mb-px flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left {active
 								? 'bg-bg-3 text-text'
 								: unread
-									? 'font-semibold text-text hover:bg-bg-2'
-									: 'text-muted hover:bg-bg-2 hover:text-text'} {call.channel === ch.id ? 'text-secure' : ''}"
+									? 'font-semibold text-text hover:bg-bg-3/70'
+									: 'text-muted hover:bg-bg-3/70 hover:text-text'} {call.channel === ch.id ? 'text-secure' : ''}"
 							onclick={() => openChannel(ch)}
 							title={ch.topic || ch.name}
 						>
@@ -157,7 +160,7 @@
 							{#if app.mentionsFor(c.id, ch.id)}
 								<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.6rem] font-bold text-white" title="Mentions">{app.mentionsFor(c.id, ch.id)}</span>
 							{:else if unread}
-								<span class="size-2 rounded-full bg-text" title="{unread} unread"></span>
+								<span class="size-2 rounded-full bg-accent" title="{unread} unread"></span>
 							{/if}
 						</button>
 						{#if inCall.length}
@@ -194,8 +197,8 @@
 		</div>
 	{/if}
 
-	<footer class="flex items-center gap-2 bg-bg-0/60 px-2 py-2">
-		<button class="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1 text-left hover:bg-bg-3" onclick={() => (app.modal = 'settings')} title="Your identity">
+	<footer class="mx-2 mb-2 flex items-center gap-1 rounded-xl border border-line bg-bg-1 p-1.5">
+		<button class="flex min-w-0 flex-1 items-center gap-2 rounded-lg p-1 text-left hover:bg-bg-3" onclick={() => (app.modal = 'settings')} title="Your identity">
 			<div class="relative">
 				<Avatar id={me?.id ?? app.profile?.homeId ?? 'x'} name={me?.name ?? app.profile?.displayName ?? '?'} size={32} />
 				<span class="absolute -right-0.5 -bottom-0.5 size-3.5 rounded-full border-[3px] border-bg-1 bg-ok"></span>

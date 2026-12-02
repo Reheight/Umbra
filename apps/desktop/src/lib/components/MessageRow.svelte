@@ -2,7 +2,7 @@
 	import { app } from '#lib/state.svelte.ts';
 	import { errText } from '#lib/backend.ts';
 	import { P, hasPerm, type Attachment, type Message } from '#lib/types.ts';
-	import { fmtBytes, fmtFull, fmtStamp, fmtTime, hexColor } from '#lib/util.ts';
+	import { fmtBytes, fmtFull, fmtStamp, fmtTime, inkColor } from '#lib/util.ts';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 
@@ -15,7 +15,7 @@
 	const editing = $derived(app.editing === msg.id);
 	const canModerate = $derived(hasPerm(app.community?.myPerms ?? 0, P.DELETE_MESSAGES));
 	const hidden = $derived(msg.retracted || msg.removedByMods);
-	const nameColor = $derived(hexColor(msg.authorColor));
+	const nameColor = $derived(inkColor(msg.authorColor));
 
 	function startEdit() {
 		draft = msg.text;
@@ -96,7 +96,7 @@
 </script>
 
 <div
-	class="group relative flex gap-4 px-4 hover:bg-bg-2/60 {grouped ? 'py-0.5' : 'mt-3 pt-1 pb-0.5'} {app.highlight === msg.id ? 'flash' : ''} {app.replyTo?.id === msg.id
+	class="group relative flex gap-3.5 px-4 hover:bg-bg-3/40 {grouped ? 'py-0.5' : 'mt-3 pt-1 pb-0.5'} {app.highlight === msg.id ? 'flash' : ''} {app.replyTo?.id === msg.id
 		? 'bg-accent/8 shadow-[inset_2px_0_0_var(--color-accent)]'
 		: msg.mentionsMe
 			? 'bg-warn/6 shadow-[inset_2px_0_0_var(--color-warn)]'
@@ -123,7 +123,7 @@
 			>
 				<Icon name="reply" size={13} class="shrink-0 -scale-x-100" />
 				{#if parent}
-					<span class="font-semibold" style:color={hexColor(parent.authorColor)}>{parent.authorName}</span>
+					<span class="font-semibold" style:color={inkColor(parent.authorColor)}>{parent.authorName}</span>
 					<span class="truncate">{parent.retracted ? 'deleted message' : parent.text}</span>
 				{:else}
 					<span class="italic">Original message not loaded</span>

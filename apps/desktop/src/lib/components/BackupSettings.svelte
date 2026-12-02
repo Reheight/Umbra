@@ -58,7 +58,7 @@
 		{#if pass && pass.length < 8}<p class="text-xs text-danger">At least 8 characters</p>{/if}
 		{#if pass2 && pass !== pass2}<p class="text-xs text-danger">Passphrases do not match</p>{/if}
 		<label class="flex cursor-pointer items-start gap-2 text-sm">
-			<input type="checkbox" class="mt-0.5 size-4 accent-[#8b7cf6]" bind:checked={history} />
+			<input type="checkbox" class="mt-0.5 size-4 accent-accent" bind:checked={history} />
 			<span>
 				Include message history
 				<span class="block text-xs text-muted">Without it the backup is small and restores your memberships only. Downloaded files are never included.</span>

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { P, hasPerm, type ActionInput, type Member } from '#lib/types.ts';
-	import { fmtDay, hexColor } from '#lib/util.ts';
+	import { fmtDay, inkColor } from '#lib/util.ts';
 	import Modal from './Modal.svelte';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
@@ -68,7 +68,7 @@
 						{@const has = m.roles.includes(r.id)}
 						<button
 							class="chip border transition {has ? 'border-current' : 'border-transparent opacity-60 hover:opacity-100'}"
-							style:color={hexColor(r.color)}
+							style:color={inkColor(r.color)}
 							disabled={!hasPerm(perms, P.MANAGE_ROLES)}
 							onclick={() => {
 								const action: ActionInput = { type: has ? 'unassignRole' : 'assignRole', member: m.id, role: r.id };

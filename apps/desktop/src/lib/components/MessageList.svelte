@@ -142,6 +142,8 @@
 	}
 
 	function onScroll() {
+		// A scroll event can still be queued when the list is torn down (switching conversations).
+		if (!viewport) return;
 		scrollTop = viewport.scrollTop;
 		viewH = viewport.clientHeight;
 		atBottom = viewport.scrollHeight - scrollTop - viewH < 48;
@@ -232,7 +234,7 @@
 	</div>
 
 	{#if !atBottom}
-		<button class="pop absolute right-5 bottom-3 flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-bg-0 shadow-lg shadow-black/40" onclick={toBottom}>
+		<button class="pop absolute right-5 bottom-3 flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent shadow-lg shadow-black/25" onclick={toBottom}>
 			<Icon name="arrowdown" size={14} /> Jump to present
 		</button>
 	{/if}

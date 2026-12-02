@@ -25,13 +25,13 @@
 </script>
 
 <section class="flex min-w-0 flex-1 flex-col bg-bg-2">
-	<header class="flex h-12 shrink-0 items-center gap-2 border-b border-bg-0 px-4 shadow-sm">
+	<header class="bar">
 		{#if isDm}
 			<Avatar id={app.activeConv ?? ''} name={app.conv?.name ?? ''} size={24} />
-			<h2 class="font-bold">{app.conv?.name}</h2>
+			<h2 class="font-semibold tracking-tight">{app.conv?.name}</h2>
 		{:else if ch}
 			<Icon name={ch.kind === 'announcement' ? 'megaphone' : 'hash'} size={20} class="text-faint" />
-			<h2 class="font-bold">{ch.name}</h2>
+			<h2 class="font-semibold tracking-tight">{ch.name}</h2>
 			{#if ch.topic}
 				<div class="mx-2 h-5 w-px bg-line"></div>
 				<p class="truncate text-sm text-muted" title={ch.topic}>{ch.topic}</p>
@@ -45,8 +45,8 @@
 			<button class="icon-btn {app.showMembers ? 'on' : ''}" title="Member list" onclick={() => (app.showMembers = !app.showMembers)}><Icon name="users" size={19} /></button>
 		{/if}
 		<div class="relative">
-			<input class="h-7 w-40 rounded-md bg-bg-0 pr-7 pl-2 text-sm transition-all outline-none placeholder:text-faint focus:w-60" placeholder="Search" bind:value={query} oninput={search} />
-			<span class="pointer-events-none absolute top-1.5 right-2 text-faint"><Icon name="search" size={15} /></span>
+			<input class="h-8 w-40 rounded-lg border border-line bg-bg-1 pr-7 pl-2.5 text-sm transition-all outline-none placeholder:text-faint focus:w-60" placeholder="Search" bind:value={query} oninput={search} />
+			<span class="pointer-events-none absolute top-2 right-2 text-faint"><Icon name="search" size={15} /></span>
 		</div>
 	</header>
 
@@ -57,10 +57,10 @@
 					<MessageList messages={log.messages} loading={log.loading} loadedAll={log.loadedAll} onLoadOlder={() => app.loadOlder()}>
 						{#snippet header()}
 							<div class="px-4 pt-10 pb-4">
-								<div class="mb-3 grid size-16 place-items-center rounded-full bg-bg-4">
-									<Icon name={isDm ? 'lock' : 'hash'} size={34} />
+								<div class="mb-3 grid size-14 place-items-center rounded-[18px] bg-accent/15 text-accent">
+									<Icon name={isDm ? 'lock' : 'hash'} size={28} />
 								</div>
-								<h1 class="text-3xl font-bold">{isDm ? app.conv?.name : `Welcome to #${ch.name}`}</h1>
+								<h1 class="text-2xl font-semibold tracking-tight">{isDm ? app.conv?.name : `Welcome to #${ch.name}`}</h1>
 								<p class="mt-1 text-muted">
 									{isDm
 										? 'This conversation is end-to-end encrypted. Verify fingerprints out of band to rule out impersonation.'
@@ -72,12 +72,32 @@
 				{/key}
 				<Composer />
 			{:else}
-				<div class="grid flex-1 place-items-center text-muted">No channel selected</div>
+				{#if !app.community}
+					<div class="flex flex-1 flex-col justify-end gap-5 p-4" role="status" aria-label="Loading conversation" data-testid="chat-skeleton">
+						{#each [62, 38, 75, 46, 58] as w, i (i)}
+							<div class="flex gap-3.5">
+								<div class="skeleton size-10 shrink-0 rounded-full!"></div>
+								<div class="flex flex-1 flex-col gap-2 pt-1">
+									<div class="skeleton h-3 w-28"></div>
+									<div class="skeleton h-3" style="width:{w}%"></div>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<div class="grid flex-1 place-items-center p-6">
+						<div class="max-w-sm text-center">
+							<div class="mx-auto mb-3 grid size-14 place-items-center rounded-[18px] bg-bg-3 text-faint"><Icon name="hash" size={26} /></div>
+							<h2 class="text-lg font-semibold tracking-tight">No text channels here</h2>
+							<p class="mt-1 text-sm text-muted">This community has no text channel you can open. Someone with the right role can add one from the menu under the community name.</p>
+						</div>
+					</div>
+				{/if}
 			{/if}
 		</div>
 
 		{#if app.searchResults}
-			<aside class="flex w-96 shrink-0 flex-col border-l border-bg-0 bg-bg-1">
+			<aside class="flex w-96 shrink-0 flex-col border-l border-line bg-bg-1">
 				<header class="flex items-center gap-2 px-4 py-3">
 					<h3 class="flex-1 text-sm font-semibold">{app.searchResults.length} result{app.searchResults.length === 1 ? '' : 's'}</h3>
 					<button

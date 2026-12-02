@@ -4,7 +4,7 @@
 	import { copy } from '#lib/util.ts';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
-	import SettingsModal from './SettingsModal.svelte';
+	import SettingsPage from './SettingsPage.svelte';
 	import MemberModal from './MemberModal.svelte';
 
 	const close = () => (app.modal = null);
@@ -99,7 +99,7 @@
 </script>
 
 {#if m === 'settings'}
-	<SettingsModal onclose={close} />
+	<SettingsPage onclose={close} />
 {:else if m === 'create'}
 	<Modal title="Create a community" subtitle="You become its founder. Its governance rules live in a signed ledger every member checks for themselves." onclose={close}>
 		<label class="label" for="cn">Name</label>

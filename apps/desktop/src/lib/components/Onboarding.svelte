@@ -3,7 +3,7 @@
 	import { errText } from '#lib/backend.ts';
 	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
-	import logo from '#lib/assets/favicon.svg';
+	import Logo from './Logo.svelte';
 
 	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'mnemonic' | 'unlock';
 	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
@@ -150,11 +150,11 @@
 </script>
 
 <div class="relative grid h-full place-items-center overflow-y-auto bg-bg-0 p-6">
-	<div class="pointer-events-none absolute inset-0 opacity-60" style="background: radial-gradient(60rem 30rem at 20% 0%, #8b7cf622, transparent 60%), radial-gradient(50rem 30rem at 90% 100%, #5eead414, transparent 60%)"></div>
+	<div class="pointer-events-none absolute inset-0 opacity-60" style="background: radial-gradient(60rem 30rem at 20% 0%, color-mix(in oklab, var(--color-accent) 14%, transparent), transparent 60%), radial-gradient(50rem 30rem at 90% 100%, color-mix(in oklab, var(--color-secure) 8%, transparent), transparent 60%)"></div>
 
-	<div class="pop card relative w-full max-w-[460px] p-7 shadow-2xl shadow-black/60">
+	<div class="pop card relative w-full max-w-[460px] p-7 shadow-2xl shadow-black/25">
 		<div class="mb-6 flex items-center gap-3">
-			<img src={logo} alt="" class="size-11" />
+			<div class="grid size-11 place-items-center rounded-[14px] bg-bg-3"><Logo size={30} /></div>
 			<div>
 				<h1 class="text-xl font-bold tracking-tight">Umbra</h1>
 				<p class="text-sm text-muted">Anonymous · post-quantum · self-governed</p>
@@ -280,7 +280,7 @@
 				<Icon name="copy" size={14} /> Copy to clipboard
 			</button>
 			<label class="mt-4 flex cursor-pointer items-center gap-2 text-sm">
-				<input type="checkbox" bind:checked={saved} class="size-4 accent-[#8b7cf6]" /> I saved my recovery phrase somewhere safe
+				<input type="checkbox" bind:checked={saved} class="size-4 accent-accent" /> I saved my recovery phrase somewhere safe
 			</label>
 			<button class="btn btn-primary mt-4 w-full" disabled={!saved || busy} onclick={finish}>Continue</button>
 		{:else}

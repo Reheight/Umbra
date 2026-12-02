@@ -24,7 +24,7 @@
 	onmousedown={(e) => e.target === e.currentTarget && onclose()}
 >
 	<div
-		class="pop card flex max-h-[88vh] w-full flex-col overflow-hidden shadow-2xl shadow-black/50"
+		class="pop card flex max-h-[88vh] w-full flex-col overflow-hidden shadow-2xl shadow-black/30"
 		style="max-width:{width}px"
 		role="dialog"
 		aria-modal="true"

@@ -62,6 +62,8 @@ export class App {
 	view = $state<View>('chat');
 	community = $state<Community | null>(null);
 	modal = $state<ModalKind>(null);
+	/** Ctrl+K quick switcher. */
+	switcher = $state(false);
 	toasts = $state<Toast[]>([]);
 	replyTo = $state<Message | null>(null);
 	editing = $state<string | null>(null);
@@ -195,6 +197,7 @@ export class App {
 		this.replyTo = null;
 		this.editing = null;
 		this.modal = null;
+		this.switcher = false;
 		this.unread = {};
 		this.mentions = {};
 		this.typing = {};

@@ -1,23 +1,52 @@
 @import 'tailwindcss';
 
 @theme {
-	--color-bg-0: #0b0c12;
-	--color-bg-1: #11131c;
-	--color-bg-2: #161926;
-	--color-bg-3: #1d2131;
-	--color-bg-4: #252a3d;
-	--color-line: #262b3d;
-	--color-text: #e6e8f0;
-	--color-muted: #8a90a6;
-	--color-faint: #5d6378;
-	--color-accent: #8b7cf6;
-	--color-accent-2: #a597ff;
-	--color-secure: #5eead4;
-	--color-warn: #f0b232;
-	--color-danger: #f2617a;
-	--color-ok: #4ade80;
+	/* Surfaces, darkest to lightest in the dark theme. bg-0 is the app base,
+	   bg-2 the raised sheet that holds content, bg-3/4 are controls on top. */
+	--color-bg-0: #0c0d10;
+	--color-bg-1: #111216;
+	--color-bg-2: #16181d;
+	--color-bg-3: #1e2027;
+	--color-bg-4: #2a2d36;
+	--color-line: #262931;
+	--color-text: #ececf1;
+	--color-muted: #9395a3;
+	--color-faint: #62646f;
+	--color-accent: #9d8cff;
+	--color-accent-2: #b5a8ff;
+	/* Teal is reserved for "this is protected" indicators. */
+	--color-secure: #4fd1b8;
+	--color-warn: #e8b04a;
+	--color-danger: #f0647c;
+	--color-ok: #4cc38a;
+	/* Text on an accent fill, and text on the fixed pastel avatar colours. */
+	--color-on-accent: #0c0d10;
+	--color-ink: #0c0d10;
+	/* How much of a member-chosen colour survives in name text (see inkColor). */
+	--name-keep: 100%;
 	--font-sans: 'Inter', 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
 	--font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, Consolas, monospace;
+}
+
+:root[data-theme='light'] {
+	--color-bg-0: #eeeef2;
+	--color-bg-1: #f5f5f8;
+	--color-bg-2: #ffffff;
+	--color-bg-3: #ecebf1;
+	--color-bg-4: #dfdee7;
+	--color-line: #dcdbe4;
+	--color-text: #1b1b22;
+	--color-muted: #5c5d6b;
+	--color-faint: #8b8c99;
+	--color-accent: #6a55e0;
+	--color-accent-2: #5946c9;
+	--color-secure: #0f8a76;
+	--color-warn: #a86a00;
+	--color-danger: #cf3050;
+	--color-ok: #1f8f55;
+	--color-on-accent: #ffffff;
+	--name-keep: 55%;
+	color-scheme: light;
 }
 
 @layer base {
@@ -30,7 +59,18 @@
 		font-size: 14.5px;
 		-webkit-font-smoothing: antialiased;
 		overflow: hidden;
+	}
+	html {
 		color-scheme: dark;
+	}
+	/* Everything is sized in rem, so density is one root font size. */
+	html[data-density='compact'],
+	html[data-density='compact'] body {
+		font-size: 13.5px;
+	}
+	html[data-density='roomy'],
+	html[data-density='roomy'] body {
+		font-size: 15.5px;
 	}
 	::selection {
 		background: color-mix(in oklab, var(--color-accent) 45%, transparent);
@@ -69,14 +109,14 @@
 			transform 0.06s;
 	}
 	.btn:hover:not(:disabled) {
-		background: color-mix(in oklab, var(--color-bg-4) 80%, white);
+		background: color-mix(in oklab, var(--color-bg-4) 86%, var(--color-text));
 	}
 	.btn:active:not(:disabled) {
 		transform: translateY(1px);
 	}
 	.btn-primary {
 		background: var(--color-accent);
-		color: #0b0c12;
+		color: var(--color-on-accent);
 	}
 	.btn-primary:hover:not(:disabled) {
 		background: var(--color-accent-2);
@@ -111,12 +151,10 @@
 	}
 	.label {
 		display: block;
-		font-size: 0.7rem;
-		font-weight: 700;
-		letter-spacing: 0.06em;
-		text-transform: uppercase;
+		font-size: 0.8rem;
+		font-weight: 600;
 		color: var(--color-muted);
-		margin-bottom: 0.35rem;
+		margin-bottom: 0.4rem;
 	}
 	.icon-btn {
 		display: inline-grid;
@@ -151,7 +189,31 @@
 	.card {
 		background: var(--color-bg-2);
 		border: 1px solid var(--color-line);
-		border-radius: 0.75rem;
+		border-radius: 0.9rem;
+	}
+	/* The raised pane that holds the conversation or governance view. */
+	.sheet {
+		background: var(--color-bg-2);
+		border: 1px solid var(--color-line);
+		border-radius: 0.9rem;
+		overflow: hidden;
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+	}
+	/* Small section heading in side lists (channel categories, member roles). */
+	.eyebrow {
+		font-size: 0.72rem;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		color: var(--color-faint);
+	}
+	.bar {
+		display: flex;
+		height: 3.25rem;
+		flex-shrink: 0;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0 1rem;
+		border-bottom: 1px solid var(--color-line);
 	}
 	.kbd {
 		font-family: var(--font-mono);
@@ -254,6 +316,28 @@
 	color: inherit;
 }
 
+@keyframes shimmer {
+	0%,
+	100% {
+		opacity: 0.55;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+/* Placeholder block shown while content loads. */
+.skeleton {
+	border-radius: 0.4rem;
+	background: var(--color-bg-3);
+	animation: shimmer 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+	.skeleton,
+	.pop,
+	.typing-dot {
+		animation: none;
+	}
+}
 @keyframes pop {
 	from {
 		opacity: 0;

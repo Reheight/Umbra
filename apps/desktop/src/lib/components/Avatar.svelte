@@ -6,7 +6,7 @@
 </script>
 
 <div
-	class="grid shrink-0 place-items-center rounded-full font-semibold text-[#0b0c12] select-none {ring ? 'ring-2 ring-secure ring-offset-2 ring-offset-bg-1' : ''}"
+	class="grid shrink-0 place-items-center rounded-full font-semibold text-ink select-none {ring ? 'ring-2 ring-secure ring-offset-2 ring-offset-bg-1' : ''}"
 	style="width:{size}px;height:{size}px;background:{bg};font-size:{Math.round(size * 0.38)}px"
 	title={name}
 >

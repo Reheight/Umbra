@@ -23,6 +23,15 @@ export function hexColor(c: number | null | undefined): string | undefined {
 	return '#' + c.toString(16).padStart(6, '0');
 }
 
+/**
+ * A member- or role-chosen colour used as text. Pale picks are unreadable on a
+ * light surface, so the theme decides how much of the colour to keep.
+ */
+export function inkColor(c: number | null | undefined): string | undefined {
+	const hex = hexColor(c);
+	return hex && `color-mix(in oklab, ${hex} var(--name-keep, 100%), var(--color-text))`;
+}
+
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 const fullFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short' });

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { P, PERM_LABELS, hasPerm, modelLabel, togglePerm, type GovModel, type Proposal, type Role, type VoteChoice } from '#lib/types.ts';
-	import { fmtFull, fmtRelative, hexColor, shortFp } from '#lib/util.ts';
+	import { fmtFull, fmtRelative, hexColor, inkColor, shortFp } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 
@@ -26,12 +26,12 @@
 	// ---- roles editor ----
 	let editRole = $state<Role | null>(null);
 	let roleName = $state('');
-	let roleColor = $state('#8b7cf6');
+	let roleColor = $state('#9d8cff');
 	let rolePerms = $state(0);
 	function startRole(r: Role | null) {
 		editRole = r;
 		roleName = r?.name ?? 'New role';
-		roleColor = hexColor(r?.color) ?? '#8b7cf6';
+		roleColor = hexColor(r?.color) ?? '#9d8cff';
 		rolePerms = r?.perms ?? P.SEND_MESSAGES + P.VOTE + P.PROPOSE;
 	}
 	function saveRole() {
@@ -87,7 +87,7 @@
 
 {#if c}
 	<section class="flex min-w-0 flex-1 flex-col bg-bg-2">
-		<header class="flex h-12 shrink-0 items-center gap-2 border-b border-bg-0 px-4 shadow-sm">
+		<header class="bar">
 			<Icon name="scale" size={20} class="text-faint" />
 			<h2 class="font-bold">Governance</h2>
 			<div class="mx-2 h-5 w-px bg-line"></div>
@@ -218,7 +218,7 @@
 									<label class="flex cursor-pointer items-center gap-2 text-sm">
 										<input
 											type="checkbox"
-											class="size-4 accent-[#8b7cf6]"
+											class="size-4 accent-accent"
 											checked={Math.floor(rolePerms / P[k]) % 2 === 1}
 											onchange={(e) => (rolePerms = togglePerm(rolePerms, P[k], e.currentTarget.checked))}
 										/>
@@ -242,7 +242,7 @@
 						<div class="card mb-2 flex items-center gap-3 p-3">
 							<span class="size-3 rounded-full" style="background:{hexColor(r.color)}"></span>
 							<div class="flex-1">
-								<div class="font-medium" style:color={hexColor(r.color)}>{r.name}</div>
+								<div class="font-medium" style:color={inkColor(r.color)}>{r.name}</div>
 								<div class="text-xs text-faint">
 									{c.members.filter((m) => m.roles.includes(r.id)).length} members ·
 									{hasPerm(r.perms, P.ADMIN) ? 'all permissions' : PERM_LABELS.filter(([k]) => k !== 'ADMIN' && hasPerm(r.perms, P[k])).length + ' permissions'}
@@ -266,7 +266,7 @@
 									<span class="font-mono">{shortFp(m.fingerprint)}</span>
 									{#each m.roles as rid (rid)}
 										{@const r = c.roles.find((x) => x.id === rid)}
-										{#if r}<span class="chip py-0" style:color={hexColor(r.color)}>{r.name}</span>{/if}
+										{#if r}<span class="chip py-0" style:color={inkColor(r.color)}>{r.name}</span>{/if}
 									{/each}
 								</div>
 							</div>
@@ -309,8 +309,8 @@
 								<label class="mt-3 flex items-center gap-3 text-sm">Approvals needed <input type="number" min="1" max="15" class="input w-20" bind:value={threshold} /></label>
 							{:else if model === 'democracy' || model === 'liquid'}
 								<div class="mt-3 grid grid-cols-2 gap-4 text-sm">
-									<label>Quorum: <b>{quorum}%</b><input type="range" min="1" max="100" bind:value={quorum} class="w-full accent-[#8b7cf6]" /></label>
-									<label>Pass threshold: <b>{pass}%</b><input type="range" min="50" max="100" bind:value={pass} class="w-full accent-[#8b7cf6]" /></label>
+									<label>Quorum: <b>{quorum}%</b><input type="range" min="1" max="100" bind:value={quorum} class="w-full accent-accent" /></label>
+									<label>Pass threshold: <b>{pass}%</b><input type="range" min="50" max="100" bind:value={pass} class="w-full accent-accent" /></label>
 								</div>
 							{/if}
 							<div class="mt-3 flex justify-end">

@@ -101,14 +101,14 @@
 	}}
 >
 	{#if app.replyTo}
-		<div class="flex items-center gap-2 rounded-t-lg bg-bg-2 px-3 py-1.5 text-xs text-muted">
+		<div class="flex items-center gap-2 rounded-t-xl bg-bg-3 px-3 py-1.5 text-xs text-muted">
 			<Icon name="reply" size={13} class="-scale-x-100" /> Replying to <span class="font-semibold text-text">{app.replyTo.authorName}</span>
 			<span class="flex-1 truncate opacity-70">{app.replyTo.text}</span>
 			<button class="hover:text-text" onclick={() => (app.replyTo = null)} aria-label="Cancel reply"><Icon name="x" size={14} /></button>
 		</div>
 	{/if}
 	{#if files.length}
-		<div class="flex gap-2 overflow-x-auto bg-bg-3 p-2 {app.replyTo ? '' : 'rounded-t-lg'}">
+		<div class="flex gap-2 overflow-x-auto bg-bg-3 p-2 {app.replyTo ? '' : 'rounded-t-xl'}">
 			{#each files as f, i (i)}
 				<div class="relative flex w-44 shrink-0 items-center gap-2 rounded-md bg-bg-2 p-2 text-xs">
 					<Icon name="file" size={22} class="shrink-0 text-accent" />
@@ -123,7 +123,7 @@
 			{/each}
 		</div>
 	{/if}
-	<div class="flex items-end gap-1 bg-bg-3 px-2 {app.replyTo || files.length ? 'rounded-b-lg' : 'rounded-lg'} {canSend ? '' : 'opacity-60'}">
+	<div class="flex items-end gap-1 border border-line bg-bg-1 px-2 transition-colors focus-within:border-accent/60 {app.replyTo || files.length ? 'rounded-b-xl' : 'rounded-xl'} {canSend ? '' : 'opacity-60'}">
 		<button class="icon-btn mb-1.5 shrink-0" onclick={() => picker.click()} disabled={!canSend || !canAttach} title="Attach files (encrypted, up to 25 MB)">
 			<Icon name="paperclip" size={19} />
 		</button>
@@ -139,7 +139,7 @@
 			rows="1"
 			class="max-h-80 min-h-11 flex-1 resize-none bg-transparent py-2.5 text-[0.95rem] leading-6 outline-none placeholder:text-faint"
 		></textarea>
-		<button class="icon-btn mb-1.5 shrink-0 {text.trim() || files.length ? 'text-accent' : ''}" onclick={submit} disabled={!canSend || sending} title="Send">
+		<button class="icon-btn mb-1.5 shrink-0 {text.trim() || files.length ? 'bg-accent! text-on-accent!' : ''}" onclick={submit} disabled={!canSend || sending} title="Send">
 			<Icon name="send" size={18} />
 		</button>
 	</div>
