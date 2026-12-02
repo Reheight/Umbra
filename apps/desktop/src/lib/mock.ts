@@ -544,7 +544,12 @@ export function mockBackend(): Backend {
 		accept_dm: () => undefined,
 		decline_dm: () => undefined,
 		call_key: () => ({ epoch: 42, key: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) }),
-		call_signal: () => undefined
+		call_signal: () => undefined,
+		call_servers: () => ({ ice: [], sfu: [] }),
+		sfu_labels: () => ({ mine: '00', labels: [] }),
+		sfu_join: () => {
+			throw new Error('no relay in the demo');
+		}
 	};
 
 	return {

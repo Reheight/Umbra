@@ -317,6 +317,28 @@ async fn call_key(s: State<'_, AppState>, conv: String, channel: String) -> R<Ca
 }
 
 #[tauri::command]
+async fn call_servers(s: State<'_, AppState>, conv: String) -> R<umbra_core::CallServersDto> {
+    core(&s).await?.call_servers(&conv).await.map_err(e)
+}
+
+#[tauri::command]
+async fn sfu_join(s: State<'_, AppState>, conv: String, relay: String, secret: String, offer: String) -> R<String> {
+    core(&s).await?.sfu_join(&conv, &relay, &secret, &offer).await.map_err(e)
+}
+
+#[derive(serde::Serialize)]
+struct SfuLabels {
+    mine: String,
+    labels: Vec<(String, String)>,
+}
+
+#[tauri::command]
+async fn sfu_labels(s: State<'_, AppState>, conv: String, secret: String) -> R<SfuLabels> {
+    let (mine, labels) = core(&s).await?.sfu_labels(&conv, &secret).await.map_err(e)?;
+    Ok(SfuLabels { mine, labels })
+}
+
+#[tauri::command]
 async fn call_signal(
     s: State<'_, AppState>,
     conv: String,
@@ -401,6 +423,9 @@ pub fn run() {
             system::copy_secret,
             system::notify,
             system::set_badge,
+            call_servers,
+            sfu_join,
+            sfu_labels,
             devices::devices,
             devices::rename_device,
             devices::revoke_device,

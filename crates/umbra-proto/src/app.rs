@@ -73,4 +73,8 @@ pub enum CallKind {
     Ice { candidate: String },
     State { muted: bool, video: bool, screen: bool },
     Heartbeat,
+    /// The sender is on a relay's media forwarder. `relay` is one of the
+    /// community's relays and `secret` (hex) names the room and labels each
+    /// member's streams there.
+    Sfu { relay: String, secret: String },
 }

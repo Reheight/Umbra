@@ -34,6 +34,7 @@ use crate::{
     markdown,
 };
 
+mod calls;
 mod devices;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 

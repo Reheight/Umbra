@@ -3,6 +3,7 @@
 	import { P, hasPerm } from '#lib/types.ts';
 	import { fmtBytes } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
+	import Avatar from './Avatar.svelte';
 
 	let text = $state('');
 	let files = $state<File[]>([]);
@@ -38,6 +39,42 @@
 		queueMicrotask(() => input?.focus());
 	});
 
+	// @mention autocomplete: the word after an `@` just before the caret.
+	let at = $state<{ start: number; query: string } | null>(null);
+	let pick = $state(0);
+	const options = $derived.by(() => {
+		if (!at || !app.community) return [];
+		const q = at.query.toLowerCase();
+		const c = app.community;
+		const out: { id: string; name: string; color: number | null }[] = c.members
+			.filter((m) => m.id !== c.myId && m.name.toLowerCase().includes(q))
+			.sort((a, b) => Number(b.name.toLowerCase().startsWith(q)) - Number(a.name.toLowerCase().startsWith(q)) || a.name.localeCompare(b.name))
+			.map((m) => ({ id: m.id, name: m.name, color: m.color }));
+		if (!app.conv?.isDm && hasPerm(perms, P.MANAGE_COMMUNITY) && 'everyone'.startsWith(q)) out.push({ id: 'everyone', name: 'everyone', color: null });
+		return out.slice(0, 8);
+	});
+
+	function track() {
+		const caret = input.selectionStart ?? text.length;
+		const m = /(^|\s)@([^@\n]{0,32})$/.exec(text.slice(0, caret));
+		const next = m ? { start: caret - m[2].length - 1, query: m[2] } : null;
+		if (next?.query !== at?.query) pick = 0;
+		at = next;
+	}
+
+	function choose(name: string) {
+		if (!at) return;
+		const caret = input.selectionStart ?? text.length;
+		const before = text.slice(0, at.start) + '@' + name + ' ';
+		text = before + text.slice(caret);
+		at = null;
+		queueMicrotask(() => {
+			input.focus();
+			input.setSelectionRange(before.length, before.length);
+			grow();
+		});
+	}
+
 	function grow() {
 		input.style.height = 'auto';
 		input.style.height = Math.min(input.scrollHeight, 320) + 'px';
@@ -62,6 +99,23 @@
 	}
 
 	function key(e: KeyboardEvent) {
+		if (at && options.length) {
+			if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+				e.preventDefault();
+				pick = (pick + (e.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+				return;
+			}
+			if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing) {
+				e.preventDefault();
+				choose(options[pick].name);
+				return;
+			}
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				at = null;
+				return;
+			}
+		}
 		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 			e.preventDefault();
 			submit();
@@ -123,6 +177,35 @@
 			{/each}
 		</div>
 	{/if}
+	{#if at && options.length}
+		<div class="relative">
+			<ul class="absolute right-0 bottom-1 left-0 z-20 overflow-hidden rounded-xl border border-line bg-bg-1 p-1 shadow-xl" role="listbox" id="mention-list" aria-label="Mention a member" data-testid="mention-list">
+				{#each options as o, i (o.id)}
+					<li role="option" aria-selected={i === pick} id="mention-{i}">
+						<button
+							type="button"
+							tabindex="-1"
+							class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm {i === pick ? 'bg-bg-3 text-text' : 'text-muted'}"
+							onmousedown={(e) => {
+								e.preventDefault();
+								choose(o.name);
+							}}
+							onmouseenter={() => (pick = i)}
+						>
+							{#if o.id === 'everyone'}
+								<span class="grid size-6 place-items-center rounded-full bg-bg-4 text-faint"><Icon name="users" size={14} /></span>
+								<span class="flex-1 truncate">@everyone</span>
+								<span class="text-xs text-faint">Notifies all members</span>
+							{:else}
+								<Avatar id={o.id} name={o.name} size={24} color={o.color} />
+								<span class="flex-1 truncate">{o.name}</span>
+							{/if}
+						</button>
+					</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
 	<div class="flex items-end gap-1 border border-line bg-bg-1 px-2 transition-colors focus-within:border-accent/60 {app.replyTo || files.length ? 'rounded-b-xl' : 'rounded-xl'} {canSend ? '' : 'opacity-60'}">
 		<button class="icon-btn mb-1.5 shrink-0" onclick={() => picker.click()} disabled={!canSend || !canAttach} title="Attach files (encrypted, up to 25 MB)">
 			<Icon name="paperclip" size={19} />
@@ -131,8 +214,21 @@
 		<textarea
 			bind:this={input}
 			bind:value={text}
-			oninput={grow}
+			oninput={() => {
+				grow();
+				track();
+			}}
 			onkeydown={key}
+			onkeyup={(e) => {
+				if (e.key.startsWith('Arrow') && !(at && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) track();
+			}}
+			onclick={track}
+			onblur={() => (at = null)}
+			role="combobox"
+			aria-expanded={!!at && options.length > 0}
+			aria-controls="mention-list"
+			aria-autocomplete="list"
+			aria-activedescendant={at && options.length ? `mention-${pick}` : undefined}
 			onpaste={paste}
 			disabled={!canSend}
 			{placeholder}

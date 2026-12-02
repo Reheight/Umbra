@@ -11,11 +11,13 @@
 //! reporting member) to meet their own legal duties without being able to read
 //! anything.
 
+pub mod media;
+
 use std::{
     collections::HashSet,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -38,7 +40,10 @@ use rusqlite::{Connection, params};
 use tokio::sync::broadcast;
 use umbra_proto::{
     MailboxId, pow,
-    relay_api::{FetchRequest, FetchResponse, POW_HEADER, PostResponse, RelayInfo, StoredBlob, WsClientMsg, WsServerMsg},
+    relay_api::{
+        FetchRequest, FetchResponse, MEDIA_POW_TAG, MEDIA_STAMP_WINDOW_SECS, POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin, StoredBlob,
+        WsClientMsg, WsServerMsg,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -51,6 +56,10 @@ pub struct RelayConfig {
     pub max_per_mailbox: usize,
     pub admin_token: Option<String>,
     pub policy_url: String,
+    /// Run a TURN/STUN server for calls.
+    pub turn: Option<media::TurnConfig>,
+    /// Forward media for large calls.
+    pub sfu: Option<media::SfuConfig>,
 }
 
 impl Default for RelayConfig {
@@ -64,6 +73,8 @@ impl Default for RelayConfig {
             max_per_mailbox: 20_000,
             admin_token: None,
             policy_url: String::new(),
+            turn: None,
+            sfu: None,
         }
     }
 }
@@ -76,6 +87,8 @@ struct Metrics {
     ws_clients: AtomicU64,
     takedowns: AtomicU64,
     expired: AtomicU64,
+    turn_creds: AtomicU64,
+    sfu_joins: AtomicU64,
 }
 
 pub struct Relay {
@@ -83,6 +96,8 @@ pub struct Relay {
     db: Mutex<Connection>,
     tx: broadcast::Sender<Arc<StoredBlob>>,
     metrics: Metrics,
+    turn: OnceLock<media::Turn>,
+    sfu: OnceLock<media::Sfu>,
 }
 
 pub type Shared = Arc<Relay>;
@@ -103,7 +118,37 @@ impl Relay {
              CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);",
         )?;
         let (tx, _) = broadcast::channel(4096);
-        Ok(Arc::new(Self { cfg, db: Mutex::new(conn), tx, metrics: Metrics::default() }))
+        Ok(Arc::new(Self { cfg, db: Mutex::new(conn), tx, metrics: Metrics::default(), turn: OnceLock::new(), sfu: OnceLock::new() }))
+    }
+
+    /// Start the TURN server and the forwarder if they are configured. Until
+    /// this is called the media endpoints answer "not found".
+    pub async fn start_media(&self) -> anyhow::Result<()> {
+        if let Some(cfg) = &self.cfg.turn
+            && self.turn.get().is_none()
+        {
+            let t = media::Turn::start(cfg).await?;
+            tracing::info!(port = t.port(), public_ip = %cfg.public_ip, "turn server listening");
+            let _ = self.turn.set(t);
+        }
+        if let Some(cfg) = &self.cfg.sfu
+            && self.sfu.get().is_none()
+        {
+            let s = media::Sfu::start(cfg)?;
+            tracing::info!(addr = %s.addr(), "media forwarder listening");
+            let _ = self.sfu.set(s);
+        }
+        Ok(())
+    }
+
+    /// UDP port of the running TURN server.
+    pub fn turn_port(&self) -> Option<u16> {
+        self.turn.get().map(|t| t.port())
+    }
+
+    /// UDP address the forwarder tells clients to send media to.
+    pub fn sfu_addr(&self) -> Option<std::net::SocketAddr> {
+        self.sfu.get().map(|s| s.addr())
     }
 
     fn now() -> i64 {
@@ -182,6 +227,8 @@ pub fn router(relay: Shared) -> Router {
         .route("/v1/mbox/{mailbox}", post(post_blob))
         .route("/v1/fetch", post(fetch))
         .route("/v1/ws", get(ws))
+        .route("/v1/turn", post(turn_creds))
+        .route("/v1/sfu/{room}", post(sfu_join))
         .route("/v1/admin/blob/{env_id}", delete(takedown))
         .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(max + 1024))
@@ -219,6 +266,8 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
         max_blob: r.cfg.max_blob,
         ttl_secs: r.cfg.ttl_secs,
         policy_url: r.cfg.policy_url.clone(),
+        turn: r.turn.get().is_some(),
+        sfu: r.sfu.get().is_some(),
     })
 }
 
@@ -247,6 +296,67 @@ async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: Hea
             bin(&PostResponse { seq })
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Proof of work for a media endpoint, over the request body.
+async fn media_pow(r: &Shared, headers: &HeaderMap, body: &Bytes) -> bool {
+    let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let (body, bits) = (body.clone(), r.cfg.pow_bits);
+    let ok = tokio::task::spawn_blocking(move || pow::verify(&MEDIA_POW_TAG, &body, nonce, bits)).await.unwrap_or(false);
+    if !ok {
+        r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
+fn fresh(ts: u64) -> bool {
+    (Relay::now() as u64).abs_diff(ts) <= MEDIA_STAMP_WINDOW_SECS
+}
+
+/// Hand out time-limited TURN credentials to anyone who did the work.
+async fn turn_creds(State(r): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(turn) = r.turn.get() else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(ts) = body.get(..8).filter(|_| body.len() == 16).map(|b| u64::from_be_bytes(b.try_into().unwrap_or_default())) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !fresh(ts) {
+        return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
+    }
+    if !media_pow(&r, &headers, &body).await {
+        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    }
+    match turn.credentials() {
+        Ok(c) => {
+            r.metrics.turn_creds.fetch_add(1, Ordering::Relaxed);
+            axum::Json(c).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Join a forwarding room with an SDP offer; the answer comes back.
+async fn sfu_join(State(r): State<Shared>, Path(room): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(sfu) = r.sfu.get() else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(room) = parse32(&room) else { return (StatusCode::BAD_REQUEST, "bad room").into_response() };
+    if body.len() > 64 * 1024 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(req) = serde_json::from_slice::<SfuJoin>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
+    if !fresh(req.ts) || req.sid.is_empty() || req.sid.len() > 64 || !req.sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !media_pow(&r, &headers, &body).await {
+        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    }
+    match sfu.join(room, req.sid, &req.offer) {
+        Ok(answer) => {
+            r.metrics.sfu_joins.fetch_add(1, Ordering::Relaxed);
+            axum::Json(SfuAnswer { answer }).into_response()
+        }
+        Err(media::SfuError::BadOffer) => (StatusCode::BAD_REQUEST, "bad offer").into_response(),
+        Err(media::SfuError::Full) => (StatusCode::SERVICE_UNAVAILABLE, "room is full").into_response(),
+        Err(media::SfuError::Down) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -290,14 +400,19 @@ async fn metrics(State(r): State<Shared>) -> String {
     let blobs: i64 = r.db.lock().query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0)).unwrap_or(0);
     format!(
         "umbra_relay_posts_total {}\numbra_relay_fetches_total {}\numbra_relay_pow_rejected_total {}\n\
-         umbra_relay_ws_clients {}\numbra_relay_takedowns_total {}\numbra_relay_expired_total {}\numbra_relay_blobs {}\n",
+         umbra_relay_ws_clients {}\numbra_relay_takedowns_total {}\numbra_relay_expired_total {}\numbra_relay_blobs {}\n\
+         umbra_relay_turn_credentials_total {}\numbra_relay_sfu_joins_total {}\numbra_relay_sfu_clients {}\numbra_relay_sfu_frames_total {}\n",
         m.posts.load(Ordering::Relaxed),
         m.fetches.load(Ordering::Relaxed),
         m.rejected_pow.load(Ordering::Relaxed),
         m.ws_clients.load(Ordering::Relaxed),
         m.takedowns.load(Ordering::Relaxed),
         m.expired.load(Ordering::Relaxed),
-        blobs
+        blobs,
+        m.turn_creds.load(Ordering::Relaxed),
+        m.sfu_joins.load(Ordering::Relaxed),
+        r.sfu.get().map_or(0, |s| s.clients()),
+        r.sfu.get().map_or(0, |s| s.forwarded.load(Ordering::Relaxed)),
     )
 }
 

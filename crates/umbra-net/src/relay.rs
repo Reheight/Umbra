@@ -5,7 +5,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use umbra_proto::{
     MailboxId, pow,
-    relay_api::{FetchRequest, FetchResponse, POW_HEADER, PostResponse, RelayInfo, WsClientMsg, WsServerMsg},
+    relay_api::{
+        FetchRequest, FetchResponse, MEDIA_POW_TAG, POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin, TurnCreds, WsClientMsg, WsServerMsg, media_stamp,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +95,42 @@ impl RelayClient {
             return Err(RelayError::Status(r.status().as_u16()));
         }
         Ok(postcard::from_bytes(&r.bytes().await?)?)
+    }
+
+    /// POST to a media endpoint with proof of work over the body.
+    async fn media_post(&self, path: &str, body: Vec<u8>, pow_bits: u32) -> Result<reqwest::Response, RelayError> {
+        let body = std::sync::Arc::new(body);
+        let b2 = body.clone();
+        let nonce = tokio::task::spawn_blocking(move || pow::solve(&MEDIA_POW_TAG, &b2, pow_bits))
+            .await
+            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let r = self.http.post(format!("{}{path}", self.base)).header(POW_HEADER, nonce.to_string()).body(body.as_ref().clone()).send().await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        Ok(r)
+    }
+
+    /// Time-limited credentials for the relay's TURN server.
+    pub async fn turn_credentials(&self, pow_bits: u32) -> Result<TurnCreds, RelayError> {
+        let stamp = media_stamp(umbra_proto::now_ms() / 1000, umbra_crypto::random_bytes::<8>());
+        Ok(self.media_post("/v1/turn", stamp.to_vec(), pow_bits).await?.json().await?)
+    }
+
+    /// Join a forwarding room with an SDP offer. Returns the SDP answer.
+    pub async fn sfu_join(&self, room: &[u8; 32], sid: &str, offer: &str, pow_bits: u32) -> Result<String, RelayError> {
+        let body = serde_json::to_vec(&SfuJoin { sid: sid.to_owned(), offer: offer.to_owned(), ts: umbra_proto::now_ms() / 1000 })
+            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let a: SfuAnswer = self.media_post(&format!("/v1/sfu/{}", hex::encode(room)), body, pow_bits).await?.json().await?;
+        Ok(a.answer)
+    }
+
+    /// The host part of the relay's address, as it goes into a `turn:` URI.
+    /// `None` for addresses a WebRTC stack cannot reach, such as onion services.
+    pub fn media_host(&self) -> Option<String> {
+        let u = url::Url::parse(&self.base).ok()?;
+        let h = u.host_str()?;
+        (!h.ends_with(".onion")).then(|| h.to_owned())
     }
 
     fn ws_url(&self) -> Result<url::Url, RelayError> {

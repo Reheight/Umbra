@@ -41,6 +41,12 @@
 		<span class="chip hidden text-secure lg:inline-flex" title="Messages are encrypted to MLS epoch {app.community?.epoch} with a post-quantum hybrid ciphersuite">
 			<Icon name="shieldcheck" size={13} /> PQ · epoch {app.community?.epoch ?? '–'}
 		</span>
+		{#if isDm && app.conv}
+			{@const c = app.conv}
+			<button class="icon-btn" title={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-label={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-pressed={c.muted} onclick={() => app.setMuted(c.id, !c.muted)} data-testid="dm-mute">
+				<Icon name={c.muted ? 'belloff' : 'bell'} size={19} class={c.muted ? 'text-warn' : ''} />
+			</button>
+		{/if}
 		{#if !isDm}
 			<button class="icon-btn {app.showMembers ? 'on' : ''}" title="Member list" onclick={() => (app.showMembers = !app.showMembers)}><Icon name="users" size={19} /></button>
 		{/if}

@@ -152,6 +152,24 @@ impl NetHub {
         Ok(b)
     }
 
+    /// TURN/STUN entries and forwarder availability for one relay:
+    /// `(host, turn credentials, forwards media)`.
+    pub async fn media_offer(&self, relay: &str) -> Result<(String, Option<umbra_proto::relay_api::TurnCreds>, bool), RelayError> {
+        let (client, cache) = self.client(relay);
+        let host = client.media_host().ok_or_else(|| RelayError::Url("not reachable for media".into()))?;
+        let info = client.info().await?;
+        *cache.lock() = Some(info.pow_bits.min(28));
+        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits.min(28)).await?) } else { None };
+        Ok((host, creds, info.sfu))
+    }
+
+    /// Join a relay's forwarding room. Returns the SDP answer.
+    pub async fn sfu_join(&self, relay: &str, room: &[u8; 32], sid: &str, offer: &str) -> Result<String, RelayError> {
+        let (client, cache) = self.client(relay);
+        let bits = Self::pow_bits(&client, &cache).await?;
+        client.sfu_join(room, sid, offer, bits).await
+    }
+
     /// Write to one relay. Returns the relay-assigned sequence number.
     pub async fn post(&self, relay: &str, mailbox: MailboxId, blob: Vec<u8>) -> Result<u64, RelayError> {
         let (client, cache) = self.client(relay);

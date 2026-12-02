@@ -1,15 +1,27 @@
-// Voice/video calls: a WebRTC full mesh (up to MESH_LIMIT people) with SFrame
-// end-to-end encryption on every frame. Signaling travels inside the
-// community's MLS group (call_signal), so relays never see SDP or ICE.
+// Voice/video calls with SFrame end-to-end encryption on every frame.
+// Signaling travels inside the community's MLS group (call_signal), so relays
+// never see who is calling whom.
+//
+// Small calls are a WebRTC full mesh (up to MESH_LIMIT people). When one more
+// person joins, everyone moves to a media forwarder (SFU) on one of the
+// community's relays: a single connection each, and the relay passes on
+// frames it cannot decrypt. A member announces the move with an `sfu` signal
+// carrying a random secret; the room and each member's stream label derive
+// from it, so the relay cannot tell which community or member a stream is.
 //
 // To avoid offer glare, for each pair the member with the smaller id offers.
 // Newcomers broadcast `join`; everyone already in the call answers with a
 // directed `heartbeat` so the newcomer learns who is there.
 
 import { app } from './state.svelte';
-import type { CallKey, CallSignal, CoreEvent } from './types';
+import type { CallKey, CallServers, CallSignal, CoreEvent } from './types';
 
-export const MESH_LIMIT = 6;
+/** People in a mesh call before it moves to a relay's forwarder. */
+export const MESH_LIMIT = (() => {
+	// Development builds can lower this to try the forwarder with few windows.
+	const dev = import.meta.env.DEV && typeof localStorage !== 'undefined' ? Number(localStorage.getItem('umbra-dev-mesh-limit')) : 0;
+	return dev >= 2 ? dev : 6;
+})();
 const HEARTBEAT_MS = 5000;
 const PEER_TIMEOUT_MS = 16000;
 
@@ -89,6 +101,18 @@ class CallController {
 	private attached = new WeakSet<object>();
 	private audioCtx: AudioContext | null = null;
 	private pendingIce = new Map<string, RTCIceCandidateInit[]>();
+	/** Our member id in the call's own community, which need not be the one on screen. */
+	private me = '';
+	/** 'sfu' once the call has moved to a relay's media forwarder. */
+	mode = $state<'mesh' | 'sfu'>('mesh');
+	/** TURN/STUN servers and forwarders offered by this community's relays. */
+	private servers: CallServers = { ice: [], sfu: [] };
+	private sfu: { relay: string; secret: string } | null = null;
+	private sfuPc: RTCPeerConnection | null = null;
+	private sfuGen = 0;
+	/** Stream label in the forwarding room -> member id. */
+	private labels = new Map<string, string>();
+	private receivers = new Map<string, RTCRtpReceiver[]>();
 
 	get active() {
 		return this.conv !== null;
@@ -105,7 +129,7 @@ class CallController {
 		const now = Date.now();
 		const list = (this.roster[`${conv}:${channel}`] ?? []).filter((p) => now - p.seen < PEER_TIMEOUT_MS);
 		if (this.conv === conv && this.channel === channel && app.profile) {
-			const me = app.community?.myId ?? '';
+			const me = this.me;
 			if (!list.some((p) => p.id === me)) list.unshift({ id: me, name: app.community?.members.find((m) => m.id === me)?.name ?? app.profile.displayName, seen: now });
 		}
 		return list;
@@ -161,8 +185,13 @@ class CallController {
 			return;
 		}
 		const occupants = this.inChannel(conv, channel).length;
-		if (occupants >= MESH_LIMIT) {
-			app.toast('warn', `Mesh calls are limited to ${MESH_LIMIT} people. The relay SFU for larger calls is not available yet.`);
+		// Ask the community's relays what they offer; never wait long for it.
+		const servers = await Promise.race([
+			app.call<CallServers>('call_servers', { conv }).catch(() => null),
+			new Promise<null>((r) => setTimeout(() => r(null), 8000))
+		]);
+		if (occupants >= MESH_LIMIT && !servers?.sfu.length) {
+			app.toast('warn', `This call already has ${MESH_LIMIT} people, and none of this community's relays forwards media for larger calls.`);
 			return;
 		}
 		if (!(await this.ensure(withVideo ? ['mic', 'cam'] : ['mic']))) return;
@@ -177,12 +206,25 @@ class CallController {
 			app.toast('error', mediaError(e, 'microphone'));
 			return;
 		}
+		try {
+			// Personas differ per community, and the user may look at another
+			// community during the call, so ask for this one's id.
+			this.me = (await app.call<{ myId: string }>('community', { conv })).myId;
+		} catch (e) {
+			this.local.getTracks().forEach((t) => t.stop());
+			this.local = null;
+			this.connecting = false;
+			app.toast('error', `Could not join the call: ${e}`);
+			return;
+		}
 		this.conv = conv;
 		this.channel = channel;
 		this.channelName = name;
 		this.video = withVideo;
 		this.muted = false;
 		this.screen = false;
+		this.mode = 'mesh';
+		this.servers = servers ?? { ice: [], sfu: [] };
 		this.worker = new Worker(new URL('./sframe.worker.ts', import.meta.url), { type: 'module' });
 		this.worker.onmessage = (ev) => {
 			const d = ev.data;
@@ -191,15 +233,18 @@ class CallController {
 		this.e2ee = { encrypted: 0, decrypted: 0, failed: 0, noKey: 0 };
 		this.timers.push(setInterval(() => this.pollStats(), 2000));
 		await this.refreshKey();
-		this.watchSpeaking(this.local, () => app.community?.myId ?? '');
+		this.watchSpeaking(this.local, () => this.me);
 		await this.signal(null, { type: 'join', video: withVideo });
 		this.timers.push(setInterval(() => this.tick(), HEARTBEAT_MS));
 		this.connecting = false;
+		// One person too many for a mesh: move the call to a forwarder.
+		if (occupants >= MESH_LIMIT && this.mode === 'mesh') await this.startSfu();
 		const s = app.profile?.settings;
-		if (s?.anonymity === 'high' && s.iceServers.every((u) => !u.startsWith('turn'))) {
-			app.toast('warn', 'High anonymity uses relay-only ICE. Add a TURN server in Settings or peers cannot connect.');
-		} else if (s && s.iceServers.length === 0) {
-			app.toast('info', 'No STUN/TURN server configured: calls only connect between peers that can reach each other directly (e.g. the same network).');
+		const hasTurn = this.servers.ice.some((i) => i.urls.some((u) => u.startsWith('turn'))) || !!s?.iceServers.some((u) => u.startsWith('turn'));
+		if (s?.anonymity === 'high' && !hasTurn) {
+			app.toast('warn', 'High anonymity only connects calls through a TURN server, and none of this community\'s relays runs one. Add one in Settings or peers cannot connect.');
+		} else if (s && !hasTurn && s.iceServers.length === 0) {
+			app.toast('info', 'No relay here offers TURN: calls only connect between peers that can reach each other directly (for example on the same network).');
 		}
 	}
 
@@ -212,6 +257,9 @@ class CallController {
 		this.timers = [];
 		for (const p of this.peers) p.pc?.close();
 		this.peers = [];
+		this.closeSfu();
+		this.sfu = null;
+		this.mode = 'mesh';
 		this.local?.getTracks().forEach((t) => t.stop());
 		this.screenTrack?.stop();
 		this.screenTrack = null;
@@ -220,7 +268,7 @@ class CallController {
 		this.worker = null;
 		this.audioCtx?.close().catch(() => {});
 		this.audioCtx = null;
-		this.see(conv, channel, app.community?.myId ?? '', '', true);
+		this.see(conv, channel, this.me, '', true);
 		this.conv = null;
 		this.channel = null;
 		this.expanded = false;
@@ -240,6 +288,37 @@ class CallController {
 	private async pollStats() {
 		this.worker?.postMessage({ type: 'stats' });
 		let sent = 0;
+		if (this.sfuPc) {
+			try {
+				(await this.sfuPc.getStats()).forEach((s: any) => {
+					if (s.type === 'outbound-rtp') sent += s.packetsSent ?? 0;
+				});
+			} catch {
+				/* closed */
+			}
+			for (const p of this.peers) {
+				let a = 0,
+					v = 0,
+					f = 0;
+				for (const rc of this.receivers.get(p.id) ?? []) {
+					try {
+						(await rc.getStats()).forEach((s: any) => {
+							if (s.type !== 'inbound-rtp') return;
+							if (s.kind === 'audio') a += s.bytesReceived ?? 0;
+							else {
+								v += s.bytesReceived ?? 0;
+								f += s.framesDecoded ?? 0;
+							}
+						});
+					} catch {
+						/* stopped */
+					}
+				}
+				p.rxAudio = a;
+				p.rxVideo = v;
+				p.framesDecoded = f;
+			}
+		}
 		for (const p of this.peers) {
 			if (!p.pc) continue;
 			try {
@@ -354,6 +433,8 @@ class CallController {
 	}
 
 	private async setVideoTrack(t: MediaStreamTrack | null) {
+		const own = this.sfuPc?.getTransceivers().find((x) => x.direction === 'sendonly' && x.receiver.track.kind === 'video');
+		await own?.sender.replaceTrack(t);
 		for (const p of this.peers) {
 			const tr = p.pc?.getTransceivers().find((x) => x.receiver.track.kind === 'video');
 			await tr?.sender.replaceTrack(t);
@@ -372,22 +453,36 @@ class CallController {
 		if (s.type === 'leave') this.see(e.conv, e.channel, e.from, e.fromName, true);
 		else this.see(e.conv, e.channel, e.from, e.fromName);
 		if (e.conv !== this.conv || e.channel !== this.channel) return;
-		const myId = app.community?.myId;
+		const myId = this.me;
 		if (!myId || e.from === myId) return;
 
 		if (s.type === 'leave') {
 			this.dropPeer(e.from);
 			return;
 		}
+		if (s.type === 'sfu') {
+			// Two people may start the move at once: the smaller secret wins.
+			if (this.mode === 'mesh' || (this.sfu && s.secret < this.sfu.secret)) this.enterSfu(s.relay, s.secret).catch((err) => console.warn('sfu', err));
+		}
 		let p = this.peers.find((x) => x.id === e.from);
 		if (!p) {
-			if (this.peers.length + 1 >= MESH_LIMIT) return;
+			if (this.mode === 'mesh' && this.peers.length + 1 >= MESH_LIMIT) {
+				// One too many for a mesh. Whoever has the smallest id moves the
+				// call to a forwarder; the newcomer waits for that signal.
+				if (s.type !== 'sfu' && [...this.peers.map((x) => x.id), e.from].every((id) => myId < id)) this.startSfu().catch(() => {});
+				// With no forwarder to move to, the call stays full. Otherwise
+				// keep what this person tells us; the move is about to happen.
+				if (this.mode === 'mesh' && !this.servers.sfu.length) return;
+			}
 			p = this.addPeer(e.from, e.fromName);
 			// Let a newcomer know we're here; they may need to offer to us.
 			if (s.type === 'join') this.signal(e.from, { type: 'state', muted: this.muted, video: this.video, screen: this.screen }).catch(() => {});
-			if (myId < e.from) this.offer(p).catch((err) => console.warn('offer', err));
+			if (this.mode === 'mesh' && this.peers.length <= MESH_LIMIT - 1 && myId < e.from) this.offer(p).catch((err) => console.warn('offer', err));
+			if (this.mode === 'sfu' && ![...this.labels.values()].includes(e.from)) this.loadLabels().catch(() => {});
 		}
+		if (this.mode === 'sfu' && this.sfu && s.type === 'join') this.signal(e.from, { type: 'sfu', ...this.sfu }).catch(() => {});
 		p.lastSeen = Date.now();
+		if (this.mode === 'sfu' && (s.type === 'offer' || s.type === 'answer' || s.type === 'ice')) return;
 		switch (s.type) {
 			case 'state':
 				p.muted = s.muted;
@@ -447,23 +542,147 @@ class CallController {
 		p?.pc?.close();
 		this.peers = this.peers.filter((x) => x.id !== id);
 		this.pendingIce.delete(id);
+		this.receivers.delete(id);
 	}
 
-	private makePc(p: Peer): RTCPeerConnection {
+	private rtcConfig(): RTCConfiguration & { encodedInsertableStreams?: boolean } {
 		const s = app.profile?.settings;
-		const high = s?.anonymity === 'high';
-		const iceServers = (s?.iceServers ?? []).map((u) => {
+		const mine = (s?.iceServers ?? []).map((u) => {
 			// turn:user:pass@host:port
 			const m = /^(turns?):([^:@]+):([^@]+)@(.+)$/.exec(u);
 			return m ? { urls: `${m[1]}:${m[4]}`, username: m[2], credential: m[3] } : { urls: u };
 		});
 		const cfg: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
-			iceServers,
-			iceTransportPolicy: high ? 'relay' : 'all',
+			iceServers: [...mine, ...this.servers.ice],
+			iceTransportPolicy: s?.anonymity === 'high' ? 'relay' : 'all',
 			bundlePolicy: 'max-bundle'
 		};
 		if (!supportsScript) cfg.encodedInsertableStreams = true;
-		const pc = new RTCPeerConnection(cfg);
+		return cfg;
+	}
+
+	// ---- forwarder (SFU) mode ------------------------------------------
+
+	/** Move the call to a forwarder on one of the community's relays. */
+	private async startSfu() {
+		const relay = [...this.servers.sfu].sort()[0];
+		if (!relay || this.mode === 'sfu') return;
+		const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+		await this.enterSfu(relay, secret);
+	}
+
+	private closeSfu() {
+		this.sfuGen++;
+		this.sfuPc?.close();
+		this.sfuPc = null;
+		this.receivers.clear();
+	}
+
+	private async loadLabels() {
+		if (!this.conv || !this.sfu) return '';
+		const l = await app.call<{ mine: string; labels: [string, string][] }>('sfu_labels', { conv: this.conv, secret: this.sfu.secret });
+		this.labels = new Map(l.labels);
+		return l.mine;
+	}
+
+	private async enterSfu(relay: string, secret: string) {
+		if (!this.conv || this.sfu?.secret === secret) return;
+		const conv = this.conv;
+		for (const p of this.peers) {
+			p.pc?.close();
+			p.pc = null;
+			p.stream = new MediaStream();
+			p.state = 'new';
+		}
+		this.pendingIce.clear();
+		this.closeSfu();
+		const gen = this.sfuGen;
+		this.mode = 'sfu';
+		this.sfu = { relay, secret };
+		this.signal(null, { type: 'sfu', relay, secret }).catch(() => {});
+		this.broadcastState();
+		try {
+			await this.loadLabels();
+			if (gen !== this.sfuGen) return;
+			const pc = new RTCPeerConnection(this.rtcConfig());
+			this.sfuPc = pc;
+			// The forwarder offers other people's tracks over this channel.
+			const dc = pc.createDataChannel('umbra');
+			let chain: Promise<unknown> = Promise.resolve();
+			dc.onmessage = (ev) => {
+				chain = chain
+					.then(async () => {
+						const m = JSON.parse(ev.data);
+						if (m?.type !== 'offer' || pc.signalingState === 'closed') return;
+						await pc.setRemoteDescription(m);
+						await pc.setLocalDescription(await pc.createAnswer());
+						dc.send(JSON.stringify(pc.localDescription));
+					})
+					.catch((err) => console.warn('sfu renegotiation', err));
+			};
+			pc.ontrack = (ev) => this.onSfuTrack(ev);
+			pc.onconnectionstatechange = () => {
+				if (pc !== this.sfuPc) return;
+				for (const p of this.peers) p.state = pc.connectionState;
+				if (pc.connectionState === 'failed') {
+					// Start over on the same room.
+					const again = this.sfu;
+					this.sfu = null;
+					if (again) setTimeout(() => this.active && this.mode === 'sfu' && !this.sfu && this.enterSfu(again.relay, again.secret).catch(() => {}), 2000);
+				}
+			};
+			const audio = this.local?.getAudioTracks()[0] ?? null;
+			const video = this.screenTrack ?? this.local?.getVideoTracks()[0] ?? null;
+			const ta = pc.addTransceiver(audio ?? 'audio', { direction: 'sendonly', streams: this.local ? [this.local] : [] });
+			const tv = pc.addTransceiver(video ?? 'video', { direction: 'sendonly' });
+			// Encrypt before anything can be sent (see offer()).
+			const myId = this.me;
+			this.transform(ta.sender, { dir: 'send', sender: myId, kind: 'audio' });
+			this.transform(tv.sender, { dir: 'send', sender: myId, kind: 'video' });
+			this.preferVp8(tv);
+			await pc.setLocalDescription(await pc.createOffer());
+			// The offer goes over HTTP in one piece, so wait for candidates.
+			if (pc.iceGatheringState !== 'complete') {
+				await new Promise<void>((done) => {
+					const t = setTimeout(done, 3000);
+					pc.addEventListener('icegatheringstatechange', () => {
+						if (pc.iceGatheringState === 'complete') {
+							clearTimeout(t);
+							done();
+						}
+					});
+				});
+			}
+			if (gen !== this.sfuGen) return;
+			const answer = await app.call<string>('sfu_join', { conv, relay, secret, offer: pc.localDescription!.sdp });
+			if (gen !== this.sfuGen) return;
+			await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+		} catch (e) {
+			if (gen !== this.sfuGen) return;
+			app.toast('error', `Could not reach the relay that forwards this call: ${e}`);
+		}
+	}
+
+	private onSfuTrack(ev: RTCTrackEvent) {
+		const member = this.labels.get(ev.streams[0]?.id ?? '');
+		const kind = ev.track.kind as 'audio' | 'video';
+		if (!member || member === this.me) {
+			// Unknown sender: without a key to check it against, never play it.
+			ev.transceiver.direction = 'inactive';
+			return;
+		}
+		this.transform(ev.receiver, { dir: 'recv', sender: member, kind });
+		this.receivers.set(member, [...(this.receivers.get(member) ?? []).filter((r) => r.track.kind !== kind), ev.receiver]);
+		const name = (this.roster[`${this.conv}:${this.channel}`] ?? []).find((x) => x.id === member)?.name ?? app.community?.members.find((m) => m.id === member)?.name ?? 'member';
+		const p = this.peers.find((x) => x.id === member) ?? this.addPeer(member, name);
+		p.state = this.sfuPc?.connectionState ?? 'new';
+		const tracks = p.stream.getTracks().filter((t) => t.kind !== kind);
+		p.stream = new MediaStream([...tracks, ev.track]);
+		if (kind === 'audio') this.watchSpeaking(p.stream, () => p.id);
+	}
+
+	private makePc(p: Peer): RTCPeerConnection {
+		const pc = new RTCPeerConnection(this.rtcConfig());
 		pc.onicecandidate = (ev) => {
 			if (ev.candidate) this.signal(p.id, { type: 'ice', candidate: JSON.stringify(ev.candidate.toJSON()) }).catch(() => {});
 		};
@@ -483,21 +702,21 @@ class CallController {
 
 	/** Install SFrame transforms on a transceiver's sender and receiver. */
 	private attach(t: RTCRtpTransceiver, peerId: string) {
-		if (!this.worker || this.attached.has(t)) return;
-		this.attached.add(t);
 		const kind = (t.receiver.track?.kind ?? 'audio') as 'audio' | 'video';
-		const myId = app.community?.myId ?? '';
-		const send = { dir: 'send', sender: myId, kind };
-		const recv = { dir: 'recv', sender: peerId, kind };
+		this.transform(t.sender, { dir: 'send', sender: this.me, kind });
+		this.transform(t.receiver, { dir: 'recv', sender: peerId, kind });
+	}
+
+	/** Install the SFrame transform on one sender or receiver, once. */
+	private transform(target: RTCRtpSender | RTCRtpReceiver, options: { dir: 'send' | 'recv'; sender: string; kind: 'audio' | 'video' }) {
+		if (!this.worker || this.attached.has(target)) return;
+		this.attached.add(target);
 		if (supportsScript) {
 			const T = (window as any).RTCRtpScriptTransform;
-			(t.sender as any).transform = new T(this.worker, send);
-			(t.receiver as any).transform = new T(this.worker, recv);
+			(target as any).transform = new T(this.worker, options);
 		} else {
-			const s = (t.sender as any).createEncodedStreams();
-			this.worker.postMessage({ type: 'stream', options: send, readable: s.readable, writable: s.writable }, [s.readable, s.writable]);
-			const r = (t.receiver as any).createEncodedStreams();
-			this.worker.postMessage({ type: 'stream', options: recv, readable: r.readable, writable: r.writable }, [r.readable, r.writable]);
+			const s = (target as any).createEncodedStreams();
+			this.worker.postMessage({ type: 'stream', options, readable: s.readable, writable: s.writable }, [s.readable, s.writable]);
 		}
 	}
 
@@ -564,7 +783,7 @@ class CallController {
 			const rms = Math.sqrt(sum / buf.length);
 			const on = rms > 6;
 			const id = who();
-			if (id === app.community?.myId) this.speaking = on && !this.muted;
+			if (id === this.me) this.speaking = on && !this.muted;
 			else {
 				const p = this.peers.find((x) => x.id === id);
 				if (p && p.speaking !== on) p.speaking = on;

@@ -474,6 +474,7 @@ pub enum CallSignalDto {
     Ice { candidate: String },
     State { muted: bool, video: bool, screen: bool },
     Heartbeat,
+    Sfu { relay: String, secret: String },
 }
 
 impl From<CallSignalDto> for umbra_proto::CallKind {
@@ -487,6 +488,7 @@ impl From<CallSignalDto> for umbra_proto::CallKind {
             CallSignalDto::Ice { candidate } => K::Ice { candidate },
             CallSignalDto::State { muted, video, screen } => K::State { muted, video, screen },
             CallSignalDto::Heartbeat => K::Heartbeat,
+            CallSignalDto::Sfu { relay, secret } => K::Sfu { relay, secret },
         }
     }
 }
@@ -502,8 +504,30 @@ impl From<umbra_proto::CallKind> for CallSignalDto {
             K::Ice { candidate } => Self::Ice { candidate },
             K::State { muted, video, screen } => Self::State { muted, video, screen },
             K::Heartbeat => Self::Heartbeat,
+            K::Sfu { relay, secret } => Self::Sfu { relay, secret },
         }
     }
+}
+
+/// One entry for a WebRTC `iceServers` list.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IceServerDto {
+    pub urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// What a conversation's relays offer for calls.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallServersDto {
+    /// TURN and STUN servers, with fresh credentials.
+    pub ice: Vec<IceServerDto>,
+    /// Relays that forward media for large calls.
+    pub sfu: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

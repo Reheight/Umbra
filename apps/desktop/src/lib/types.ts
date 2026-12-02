@@ -234,7 +234,8 @@ export type CallSignal =
 	| { type: 'answer'; sdp: string }
 	| { type: 'ice'; candidate: string }
 	| { type: 'state'; muted: boolean; video: boolean; screen: boolean }
-	| { type: 'heartbeat' };
+	| { type: 'heartbeat' }
+	| { type: 'sfu'; relay: string; secret: string };
 
 export type CoreEvent =
 	| { type: 'messageUpserted'; conv: string; message: Message }
@@ -258,6 +259,11 @@ export interface Status {
 	relays: [string, boolean][];
 	peers: number;
 	anonymity: Anonymity;
+}
+
+export interface CallServers {
+	ice: { urls: string[]; username?: string; credential?: string }[];
+	sfu: string[];
 }
 
 export interface CallKey {

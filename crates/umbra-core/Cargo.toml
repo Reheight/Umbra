@@ -27,6 +27,7 @@ parking_lot.workspace = true
 zeroize.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
+futures-util = "0.3.34"
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }

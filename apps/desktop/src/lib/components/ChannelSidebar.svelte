@@ -77,6 +77,7 @@
 				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)}>
 					<Avatar id={d.id} name={d.name} size={32} />
 					<span class="flex-1 truncate">{d.name}</span>
+					{#if d.muted}<Icon name="belloff" size={13} class="shrink-0 text-faint" />{/if}
 					{#if app.unreadFor(d.id)}<span class="size-2 rounded-full bg-danger"></span>{/if}
 				</button>
 			{:else}

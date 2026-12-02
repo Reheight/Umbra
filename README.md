@@ -80,6 +80,11 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 - Blobs expire after `--ttl-days`. The relay holds no keys and cannot read content.
 - To honor a takedown for a specific blob ID: `DELETE /v1/admin/blob/{id}` with `Authorization: Bearer <secret>`.
 - `GET /metrics` exposes Prometheus counters.
+- **Calls (optional).** Add `--public-ip <address clients reach you at>` and either or both of:
+  - `--turn-listen 0.0.0.0:3478` runs a TURN/STUN server, so calls connect between people behind strict networks. Open that UDP port and the relay range (`--turn-min-port` to `--turn-max-port`, default 49152–49999).
+  - `--sfu-listen 0.0.0.0:7701` runs the media forwarder that calls move to when a seventh person joins. Open that UDP port.
+
+  Clients find both on their own through `/v1/info`; nobody configures anything. Credentials are time-limited and handed to anyone who solves the proof of work, so there are no accounts. Media is end-to-end encrypted and you cannot read it, but you carry its bandwidth and you see the IP addresses of people in calls. A public TURN server refuses to relay into private and loopback address ranges.
 - You are still the operator of a server. Know the rules where you run it. The design minimizes what you hold, but it does not make that question go away.
 
 ## How the pieces fit
@@ -89,14 +94,15 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 3. **Messaging.** Each community is one MLS group. Messages are MLS `PrivateMessage`s wrapped in an outer envelope keyed by a per-community routing secret. They are padded to size buckets and posted to every relay in the community's relay set (plus gossip to LAN/P2P peers in standard mode).
 4. **Ordering.** Commits go to the first relay (the "sequencer") so that every member sees one commit order per epoch. Application messages use Lamport clocks.
 5. **Governance.** Every moderation or policy change is a signed op. Low-impact actions (delete message, timeout, kick, create channel) apply directly if you hold the permission. Under the democratic models, high-impact ones (ban, roles, policy) need a passed proposal. An enacted ban triggers an MLS remove and a routing-secret rotation.
-6. **Calls.** WebRTC full mesh (up to 6 people). Signaling travels inside MLS. Each frame is AES-256-GCM encrypted in a worker, with per-sender keys derived from the MLS exporter for that epoch.
+6. **Calls.** WebRTC full mesh up to 6 people; when one more joins, everyone moves to a media forwarder on one of the community's relays, which passes on frames it cannot decrypt. Signaling travels inside MLS. Each frame is AES-256-GCM encrypted in a worker, with per-sender keys derived from the MLS exporter for that epoch. Relays that run TURN are used automatically.
 
 ## Known limitations
 
 These are real gaps, not polish items:
 
-- **Large calls.** There is no SFU yet, so calls are capped at 6 participants (mesh).
-- **No built-in TURN/STUN.** Calls need a STUN/TURN server you configure in Settings. In high-anonymity mode, calls use TURN only.
+- **Large calls** need a relay in the community's list that runs the media forwarder (`--sfu-listen`); without one, calls stay capped at 6 people. A forwarded call is limited to 50 people, sends every participant every other participant's video at full quality (no simulcast or bandwidth adaptation), and does not move back to a mesh when people leave. The forwarder supports VP8 video and Opus audio only.
+- **TURN/STUN** comes from the community's relays when they run it (`--turn-listen`), or from servers you add in Settings. Without either, calls only connect between people who can reach each other directly. In high-anonymity mode, calls use TURN only. Relay TURN is UDP only, so networks that block UDP entirely still cannot call. Relayed calls end after 12 hours, when the credentials expire.
+- **Calls and Tor.** Call media is UDP and does not go through the SOCKS5 proxy. In high-anonymity mode peers never see your IP address, but the relay that runs TURN or the forwarder does.
 - **Tor** works through an external SOCKS5 proxy (for example, Tor Browser or the tor daemon). It is not embedded.
 - **Linked devices** (Settings → Devices) all hold the same recovery secret. Unlinking a device removes it from every group, so it reads nothing new, but it cannot make that device forget your identity; if a device is stolen while unlocked, treat the identity as exposed. A link code is good for 10 minutes and one use; always compare the six check digits before approving. Linking without a proxy shows the new device's IP address to your relays. A device that stays offline for more than about two weeks can miss changes and may need linking again. Calls are not coordinated between your devices: answer on one.
 - **Restoring from the phrase** recovers your identities but not your memberships or history. An encrypted backup file (Settings → Backup) restores both. A backup is a copy of one device, not a second device: run only one copy, and expect a backup older than about two weeks to need fresh invites, because group keys move on and relays only keep two weeks of traffic.

@@ -67,6 +67,11 @@
 			<span class="chip text-secure" title="Every audio and video frame is encrypted end to end with keys from the MLS exporter. The key changes with each epoch.">
 				<Icon name="shieldcheck" size={13} /> SFrame E2EE · epoch {call.epoch}
 			</span>
+			{#if call.mode === 'sfu'}
+				<span class="chip" title="This call has more people than a direct mesh allows, so a relay passes the encrypted media along. The relay cannot decrypt it." data-testid="call-forwarded">
+					<Icon name="users" size={13} /> Forwarded by relay
+				</span>
+			{/if}
 			<span class="text-xs text-faint" data-testid="e2ee-stats" title="Media frames this device encrypted, decrypted, and rejected (failed authentication or unknown key)">
 				{call.e2ee.encrypted} sent · {call.e2ee.decrypted} received · {call.e2ee.failed + call.e2ee.noKey} rejected
 			</span>
