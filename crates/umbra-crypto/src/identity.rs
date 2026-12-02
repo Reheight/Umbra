@@ -90,6 +90,16 @@ impl Persona {
         kdf::derive::<32>(self.seed.as_ref(), b"umbra", b"persona/mls-leaf")
     }
 
+    /// Seed for one device's MLS leaf key. Every device that holds the root
+    /// secret can derive it, which is what lets a sibling device recognise and
+    /// remove a specific device's leaf. It grants nothing the root secret does
+    /// not already grant.
+    pub fn device_mls_seed(&self, device: &[u8; 16]) -> Zeroizing<[u8; 32]> {
+        let mut info = b"persona/mls-leaf/".to_vec();
+        info.extend_from_slice(device);
+        kdf::derive::<32>(self.seed.as_ref(), b"umbra", &info)
+    }
+
     pub fn card(&self, display_name: &str, relays: Vec<String>) -> ContactCard {
         let body = ContactCardBody {
             vk: self.sig.verifying_key().clone(),

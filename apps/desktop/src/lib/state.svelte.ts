@@ -10,6 +10,7 @@ import type {
 	ConvList,
 	ConvSummary,
 	CoreEvent,
+	Device,
 	Message,
 	Prefs,
 	Profile,
@@ -64,6 +65,10 @@ export class App {
 	modal = $state<ModalKind>(null);
 	/** Ctrl+K quick switcher. */
 	switcher = $state(false);
+	devices = $state<Device[]>([]);
+	/** A link code this device is showing, and the new device that answered it. */
+	linkCode = $state<string | null>(null);
+	linkRequest = $state<{ name: string; digits: string } | null>(null);
 	toasts = $state<Toast[]>([]);
 	replyTo = $state<Message | null>(null);
 	editing = $state<string | null>(null);
@@ -198,6 +203,9 @@ export class App {
 		this.editing = null;
 		this.modal = null;
 		this.switcher = false;
+		this.devices = [];
+		this.linkCode = null;
+		this.linkRequest = null;
 		this.unread = {};
 		this.mentions = {};
 		this.typing = {};
@@ -262,6 +270,19 @@ export class App {
 		}
 	}
 
+	async linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null }, onDigits: (digits: string) => void) {
+		await this.be.linkDevice(args, onDigits);
+		await this.enter();
+	}
+
+	async loadDevices() {
+		try {
+			this.devices = await this.call<Device[]>('devices');
+		} catch {
+			/* not fatal */
+		}
+	}
+
 	async importBackup(bytes: Uint8Array, backupPassphrase: string, passphrase: string) {
 		await this.be.importBackup(bytes, backupPassphrase, passphrase);
 		await this.enter();
@@ -274,6 +295,7 @@ export class App {
 		this.profile = await this.call<Profile>('profile');
 		await this.refreshList();
 		await this.refreshStatus();
+		await this.loadDevices();
 		this.phase = 'ready';
 		const first = this.list.convs.find((c) => c.status === 'active') ?? this.list.convs[0];
 		if (first) await this.openConv(first.id);
@@ -365,7 +387,12 @@ export class App {
 		this.clearUnread(key(this.activeConv, this.activeChannel));
 	}
 
-	private clearUnread(k: string) {
+	/** `tell` = let our other devices know (false when they told us). */
+	private clearUnread(k: string, tell = true) {
+		if (tell && this.unread[k] && this.devices.length > 1) {
+			const [conv, channel] = k.split(':');
+			this.be.call('mark_read', { conv, channel }).catch(() => {});
+		}
 		if (this.unread[k]) {
 			const u = { ...this.unread };
 			delete u[k];
@@ -521,6 +548,34 @@ export class App {
 				case 'notice':
 					this.toast(e.level, e.text);
 					break;
+				case 'devicesChanged':
+					this.loadDevices();
+					break;
+				case 'profileChanged':
+					this.call<Profile>('profile')
+						.then((p) => (this.profile = p))
+						.catch(() => {});
+					break;
+				case 'linkRequest':
+					this.linkRequest = { name: e.name, digits: e.digits };
+					this.toast('info', `${e.name} answered your link code. Check the digits in Settings, Devices.`);
+					break;
+				case 'linkEnded':
+					if (e.reason === 'expired' && this.linkCode) this.toast('warn', 'The device link code expired.');
+					this.linkCode = null;
+					this.linkRequest = null;
+					break;
+				case 'readElsewhere':
+					this.clearUnread(key(e.conv, e.channel), false);
+					break;
+				case 'historySynced': {
+					// Older messages arrived from another device: drop what we
+					// had loaded for that conversation and load it again.
+					for (const k of [...this.logs.keys()]) if (k.startsWith(e.conv + ':')) this.logs.delete(k);
+					if (e.conv === this.activeConv && this.activeChannel) this.openChannel(this.activeChannel).catch(() => {});
+					listDirty = true;
+					break;
+				}
 			}
 		}
 		if (listDirty) this.refreshList().catch(() => {});

@@ -46,6 +46,16 @@ export interface Prefs {
 	notifyOn: NotifyOn;
 }
 
+/** One device linked to this identity. */
+export interface Device {
+	id: string;
+	name: string;
+	created: number;
+	/** The device you are using. */
+	current: boolean;
+	revoked: boolean;
+}
+
 export interface Profile {
 	displayName: string;
 	homeId: string;
@@ -236,7 +246,13 @@ export type CoreEvent =
 	| { type: 'relayStatus'; url: string; connected: boolean; error: string | null }
 	| { type: 'peers'; count: number }
 	| ({ type: 'dmRequest' } & DmRequest)
-	| { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string };
+	| { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
+	| { type: 'devicesChanged' }
+	| { type: 'profileChanged' }
+	| { type: 'linkRequest'; name: string; digits: string }
+	| { type: 'linkEnded'; reason: 'linked' | 'expired' }
+	| { type: 'readElsewhere'; conv: string; channel: string }
+	| { type: 'historySynced'; conv: string };
 
 export interface Status {
 	relays: [string, boolean][];

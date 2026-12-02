@@ -89,6 +89,11 @@ pub enum Wire {
     DmInvite(SealedBox),
     /// Encrypted attachment chunk.
     Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Between one person's own devices, on a mailbox derived from their root
+    /// secret: device list, new conversations, read state.
+    SelfSync(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Device linking, on a mailbox derived from the one-time link code.
+    Pair(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

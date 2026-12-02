@@ -121,8 +121,21 @@ pub struct MlsIdentity {
 }
 
 impl MlsIdentity {
+    /// The leaf identity of the profile's original device (and of every
+    /// profile created before multi-device existed).
     pub fn for_persona(persona: &Persona) -> Self {
-        let seed = persona.mls_seed();
+        Self::for_device(persona, None)
+    }
+
+    /// The leaf identity of one device. `None` is the original device, whose
+    /// leaf key comes from the persona alone. Each device has its own leaf key,
+    /// and every leaf carries the persona's hybrid signature over that key:
+    /// that signature is the device's certificate.
+    pub fn for_device(persona: &Persona, device: Option<&[u8; 16]>) -> Self {
+        let seed = match device {
+            Some(d) => persona.device_mls_seed(d),
+            None => persona.mls_seed(),
+        };
         let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
         let pk = ed.verifying_key().to_bytes().to_vec();
         let signer = SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), pk.clone());
@@ -137,6 +150,12 @@ impl MlsIdentity {
             credential: CredentialWithKey { credential: cred.into(), signature_key: pk.into() },
             member_id: persona.id(),
         }
+    }
+
+    /// The leaf's MLS signature public key, which identifies this device's
+    /// leaf inside a group.
+    pub fn leaf_key(&self) -> &[u8] {
+        self.credential.signature_key.as_slice()
     }
 }
 
@@ -262,6 +281,31 @@ impl Mls {
             .collect();
         if leaves.is_empty() {
             return Err(CryptoError::Mls("no such member".into()));
+        }
+        let (commit, welcome, _) = group.remove_members(&self.provider, &id.signer, &leaves).map_err(mls_err)?;
+        Ok(CommitOut {
+            commit: commit.to_bytes().map_err(mls_err)?,
+            welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls_err)?,
+        })
+    }
+
+    /// Signature keys of every leaf in the group.
+    pub fn leaf_keys(&self, group: &MlsGroup) -> Vec<Vec<u8>> {
+        group.members().map(|m| m.signature_key).collect()
+    }
+
+    /// Remove specific leaves (devices), identified by signature key, leaving
+    /// the member's other leaves in place.
+    pub fn remove_leaves(
+        &self,
+        group: &mut MlsGroup,
+        id: &MlsIdentity,
+        leaf_keys: &[Vec<u8>],
+    ) -> Result<CommitOut, CryptoError> {
+        let leaves: Vec<LeafNodeIndex> =
+            group.members().filter(|m| leaf_keys.contains(&m.signature_key)).map(|m| m.index).collect();
+        if leaves.is_empty() {
+            return Err(CryptoError::Mls("no such leaf".into()));
         }
         let (commit, welcome, _) = group.remove_members(&self.provider, &id.signer, &leaves).map_err(mls_err)?;
         Ok(CommitOut {

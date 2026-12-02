@@ -34,6 +34,9 @@ use crate::{
     markdown,
 };
 
+mod devices;
+use devices::{DeviceEntry, Pairing, PendingDevice};
+
 const MAX_RETRY: usize = 2000;
 const COMMIT_TIMEOUT_MS: u64 = 45_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
@@ -107,6 +110,12 @@ enum Route {
     Invite { conv: ConvId, invite: [u8; 16] },
     JoinReply { pending: [u8; 16] },
     Inbox,
+    /// Messages between our own devices.
+    SelfSync,
+    /// A sibling's answer to this device asking into a conversation.
+    DeviceReply { conv: ConvId },
+    /// The new device's answer to a link code we are showing.
+    Pair,
 }
 
 struct Out {
@@ -119,6 +128,8 @@ struct St {
     mls: Mls,
     convs: HashMap<ConvId, Conv>,
     pending_joins: HashMap<[u8; 16], PendingJoin>,
+    /// Conversations a sibling device is in and this one is waiting to be added to.
+    pending_devices: HashMap<ConvId, PendingDevice>,
     dm_requests: HashMap<[u8; 16], DmRequest>,
     routes: HashMap<MailboxId, (Route, u64)>,
     profile: Profile,
@@ -134,6 +145,12 @@ struct Inner {
     prefs: PMutex<Prefs>,
     muted: PMutex<HashSet<ConvId>>,
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
+    /// This device, as created (its ID and leaf kind never change).
+    device: DeviceEntry,
+    /// Every device linked to this identity, this one included.
+    devices: PMutex<Vec<DeviceEntry>>,
+    pairing: PMutex<Option<Pairing>>,
+    last_announce: PMutex<u64>,
     events: broadcast::Sender<CoreEvent>,
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -249,11 +266,16 @@ impl Core {
         };
         let mls = Mls::new(provider);
 
+        let conv_keys = store.keys_with_prefix("conv/")?;
+        let device = devices::load_device(&store, !conv_keys.is_empty())?;
+        let registry = devices::load_registry(&store, &device)?;
+        let pending_devices = devices::load_pending(&store)?;
+
         let mut convs = HashMap::new();
-        for key in store.keys_with_prefix("conv/")? {
+        for key in conv_keys {
             let Some(rec) = store.get::<ConvRecord>(&key)? else { continue };
             let persona = root.community_persona(&rec.id, rec.linked);
-            let mid = MlsIdentity::for_persona(&persona);
+            let mid = MlsIdentity::for_device(&persona, device.leaf());
             let mut group = mls.load_group(&rec.id)?;
             // A pending commit without its in-memory metadata can't be finalized
             // safely: discard it, and the persisted intent will be retried.
@@ -306,6 +328,7 @@ impl Core {
                     mls,
                     convs,
                     pending_joins,
+                    pending_devices,
                     dm_requests,
                     routes: HashMap::new(),
                     profile,
@@ -315,6 +338,10 @@ impl Core {
                 prefs: PMutex::new(prefs),
                 muted: PMutex::new(muted),
                 blocklists: PMutex::new(blocklists),
+                device,
+                devices: PMutex::new(registry),
+                pairing: PMutex::new(None),
+                last_announce: PMutex::new(0),
                 events,
                 data_dir: data_dir.to_owned(),
             }),
@@ -430,6 +457,7 @@ impl Core {
             }
             let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
             self.refresh_blocklists(st, now);
+            outs.extend(self.device_tick(st, now));
         }
         self.flush(outs).await;
     }
@@ -586,6 +614,7 @@ impl Core {
                 routes.insert(rs.mailbox(p), (Route::JoinReply { pending: *pid }, p));
             }
         }
+        self.device_routes(st, &mut routes, &mut relays, today);
         st.routes = routes;
         if let Some(net) = self.net() {
             let rl: Vec<String> = relays.into_iter().filter(|r| !r.trim().is_empty()).collect();
@@ -631,7 +660,7 @@ impl Core {
             tracing::trace!(mailbox = %mailbox_hex(&mailbox), ?route, "envelope");
             // Conversation traffic can legitimately fail (old epochs, our own
             // echoes); a failed join reply or DM invite is a real problem.
-            let quiet = matches!(route, Route::Conv { .. } | Route::Invite { .. });
+            let quiet = matches!(route, Route::Conv { .. } | Route::Invite { .. } | Route::SelfSync | Route::Pair);
             match self.dispatch(&mut st, route, period, &source, &env, env_id) {
                 Ok(outs) => outs,
                 Err(e) => {
@@ -717,6 +746,18 @@ impl Core {
                     }
                 }
                 self.inner.store.mark_seen(&env_id, now_ms())?;
+            }
+            Route::SelfSync => {
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+                outs.extend(self.on_self(st, period, env)?);
+            }
+            Route::DeviceReply { conv } => {
+                self.on_device_reply(st, conv, period, env)?;
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+            }
+            Route::Pair => {
+                self.inner.store.mark_seen(&env_id, now_ms())?;
+                self.on_pair(env)?;
             }
         }
         Ok(outs)
@@ -880,7 +921,10 @@ impl Core {
                 self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
                 self.refresh_subscriptions(st);
             }
-            Intent::Remove { .. } => {
+            Intent::AddDevice { reply_secret, history, .. } => {
+                self.finalize_add_device(st, id, p.welcome, reply_secret, history, outs);
+            }
+            Intent::Remove { .. } | Intent::RemoveLeaf { .. } => {
                 // Rotate routing so removed members lose even traffic metadata.
                 let secret: [u8; 32] = umbra_crypto::random_bytes();
                 let from = period_of(now);
@@ -955,6 +999,26 @@ impl Core {
                     mls.remove_members(group, &conv.mid, &present)
                 }
                 Intent::SelfUpdate => mls.self_update(group, &conv.mid),
+                Intent::AddDevice { key_package, .. } => match mls.parse_key_package(key_package) {
+                    // Only ever our own persona, and only a leaf not already in.
+                    Ok((kp, binding))
+                        if binding.member_id() == conv.mid.member_id
+                            && !mls.leaf_keys(group).contains(&binding.mls_sig_pk) =>
+                    {
+                        mls.add_members(group, &conv.mid, &[kp])
+                    }
+                    _ => {
+                        self.save_conv(conv);
+                        continue;
+                    }
+                },
+                Intent::RemoveLeaf { leaf } => {
+                    if leaf.as_slice() == conv.mid.leaf_key() || !mls.leaf_keys(group).contains(leaf) {
+                        self.save_conv(conv);
+                        continue;
+                    }
+                    mls.remove_leaves(group, &conv.mid, std::slice::from_ref(leaf))
+                }
             };
             match result {
                 Ok(c) => {
@@ -1221,7 +1285,7 @@ impl Core {
         let group = st.mls.join(&acc.welcome)?;
         self.save_mls(st);
         let persona = self.inner.root.community_persona(&acc.community, pj.linked);
-        let mid = MlsIdentity::for_persona(&persona);
+        let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
         let mut ledger = Ledger::new(acc.community, acc.genesis);
         let mut ops = acc.ledger;
         ops.sort_by_key(|o| o.op.lamport);
@@ -1246,6 +1310,7 @@ impl Core {
         };
         let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
         self.save_conv(&conv);
+        self.sync_conv(&conv);
         let name = conv.name();
         st.convs.insert(acc.community, conv);
         st.pending_joins.remove(&pj.id);
@@ -1434,6 +1499,7 @@ impl Core {
             self.inner.store.delete(&key)?;
             self.inner.muted.lock().remove(&id);
         }
+        self.sync_mute(id, muted);
         self.emit(CoreEvent::ConvListChanged);
         Ok(())
     }
@@ -1504,6 +1570,7 @@ impl Core {
         let mut st = self.inner.st.lock().await;
         st.profile.display_name = clean_name(name);
         self.inner.store.put("profile", &st.profile)?;
+        self.sync_profile(&st.profile);
         Ok(())
     }
 
@@ -1512,6 +1579,7 @@ impl Core {
             let mut st = self.inner.st.lock().await;
             st.profile.settings = s;
             self.inner.store.put("profile", &st.profile)?;
+            self.sync_profile(&st.profile);
         }
         self.restart_net().await
     }
@@ -1605,6 +1673,7 @@ impl Core {
             .pending_joins
             .values()
             .map(|p| PendingJoinDto { id: hx(&p.id), name_hint: p.invite.name_hint.clone(), since: p.created })
+            .chain(self.pending_device_dtos(&st))
             .collect();
         let dms = st.dm_requests.values().map(dm_dto).collect();
         (convs, pending, dms)
@@ -1741,7 +1810,7 @@ impl Core {
         let id: ConvId = umbra_crypto::random_bytes();
         let linked = is_dm || st.profile.settings.linked_personas;
         let persona = self.inner.root.community_persona(&id, linked);
-        let mid = MlsIdentity::for_persona(&persona);
+        let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
         let group = st.mls.create_group(&mid, &id)?;
         self.save_mls(&st);
         let relays = st.profile.settings.relays.clone();
@@ -1771,6 +1840,7 @@ impl Core {
         };
         let conv = Conv { rec, persona, mid, group: Some(group), ledger, pending: None, retry: Vec::new() };
         self.save_conv(&conv);
+        self.sync_conv(&conv);
         st.convs.insert(id, conv);
         self.refresh_subscriptions(&mut st);
         drop(st);
@@ -1828,7 +1898,7 @@ impl Core {
             }
             let linked = is_dm || st.profile.settings.linked_personas;
             let persona = self.inner.root.community_persona(&invite.community, linked);
-            let mid = MlsIdentity::for_persona(&persona);
+            let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
             let kp = st.mls.key_package(&mid)?;
             self.save_mls(&st);
             let pid: [u8; 16] = umbra_crypto::random_bytes();
@@ -1866,8 +1936,14 @@ impl Core {
     }
 
     pub async fn cancel_join(&self, pending: &str) -> Result<()> {
-        let pid: [u8; 16] = unhex(pending)?;
         let mut st = self.inner.st.lock().await;
+        if self.cancel_pending_device(&mut st, pending) {
+            self.refresh_subscriptions(&mut st);
+            drop(st);
+            self.emit(CoreEvent::ConvListChanged);
+            return Ok(());
+        }
+        let pid: [u8; 16] = unhex(pending)?;
         st.pending_joins.remove(&pid);
         self.inner.store.delete(&format!("join/{}", hx(&pid)))?;
         self.refresh_subscriptions(&mut st);

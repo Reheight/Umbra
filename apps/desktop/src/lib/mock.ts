@@ -9,6 +9,7 @@ import type {
 	Community,
 	ConvList,
 	CoreEvent,
+	Device,
 	Member,
 	Message,
 	Profile,
@@ -52,6 +53,10 @@ function md(s: string): string {
 export function mockBackend(): Backend {
 	let listener: ((e: CoreEvent[]) => void) | null = null;
 	const emit = (...e: CoreEvent[]) => setTimeout(() => listener?.(e), 0);
+	const devices: Device[] = [
+		{ id: 'dev-0', name: 'This browser', created: Date.now() - 40 * 86_400_000, current: true, revoked: false },
+		{ id: 'dev-1', name: 'Phone', created: Date.now() - 9 * 86_400_000, current: false, revoked: false }
+	];
 	let created = localStorage.getItem('umbra-demo') === '1';
 	const settings: Settings = {
 		relays: ['https://relay-a.example', 'https://relay-b.example'],
@@ -326,6 +331,26 @@ export function mockBackend(): Backend {
 			if (a.muted) muted.add(a.conv);
 			else muted.delete(a.conv);
 		},
+		devices: () => structuredClone(devices),
+		rename_device: (a) => {
+			devices[0].name = a.name;
+		},
+		revoke_device: (a) => {
+			const d = devices.find((x) => x.id === a.device);
+			if (d) d.revoked = true;
+			emit({ type: 'devicesChanged' });
+		},
+		link_start: () => {
+			// The demo plays the part of the new device a moment later.
+			setTimeout(() => emit({ type: 'linkRequest', name: 'Laptop', digits: '428 913' }), 2500);
+			return 'umbra-link:DEMO-7Qm2xT4nR8kLw0cVbY5uPz1sGhJd3fA6eNoMiKtXrWq';
+		},
+		link_cancel: () => undefined,
+		link_confirm: () => {
+			devices.push({ id: 'dev-' + devices.length, name: 'Laptop', created: Date.now(), current: false, revoked: false });
+			emit({ type: 'devicesChanged' }, { type: 'linkEnded', reason: 'linked' });
+		},
+		mark_read: () => undefined,
 		touch: () => undefined,
 		set_busy: () => undefined,
 		notify: () => undefined,
@@ -554,6 +579,13 @@ export function mockBackend(): Backend {
 			created = true;
 			localStorage.setItem('umbra-demo', '1');
 			handlers.unlock({ passphrase: 'backup' });
+		},
+		async linkDevice(_args, onDigits) {
+			onDigits('428 913');
+			await new Promise((r) => setTimeout(r, 2500));
+			created = true;
+			localStorage.setItem('umbra-demo', '1');
+			handlers.unlock({ passphrase: 'link' });
 		},
 		async onLocked(cb) {
 			// Lets the demo show the automatic-lock screen: __umbraDemoLock('idle').

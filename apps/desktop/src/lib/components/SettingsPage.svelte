@@ -9,26 +9,28 @@
 	import NotifySettings from './NotifySettings.svelte';
 	import BackupSettings from './BackupSettings.svelte';
 	import AppearanceSettings from './AppearanceSettings.svelte';
+	import DevicesSettings from './DevicesSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
-	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'backup' | 'about' | 'keys';
+	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys';
 	let tab = $state<Tab>('identity');
 	// label, icon, one-line description shown in the page header
 	const TABS: Record<Tab, [string, string, string]> = {
 		identity: ['Identity', 'fingerprint', 'Your name, fingerprint and contact card'],
-		look: ['Appearance', 'monitor', 'Theme and density on this device'],
+		look: ['Appearance', 'smile', 'Theme and density on this device'],
 		notify: ['Notifications', 'bell', 'What reaches the desktop, and how much it says'],
 		network: ['Privacy & network', 'globe', 'Anonymity level, relays, proxy and media permissions'],
 		security: ['Sign-in & security', 'lock', 'Auto-lock and the ways to unlock this profile'],
+		devices: ['Devices', 'monitor', 'The devices linked to this identity'],
 		backup: ['Backup', 'download', 'An encrypted copy of this device'],
 		about: ['Cryptography', 'shieldcheck', 'What protects your messages'],
 		keys: ['Keyboard shortcuts', 'key', 'Get around without the mouse']
 	};
 	const GROUPS: [string, Tab[]][] = [
 		['You', ['identity', 'look', 'notify']],
-		['Privacy and safety', ['network', 'security', 'backup']],
+		['Privacy and safety', ['network', 'security', 'devices', 'backup']],
 		['Reference', ['about', 'keys']]
 	];
 	const SHORTCUTS: [string[], string][] = [
@@ -194,6 +196,8 @@
 					<SignInSettings />
 				{:else if tab === 'notify'}
 					<NotifySettings />
+				{:else if tab === 'devices'}
+					<DevicesSettings />
 				{:else if tab === 'backup'}
 					<BackupSettings />
 				{:else if tab === 'keys'}

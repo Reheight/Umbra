@@ -26,6 +26,10 @@ pub enum Intent {
     Add { key_package: Vec<u8>, display_name: String, invite_id: [u8; 16], reply_secret: [u8; 32] },
     Remove { members: Vec<MemberId> },
     SelfUpdate,
+    /// Add another of our own devices. No ledger op: the member already exists.
+    AddDevice { key_package: Vec<u8>, reply_secret: [u8; 32], history: bool },
+    /// Remove one leaf (a revoked device of ours), by MLS signature key.
+    RemoveLeaf { leaf: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

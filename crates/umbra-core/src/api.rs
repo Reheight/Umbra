@@ -148,6 +148,18 @@ pub struct ConvSummary {
     pub muted: bool,
 }
 
+/// One device linked to this identity.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceDto {
+    pub id: String,
+    pub name: String,
+    pub created: u64,
+    /// This is the device you are using.
+    pub current: bool,
+    pub revoked: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingJoinDto {
@@ -540,4 +552,20 @@ pub enum CoreEvent {
     Peers { count: usize },
     DmRequest(DmRequestDto),
     Notice { level: &'static str, text: String },
+    /// The list of linked devices changed.
+    DevicesChanged,
+    /// Display name or relays changed on another of our devices.
+    ProfileChanged,
+    /// A new device answered the link code this device is showing.
+    #[serde(rename_all = "camelCase")]
+    LinkRequest { name: String, digits: String },
+    /// The link code stopped being valid ("linked" or "expired").
+    #[serde(rename_all = "camelCase")]
+    LinkEnded { reason: &'static str },
+    /// A channel was read on another of our devices.
+    #[serde(rename_all = "camelCase")]
+    ReadElsewhere { conv: String, channel: String },
+    /// Older messages arrived from another of our devices.
+    #[serde(rename_all = "camelCase")]
+    HistorySynced { conv: String },
 }

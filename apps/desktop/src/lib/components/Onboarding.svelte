@@ -5,7 +5,7 @@
 	import Icon from './Icon.svelte';
 	import Logo from './Logo.svelte';
 
-	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'mnemonic' | 'unlock';
+	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'link' | 'mnemonic' | 'unlock';
 	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
 	let name = $state('');
 	let pass = $state('');
@@ -75,6 +75,26 @@
 	}
 
 	const canImport = $derived(backupFile !== null && backupPass.length > 0 && pass.length >= 8 && pass === pass2);
+
+	let linkCode = $state('');
+	let deviceName = $state('');
+	let linkProxy = $state('');
+	let linkDigits = $state('');
+	const canLink = $derived(linkCode.trim().startsWith('umbra-link:') && deviceName.trim().length > 0 && pass.length >= 8 && pass === pass2);
+
+	function link(e: SubmitEvent) {
+		e.preventDefault();
+		if (!canLink) return;
+		linkDigits = '';
+		run(async () => {
+			try {
+				await app.linkDevice({ passphrase: pass, code: linkCode.trim(), name: deviceName.trim(), socks5: linkProxy.trim() || null }, (d) => (linkDigits = d));
+				linkCode = pass = pass2 = '';
+			} finally {
+				linkDigits = '';
+			}
+		});
+	}
 
 	function importBackup(e: SubmitEvent) {
 		e.preventDefault();
@@ -169,6 +189,7 @@
 			<div class="flex flex-col gap-2">
 				<button class="btn btn-primary py-2.5" onclick={() => (step = 'create')}>Create a new identity</button>
 				<button class="btn py-2.5" onclick={() => (step = 'restore')}>Restore from recovery phrase</button>
+				<button class="btn py-2.5" onclick={() => (step = 'link')} data-testid="go-link">Link to an existing device</button>
 				<button class="btn py-2.5" onclick={() => (step = 'backup')}>Restore from a backup file</button>
 			</div>
 			{#if app.demo}
@@ -240,6 +261,51 @@
 					</button>
 				</div>
 			</form>
+		{:else if step === 'link'}
+			{#if linkDigits}
+				<div data-testid="link-waiting">
+					<h2 class="mb-1 font-semibold">Approve on your other device</h2>
+					<p class="text-sm text-muted">It should show these digits. If they match, approve there and this device finishes setting up.</p>
+					<div class="my-4 rounded-lg bg-bg-3 py-4 text-center font-mono text-3xl tracking-[0.3em]" data-testid="link-digits">{linkDigits}</div>
+					<p class="flex items-center gap-2 text-sm text-faint">
+						<span class="size-3 animate-spin rounded-full border-2 border-faint border-t-transparent"></span> Waiting for approval…
+					</p>
+				</div>
+			{:else}
+				<form class="flex flex-col gap-4" onsubmit={link} data-testid="link-device">
+					<p class="text-sm text-muted">
+						On a device you already use, open Settings, Devices, and choose “Show a link code”. This device then gets the same identity and joins the same communities.
+					</p>
+					<div>
+						<label class="label" for="lcode">Link code</label>
+						<textarea id="lcode" class="input h-20 resize-none font-mono text-xs" bind:value={linkCode} placeholder="umbra-link:…" autocomplete="off" spellcheck="false"></textarea>
+					</div>
+					<div>
+						<label class="label" for="dname">Name for this device</label>
+						<input id="dname" class="input" bind:value={deviceName} maxlength="32" placeholder="For example: Laptop" />
+					</div>
+					<div>
+						<label class="label" for="lpass">Passphrase for this device</label>
+						<input id="lpass" type="password" class="input" bind:value={pass} autocomplete="new-password" />
+						<p class="mt-1 text-xs text-faint">At least 8 characters. It can differ from your other device’s.</p>
+					</div>
+					<div>
+						<label class="label" for="lpass2">Confirm passphrase</label>
+						<input id="lpass2" type="password" class="input" bind:value={pass2} autocomplete="new-password" />
+						{#if pass2 && pass !== pass2}<p class="mt-1 text-xs text-danger">Passphrases do not match</p>{/if}
+					</div>
+					<div>
+						<label class="label" for="lproxy">SOCKS5 proxy (optional)</label>
+						<input id="lproxy" class="input font-mono text-sm" bind:value={linkProxy} placeholder="127.0.0.1:9050" />
+						<p class="mt-1 text-xs text-faint">Set this to link through Tor. Without it, the relay sees this device’s IP address while linking.</p>
+					</div>
+					{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
+					<div class="flex gap-2">
+						<button type="button" class="btn btn-ghost" onclick={() => (step = 'welcome')}>Back</button>
+						<button class="btn btn-primary flex-1" disabled={busy || !canLink}>{busy ? 'Contacting the relay…' : 'Link this device'}</button>
+					</div>
+				</form>
+			{/if}
 		{:else if step === 'backup'}
 			<form class="flex flex-col gap-4" onsubmit={importBackup} data-testid="import-backup">
 				<p class="text-sm text-muted">Restores your identity, community memberships, settings and any history saved in the file. Use this on one device only, and stop using the copy the backup came from.</p>

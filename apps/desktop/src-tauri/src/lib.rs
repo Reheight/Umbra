@@ -2,6 +2,7 @@
 //! storage and networking run in Rust. The webview only renders.
 
 mod auth;
+mod devices;
 mod system;
 
 use std::{path::PathBuf, time::Duration};
@@ -400,6 +401,14 @@ pub fn run() {
             system::copy_secret,
             system::notify,
             system::set_badge,
+            devices::devices,
+            devices::rename_device,
+            devices::revoke_device,
+            devices::link_start,
+            devices::link_cancel,
+            devices::link_confirm,
+            devices::link_device,
+            devices::mark_read,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Umbra")
