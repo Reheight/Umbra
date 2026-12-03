@@ -6,7 +6,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use umbra_proto::{
     MailboxId, pow,
     relay_api::{
-        FetchRequest, FetchResponse, MEDIA_POW_TAG, POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin, TurnCreds, WsClientMsg, WsServerMsg, media_stamp,
+        FetchRequest, FetchResponse, MEDIA_POW_TAG, NODES_POW_TAG, NodeAnnounce, NodeEntry, POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin,
+        TurnCreds, WsClientMsg, WsServerMsg, media_stamp,
     },
 };
 
@@ -151,6 +152,36 @@ impl RelayClient {
         Ok(a.answer)
     }
 
+    /// List this device's hop-network node in the relay's directory for the
+    /// next ten minutes, or (`leave`) take it off.
+    pub async fn announce_node(&self, node: NodeEntry, leave: bool, pow_bits: u32) -> Result<(), RelayError> {
+        let body = postcard::to_stdvec(&NodeAnnounce { ts: umbra_proto::now_ms() / 1000, node, leave }).expect("serializable");
+        let b2 = body.clone();
+        let nonce = tokio::task::spawn_blocking(move || pow::solve(&NODES_POW_TAG, &b2, pow_bits))
+            .await
+            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let r = self.http.post(format!("{}/v1/nodes", self.base)).header(POW_HEADER, nonce.to_string()).body(body).send().await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    /// The hop-network nodes the relay lists.
+    pub async fn nodes(&self) -> Result<Vec<NodeEntry>, RelayError> {
+        let r = self.http.get(format!("{}/v1/nodes", self.base)).send().await?;
+        if !r.status().is_success() {
+            return Err(RelayError::Status(r.status().as_u16()));
+        }
+        Ok(postcard::from_bytes(&r.bytes().await?)?)
+    }
+
+    /// Host and port of the relay, as a hop-network exit is asked for it.
+    pub fn host_port(&self) -> Option<(String, u16)> {
+        let u = url::Url::parse(&self.base).ok()?;
+        Some((u.host_str()?.trim_matches(['[', ']']).to_owned(), u.port_or_known_default()?))
+    }
+
     /// The host part of the relay's address, as it goes into a `turn:` URI.
     /// `None` for addresses a WebRTC stack cannot reach, such as onion services.
     pub fn media_host(&self) -> Option<String> {
@@ -179,9 +210,12 @@ impl RelayClient {
                 let paddr = format!("{}:{}", p.host_str().unwrap_or_default(), p.port().unwrap_or_default());
                 let host = url.host_str().ok_or_else(|| RelayError::Url("no host".into()))?.to_owned();
                 let port = url.port_or_known_default().unwrap_or(443);
-                let s = tokio_socks::tcp::Socks5Stream::connect(paddr.as_str(), (host.as_str(), port))
-                    .await
-                    .map_err(|e| RelayError::Proxy(e.to_string()))?;
+                let target = (host.as_str(), port);
+                let s = match p.password() {
+                    Some(pw) => tokio_socks::tcp::Socks5Stream::connect_with_password(paddr.as_str(), target, p.username(), pw).await,
+                    None => tokio_socks::tcp::Socks5Stream::connect(paddr.as_str(), target).await,
+                }
+                .map_err(|e| RelayError::Proxy(e.to_string()))?;
                 let (ws, _) =
                     tokio_tungstenite::client_async_tls_with_config(url.as_str(), s.into_inner(), None, None).await?;
                 Ok(ws)

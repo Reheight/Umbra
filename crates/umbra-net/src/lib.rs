@@ -14,6 +14,7 @@
 //! merges everything incoming into one event stream for `umbra-core`, which
 //! deduplicates by envelope ID.
 
+pub mod hop;
 pub mod hub;
 #[cfg(feature = "p2p")]
 pub mod p2p;

@@ -14,6 +14,7 @@ pub mod error;
 pub mod identity;
 pub mod kdf;
 pub mod kem;
+pub mod onion;
 pub mod mls;
 pub mod sig;
 

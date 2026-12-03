@@ -287,7 +287,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {} }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711 }
 	};
 	const muted = new Set<string>();
 
@@ -683,6 +683,7 @@ export function mockBackend(): Backend {
 			localStorage.setItem('umbra-demo', '1');
 			profile.displayName = a.displayName;
 			Object.assign(settings, a.settings);
+			Object.assign(profile.prefs, a.prefs ?? {});
 			const x = mkCommunity('Umbra Commons', false);
 			convs.set(x.id, x);
 			return Array.from({ length: 24 }, (_, i) => WORDS[(i * 7) % WORDS.length]).join(' ');
@@ -790,7 +791,19 @@ export function mockBackend(): Backend {
 				requiredKey = null;
 			}
 		},
-		status: () => ({ relays: settings.relays.map((r) => [r, true]), peers: 3, anonymity: settings.anonymity }),
+		status: () => {
+			const p = profile.prefs;
+			const proxied = settings.anonymity === 'high' || !!settings.socks5;
+			const on = !proxied && (p.hops > 0 || p.relayForOthers);
+			const nodes = 42;
+			return {
+				relays: settings.relays.map((r) => [r, true]),
+				peers: 3,
+				anonymity: settings.anonymity,
+				path: proxied ? 'proxy' : p.hops > 0 ? 'hops' : 'direct',
+				hops: on ? { hops: p.hops, nodes, circuits: p.hops > 0 ? 1 : 0, relaying: p.relayForOthers, listedAs: p.relayForOthers ? `tcp://203.0.113.24:${p.nodePort}` : null, carried: p.relayForOthers ? 17 : 0, problem: null } : null
+			};
+		},
 		conversations: list,
 		community: (a) => view(get(a.conv), me),
 		create_community: (a) => {

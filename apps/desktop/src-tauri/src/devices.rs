@@ -55,15 +55,25 @@ pub async fn link_device(
     code: String,
     name: String,
     socks5: Option<String>,
+    prefs: Option<umbra_core::Prefs>,
     on_digits: Channel<String>,
 ) -> R<()> {
     let (passphrase, code) = (Zeroizing::new(passphrase), Zeroizing::new(code));
     if passphrase.chars().count() < 8 {
         return Err("passphrase must be at least 8 characters".into());
     }
-    let c = Core::link(&s.data_dir, &passphrase, &code, &name, socks5.as_deref(), PassphraseParams::INTERACTIVE, move |d| {
-        let _ = on_digits.send(d);
-    })
+    let c = Core::link(
+        &s.data_dir,
+        &passphrase,
+        &code,
+        &name,
+        socks5.as_deref(),
+        prefs.unwrap_or_default(),
+        PassphraseParams::INTERACTIVE,
+        move |d| {
+            let _ = on_digits.send(d);
+        },
+    )
     .await
     .map_err(e)?;
     *s.core.write().await = Some(c);

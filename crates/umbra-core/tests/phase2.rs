@@ -19,7 +19,7 @@ async fn spawn_relay() -> String {
 
 async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
     let settings = Settings { relays: vec![relay.to_owned()], anonymity: Anonymity::Standard, ..Default::default() };
-    Core::create(&dir.path().join(name), "test-pass", name, settings, P).await.unwrap().0
+    Core::create_with(&dir.path().join(name), "test-pass", name, settings, umbra_core::Prefs::direct(), P).await.unwrap().0
 }
 
 async fn eventually<F, Fut>(what: &str, mut f: F)
@@ -175,10 +175,11 @@ async fn prefs_and_mute_survive_a_restart() {
     let alice = client(&dir, "alice", &relay).await;
     let conv = alice.create_community("Solo").await.unwrap();
 
-    assert_eq!(alice.prefs(), Prefs::default());
+    assert_eq!(alice.prefs(), Prefs::direct());
     assert_eq!((Prefs::default().auto_lock_minutes, Prefs::default().lock_with_system), (15, true));
     alice
-        .update_prefs(Prefs { auto_lock_minutes: 99_999, lock_with_system: false, notifications: NotifyMode::Full, ..Default::default() })
+        .update_prefs(Prefs { auto_lock_minutes: 99_999, lock_with_system: false, notifications: NotifyMode::Full, ..Prefs::direct() })
+        .await
         .unwrap();
     alice.set_muted(&conv, true).unwrap();
     alice.shutdown();

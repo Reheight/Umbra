@@ -126,6 +126,10 @@ class CallController {
 
 	constructor() {
 		app.onCallEvent = (e) => this.onSignal(e);
+		// Media must not outlive the path it was allowed on.
+		app.onNetworkCut = () => {
+			if (this.active) this.leave();
+		};
 		app.onEpoch = (conv) => {
 			if (conv === this.conv) this.refreshKey();
 		};

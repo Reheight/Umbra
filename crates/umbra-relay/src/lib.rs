@@ -15,8 +15,8 @@
 pub mod media;
 
 use std::{
-    collections::HashSet,
-    net::SocketAddr,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -43,8 +43,8 @@ use tokio::sync::{broadcast, watch};
 use umbra_proto::{
     MailboxId, pow,
     relay_api::{
-        FetchRequest, FetchResponse, MEDIA_POW_TAG, MEDIA_STAMP_WINDOW_SECS, POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin, StoredBlob,
-        WsClientMsg, WsServerMsg,
+        FetchRequest, FetchResponse, MEDIA_POW_TAG, MEDIA_STAMP_WINDOW_SECS, NODE_MAX_EXITS, NODE_TTL_SECS, NODES_POW_TAG, NodeAnnounce, NodeEntry,
+        POW_HEADER, PostResponse, RelayInfo, SfuAnswer, SfuJoin, StoredBlob, WsClientMsg, WsServerMsg,
     },
 };
 
@@ -64,6 +64,8 @@ pub struct RelayConfig {
     pub sfu: Option<media::SfuConfig>,
     /// Total blob storage; the oldest blobs are dropped to make room. 0 = no cap.
     pub max_total_bytes: u64,
+    /// Keep a directory of hop-network nodes (in memory only).
+    pub nodes: bool,
 }
 
 impl Default for RelayConfig {
@@ -80,6 +82,7 @@ impl Default for RelayConfig {
             turn: None,
             sfu: None,
             max_total_bytes: 0,
+            nodes: true,
         }
     }
 }
@@ -129,6 +132,19 @@ pub struct Relay {
     bytes: AtomicU64,
     /// Flipped once to end WebSocket sessions, so a graceful stop can finish.
     stop: watch::Sender<bool>,
+    /// Hop-network nodes by address, with when each listing runs out. Never
+    /// written to disk: the list is rebuilt by the nodes within minutes.
+    nodes: Mutex<HashMap<String, (NodeEntry, u64)>>,
+}
+
+/// Most nodes listed at once, and most handed out in one answer.
+const MAX_NODES: usize = 5000;
+const MAX_NODES_LISTED: usize = 2000;
+
+/// The IP address in a node address, which must be `tcp://<ip>:<port>`.
+fn node_ip(addr: &str) -> Option<IpAddr> {
+    let sock: SocketAddr = addr.strip_prefix("tcp://")?.parse().ok()?;
+    (sock.port() != 0).then(|| sock.ip().to_canonical())
 }
 
 pub type Shared = Arc<Relay>;
@@ -160,6 +176,7 @@ impl Relay {
             sfu: OnceLock::new(),
             bytes: AtomicU64::new(bytes as u64),
             stop,
+            nodes: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -346,6 +363,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/v1/ws", get(ws))
         .route("/v1/turn", post(turn_creds))
         .route("/v1/sfu/{room}", post(sfu_join))
+        .route("/v1/nodes", get(list_nodes).post(announce_node))
         .route("/v1/admin/blob/{env_id}", delete(takedown))
         .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(max + 1024))
@@ -394,6 +412,7 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
         policy_url: r.cfg.policy_url.clone(),
         turn: r.turn.get().is_some(),
         sfu: r.sfu.get().is_some(),
+        nodes: r.cfg.nodes,
     })
 }
 
@@ -444,6 +463,76 @@ async fn media_pow(r: &Shared, headers: &HeaderMap, body: &Bytes) -> bool {
         r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
     }
     ok
+}
+
+/// List a hop-network node, renew its listing, or take it off.
+///
+/// A listing costs proof of work and lasts ten minutes. Where the relay can
+/// see who is calling, a node may only list the address it is calling from,
+/// so nobody can list someone else's machine or fill the list with addresses
+/// they do not hold. (Behind a reverse proxy the relay sees only the proxy,
+/// and this check is skipped.)
+async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request) -> Response {
+    if !r.cfg.nodes {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let caller = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 8 * 1024).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
+    let Ok(a) = postcard::from_bytes::<NodeAnnounce>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
+    let Some(ip) = node_ip(&a.node.addr) else { return (StatusCode::BAD_REQUEST, "address must be tcp://<ip>:<port>").into_response() };
+    if a.node.onion.len() != 1216 || a.node.exits.len() > NODE_MAX_EXITS || a.node.addr.len() > 96 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !fresh(a.ts) {
+        return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
+    }
+    if let Some(c) = caller
+        && !c.is_loopback()
+        && c != ip
+    {
+        return (StatusCode::FORBIDDEN, "a node can only list its own address").into_response();
+    }
+    let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
+        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    };
+    let (b2, bits) = (body.clone(), r.cfg.pow_bits);
+    if !tokio::task::spawn_blocking(move || pow::verify(&NODES_POW_TAG, &b2, nonce, bits)).await.unwrap_or(false) {
+        r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
+        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    }
+    // A node nobody can reach (behind a router that does not forward the
+    // port) would break every circuit that picks it: check before listing.
+    if !a.leave
+        && caller.is_some_and(|c| !c.is_loopback())
+        && let Some(Ok(sock)) = a.node.addr.strip_prefix("tcp://").map(str::parse::<SocketAddr>)
+        && !matches!(tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(sock)).await, Ok(Ok(_)))
+    {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "this node cannot be reached from outside").into_response();
+    }
+    let now = Relay::now() as u64;
+    let mut nodes = r.nodes.lock();
+    nodes.retain(|_, (_, until)| *until > now);
+    if a.leave {
+        nodes.remove(&a.node.addr);
+    } else {
+        if nodes.len() >= MAX_NODES && !nodes.contains_key(&a.node.addr) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        nodes.insert(a.node.addr.clone(), (a.node, now + NODE_TTL_SECS));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The nodes currently listed (a random part of them, if there are many).
+async fn list_nodes(State(r): State<Shared>) -> Response {
+    if !r.cfg.nodes {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let now = Relay::now() as u64;
+    // HashMap order is already arbitrary per process; good enough to keep
+    // any one node from always being left out.
+    let list: Vec<NodeEntry> = r.nodes.lock().values().filter(|(_, until)| *until > now).map(|(n, _)| n.clone()).take(MAX_NODES_LISTED).collect();
+    bin(&list)
 }
 
 fn fresh(ts: u64) -> bool {

@@ -31,6 +31,38 @@ pub struct RelayInfo {
     /// The relay forwards call media for large calls.
     #[serde(default)]
     pub sfu: bool,
+    /// The relay keeps a directory of hop-network nodes.
+    #[serde(default)]
+    pub nodes: bool,
+}
+
+/// Mailbox value that proof of work for the node directory is bound to.
+pub const NODES_POW_TAG: MailboxId = *b"umbra-relay-node-directory-pow\0\0";
+/// How long a node stays listed after it last announced itself.
+pub const NODE_TTL_SECS: u64 = 600;
+/// Most relays one node may say it connects out to.
+pub const NODE_MAX_EXITS: usize = 16;
+
+/// One hop-network node as the directory lists it. Nothing here names a
+/// person: the key is made fresh each time the node starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEntry {
+    /// Where the node accepts circuits: `tcp://<ip>:<port>`.
+    pub addr: String,
+    /// Its X-Wing public key.
+    #[serde(with = "serde_bytes")]
+    pub onion: Vec<u8>,
+    /// Hashes of the relays it connects out to.
+    pub exits: Vec<[u8; 32]>,
+}
+
+/// Body for `POST /v1/nodes`. `ts` (seconds) keeps a solved proof of work
+/// from being reused later. `leave` takes the node off the list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeAnnounce {
+    pub ts: u64,
+    pub node: NodeEntry,
+    pub leave: bool,
 }
 
 /// Mailbox value that proof of work for the media endpoints is bound to.

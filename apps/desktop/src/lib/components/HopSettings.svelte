@@ -1,0 +1,134 @@
+<script lang="ts">
+	import { app } from '#lib/state.svelte.ts';
+	import { hopHint, RELAY_OFF_WARNING, ZERO_HOPS_WARNING } from '#lib/hops.ts';
+	import Icon from './Icon.svelte';
+	import Toggle from './Toggle.svelte';
+
+	const prefs = $derived(app.profile!.prefs);
+	const st = $derived(app.status);
+	const hop = $derived(st.hops);
+	// A proxy takes the place of hops, and no node runs behind one.
+	const replaced = $derived(st.path === 'proxy' || app.profile!.settings.anonymity === 'high');
+	let hops = $state(app.profile!.prefs.hops);
+	let port = $state(app.profile!.prefs.nodePort);
+	let busy = $state(false);
+	// A choice that weakens protection is confirmed here, in place: the
+	// app's confirm dialog would close Settings.
+	let ask = $state<{ title: string; body: string; patch: Parameters<typeof app.patchPrefs>[0] } | null>(null);
+
+	$effect(() => {
+		const t = setInterval(() => app.refreshStatus(), 4000);
+		return () => clearInterval(t);
+	});
+
+	async function apply(patch: Parameters<typeof app.patchPrefs>[0]) {
+		busy = true;
+		await app.patchPrefs(patch);
+		await app.refreshStatus();
+		hops = app.profile!.prefs.hops;
+		busy = false;
+	}
+
+	function setHops() {
+		if (hops === prefs.hops) return;
+		if (hops === 0) ask = { title: 'Connect without hops?', body: ZERO_HOPS_WARNING, patch: { hops: 0 } };
+		else {
+			ask = null;
+			apply({ hops });
+		}
+	}
+
+	function setRelaying(on: boolean) {
+		if (on) apply({ relayForOthers: true });
+		else ask = { title: 'Stop relaying for others?', body: RELAY_OFF_WARNING, patch: { relayForOthers: false } };
+	}
+
+	function answer(yes: boolean) {
+		const a = ask;
+		ask = null;
+		if (a && yes) apply(a.patch);
+		else hops = prefs.hops;
+	}
+</script>
+
+<section class="mb-6" data-testid="hop-settings">
+	<div class="label">Hops</div>
+	<p class="mb-3 text-xs text-muted">
+		Your connection to a relay passes through other members’ devices first, each one knowing only the step before and after it. The relay sees the last member’s address, not yours. The
+		first member on the path does see your IP address, but not what you send or which relay it is for.
+	</p>
+	{#if replaced}
+		<p class="mb-3 flex items-start gap-2 rounded-lg bg-bg-0 p-3 text-xs text-muted">
+			<Icon name="info" size={15} class="mt-px shrink-0 text-secure" />
+			Your proxy is used in place of hops, and this device does not relay for others while a proxy is set: listing it would tell relays where it is.
+		</p>
+	{/if}
+	<div class="rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
+		<div class="flex items-center gap-3">
+			<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={hops} onchange={setHops} disabled={busy || replaced} aria-label="Hops" data-testid="hops-slider" />
+			<span class="w-16 text-right font-mono text-sm" data-testid="hops-value">{hops === 0 ? 'Off' : `${hops} hop${hops === 1 ? '' : 's'}`}</span>
+		</div>
+		<p class="mt-2 text-xs {hops === 0 ? 'text-danger' : 'text-muted'}">{hopHint(hops)}</p>
+		{#if hop && !replaced}
+			<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-bg-0 px-3 py-2 text-xs" data-testid="hop-status">
+				<span><span class="font-semibold text-text">{hop.nodes}</span> <span class="text-muted">member{hop.nodes === 1 ? '' : 's'} relaying now</span></span>
+				{#if prefs.hops > 0}
+					<span class="flex items-center gap-1.5">
+						<span class="size-2 rounded-full {hop.circuits > 0 ? 'bg-ok' : 'bg-danger'}"></span>
+						<span class="text-muted">{hop.circuits > 0 ? 'Path open' : 'No path'}</span>
+					</span>
+				{/if}
+			</div>
+			{#if prefs.hops > 0 && hop.nodes < prefs.hops}
+				<p class="mt-2 text-xs text-danger" data-testid="hop-short">
+					{prefs.hops} hops need {prefs.hops} other members relaying, and {hop.nodes === 0 ? 'none are' : `only ${hop.nodes} ${hop.nodes === 1 ? 'is' : 'are'}`} right now. Umbra stays offline rather than connect
+					another way. Choose fewer hops, or wait for more members.
+				</p>
+			{:else if prefs.hops > 0 && hop.nodes < 20}
+				<p class="mt-2 text-xs text-warn">You are hidden among the members relaying. With this few, someone watching the network can narrow down who you are.</p>
+			{:else if hop.problem}
+				<p class="mt-2 text-xs text-danger">{hop.problem}</p>
+			{/if}
+		{/if}
+		{#if prefs.hops > 0 && !replaced}
+			<p class="mt-2 text-xs text-muted">Calls are not carried through hops yet. While hops are on, calls are unavailable: placing one would show the relay your IP address.</p>
+		{/if}
+	</div>
+
+	{#if ask}
+		<div class="mt-3 rounded-xl border border-danger/50 bg-danger/10 p-4" role="alertdialog" aria-label={ask.title} data-testid="hop-confirm">
+			<div class="text-sm font-semibold">{ask.title}</div>
+			<p class="mt-1 text-xs text-muted">{ask.body}</p>
+			<div class="mt-3 flex justify-end gap-2">
+				<button class="btn btn-ghost" onclick={() => answer(false)}>Cancel</button>
+				<button class="btn btn-danger" onclick={() => answer(true)}>Confirm</button>
+			</div>
+		</div>
+	{/if}
+
+	<div class="mt-3 flex items-start gap-4 rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
+		<div class="flex-1">
+			<div class="text-sm font-medium">Relay for others</div>
+			<p class="mt-0.5 text-xs text-muted">
+				Carry other members’ connections on this device. You cannot read them, and your own traffic blends in with theirs. Relays you use will see this device’s IP address as a relaying
+				member.
+			</p>
+			{#if !prefs.relayForOthers}
+				<p class="mt-2 text-xs text-warn" data-testid="relay-off-warning">{RELAY_OFF_WARNING}</p>
+			{:else if hop && !replaced}
+				<p class="mt-2 text-xs {hop.listedAs ? 'text-muted' : 'text-warn'}">
+					{#if hop.listedAs}
+						Listed as <span class="font-mono">{hop.listedAs}</span> · {hop.carried} connection{hop.carried === 1 ? '' : 's'} carried
+					{:else}
+						Not listed yet. Other members must be able to reach port {prefs.nodePort} on this device: forward it on your router if you are behind one.
+					{/if}
+				</p>
+				<label class="mt-2 flex items-center gap-2 text-xs text-muted">
+					Port
+					<input type="number" min="1024" max="65535" class="input w-24 py-1 font-mono text-xs" bind:value={port} onchange={() => port >= 1024 && port <= 65535 && port !== prefs.nodePort && apply({ nodePort: port })} />
+				</label>
+			{/if}
+		</div>
+		<Toggle label="Relay for others" checked={prefs.relayForOthers} disabled={busy || replaced} onchange={setRelaying} />
+	</div>
+</section>

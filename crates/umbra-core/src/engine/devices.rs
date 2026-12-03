@@ -973,6 +973,7 @@ impl Core {
         code: &str,
         name: &str,
         socks5: Option<&str>,
+        prefs: Prefs,
         params: PassphraseParams,
         on_digits: impl FnOnce(String),
     ) -> Result<Self> {
@@ -980,10 +981,49 @@ impl Core {
             return Err(CoreError::ProfileExists);
         }
         let code = LinkCode::decode(code)?;
+        let prefs = super::clean_prefs(prefs);
         let socks5 = socks5.map(str::trim).filter(|s| !s.is_empty());
-        let http = http_client(socks5).map_err(|e| CoreError::Net(e.to_string()))?;
+        // Linking talks to the relays before there is a profile. It takes the
+        // same path the profile will: the proxy, or hops, or (only if asked
+        // for) a direct connection.
+        let hop = match socks5 {
+            None if prefs.hops > 0 => {
+                let h = HopNet::start(HopConfig { hops: prefs.hops as usize, relay_for_others: false, ..Default::default() })
+                    .map_err(|e| CoreError::Net(e.to_string()))?;
+                h.set_relays(&code.relays);
+                let enough = |h: &HopNet| h.status().nodes >= prefs.hops as usize;
+                for _ in 0..100 {
+                    if enough(&h) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if !enough(&h) {
+                    let n = h.status().nodes;
+                    h.shutdown();
+                    return Err(CoreError::Net(format!(
+                        "{} hops were asked for and {n} members are relaying right now. Choose fewer hops, or try again later.",
+                        prefs.hops
+                    )));
+                }
+                Some(h)
+            }
+            _ => None,
+        };
+        struct StopOnDrop(Option<HopNet>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = &self.0 {
+                    h.shutdown();
+                }
+            }
+        }
+        let hop = StopOnDrop(hop);
+        let hop_proxy = hop.0.as_ref().map(HopNet::proxy_url);
+        let via = hop_proxy.as_deref().or(socks5);
+        let http = http_client(via).map_err(|e| CoreError::Net(e.to_string()))?;
         let clients: Vec<RelayClient> =
-            code.relays.iter().map(|r| RelayClient::new(r, http.clone(), socks5.map(str::to_owned))).collect();
+            code.relays.iter().map(|r| RelayClient::new(r, http.clone(), via.map(str::to_owned))).collect();
 
         let kem = XWingKeypair::generate();
         let device: DeviceId = umbra_crypto::random_bytes();
@@ -1035,6 +1075,7 @@ impl Core {
                 settings.socks5 = Some(p.to_owned());
             }
             store.put("profile", &Profile { display_name: clean_name(&bundle.display_name), settings })?;
+            store.put_raw("prefs", &serde_json::to_vec(&prefs).expect("serializable"))?;
             let now = now_ms();
             let me = DeviceEntry { id: device, name, created: now, legacy_leaf: false, revoked: false, updated: now };
             store.put_raw("device", &serde_json::to_vec(&me).expect("serializable"))?;
@@ -1061,6 +1102,7 @@ impl Core {
             }
             return Err(e);
         }
+        drop(hop);
         Self::unlock(data_dir, passphrase, params).await
     }
 }

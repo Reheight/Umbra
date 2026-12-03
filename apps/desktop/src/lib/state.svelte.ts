@@ -61,7 +61,7 @@ export class App {
 	demo = $state(false);
 	profile = $state<Profile | null>(null);
 	list = $state<ConvList>({ convs: [], pending: [], dmRequests: [] });
-	status = $state<Status>({ relays: [], peers: 0, anonymity: 'standard' });
+	status = $state<Status>({ relays: [], peers: 0, anonymity: 'standard', path: 'direct', hops: null });
 	relayErrors = $state<Record<string, string | null>>({});
 
 	activeConv = $state<string | null>(null);
@@ -115,6 +115,8 @@ export class App {
 	private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Hooks for the call controller (set by call.svelte.ts). */
 	onCallEvent: ((e: Extract<CoreEvent, { type: 'call' }>) => void) | null = null;
+	/** The protected path was lost: whatever used it must stop now. */
+	onNetworkCut: (() => void) | null = null;
 	onEpoch: ((conv: string, epoch: number) => void) | null = null;
 
 	// ---- derived --------------------------------------------------------
@@ -171,13 +173,13 @@ export class App {
 		return this.be;
 	}
 
-	async createProfile(passphrase: string, displayName: string, settings: Settings): Promise<string> {
-		const mnemonic = await this.call<string>('create_profile', { passphrase, displayName, settings });
+	async createProfile(passphrase: string, displayName: string, settings: Settings, prefs?: Partial<Prefs>): Promise<string> {
+		const mnemonic = await this.call<string>('create_profile', { passphrase, displayName, settings, prefs });
 		return mnemonic;
 	}
 
-	async restoreProfile(passphrase: string, mnemonic: string, displayName: string, settings: Settings) {
-		await this.call('restore_profile', { passphrase, mnemonic, displayName, settings });
+	async restoreProfile(passphrase: string, mnemonic: string, displayName: string, settings: Settings, prefs?: Partial<Prefs>) {
+		await this.call('restore_profile', { passphrase, mnemonic, displayName, settings, prefs });
 		await this.enter();
 	}
 
@@ -292,7 +294,7 @@ export class App {
 		}
 	}
 
-	async linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null }, onDigits: (digits: string) => void) {
+	async linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null; prefs?: Partial<Prefs> }, onDigits: (digits: string) => void) {
 		await this.be.linkDevice(args, onDigits);
 		await this.enter();
 	}
@@ -579,6 +581,11 @@ export class App {
 					break;
 				case 'notice':
 					this.toast(e.level, e.text);
+					break;
+				case 'networkCut':
+					this.onNetworkCut?.();
+					this.toast('warn', `Connection cut: ${e.reason}. Umbra is rebuilding the path and will not connect any other way.`);
+					this.refreshStatus();
 					break;
 				case 'devicesChanged':
 					this.loadDevices();
