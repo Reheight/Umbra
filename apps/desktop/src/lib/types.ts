@@ -60,6 +60,8 @@ export interface Prefs {
 	/** Carry other members' connections on this device. */
 	relayForOthers: boolean;
 	nodePort: number;
+	/** Use other communities' emojis in DMs (their pictures go to the DM). */
+	shareEmojisInDms: boolean;
 }
 
 export type NotifyLevel = 'all' | 'mentions' | 'none';
@@ -231,6 +233,10 @@ export interface Community {
 	myRank: number;
 	rules: string;
 	icon: string | null;
+	/** Custom emojis (images come from `emoji_images`). */
+	emojis: CustomEmoji[];
+	/** Members may use them in other communities and DMs. */
+	emojisShared: boolean;
 	members: Member[];
 	/** Highest first. */
 	roles: Role[];
@@ -247,6 +253,24 @@ export interface Community {
 	blocklists: string[];
 	/** Hashes this device loaded from the community's shared blocklists. */
 	blockedHashes: number;
+}
+
+export interface CustomEmoji {
+	id: string;
+	name: string;
+	animated: boolean;
+	/** Member who added it. */
+	by: string;
+}
+
+/** One community's emojis, for the picker. */
+export interface EmojiPack {
+	conv: string;
+	name: string;
+	icon: string | null;
+	/** Members may use these outside the community. */
+	shared: boolean;
+	emojis: CustomEmoji[];
 }
 
 export interface Attachment {
@@ -313,7 +337,9 @@ export type CoreEvent =
 	| { type: 'linkRequest'; name: string; digits: string }
 	| { type: 'linkEnded'; reason: 'linked' | 'expired' }
 	| { type: 'readElsewhere'; conv: string; channel: string }
-	| { type: 'historySynced'; conv: string };
+	| { type: 'historySynced'; conv: string }
+	/** Images arrived for these custom emojis. */
+	| { type: 'emojis'; ids: string[] };
 
 export interface Status {
 	relays: [string, boolean][];
@@ -391,7 +417,12 @@ export type ActionInput =
 	| { type: 'setRules'; rules: string }
 	| { type: 'rename'; name: string }
 	/** Base64 image; empty removes it. */
-	| { type: 'setIcon'; icon: string };
+	| { type: 'setIcon'; icon: string }
+	/** Base64 PNG, GIF or WebP. */
+	| { type: 'addEmoji'; name: string; image: string; animated: boolean }
+	| { type: 'renameEmoji'; id: string; name: string }
+	| { type: 'deleteEmoji'; id: string }
+	| { type: 'setEmojiSharing'; allow: boolean };
 
 /** Permission bits (umbra-ledger `Perms`). */
 export const P = {
@@ -417,6 +448,7 @@ export const P = {
 	MUTE_MEMBERS: 1 << 22,
 	MOVE_MEMBERS: 1 << 23,
 	VIEW_AUDIT_LOG: 1 << 24,
+	MANAGE_EMOJIS: 1 << 25,
 	ADMIN: 2 ** 62
 } as const;
 
@@ -431,6 +463,7 @@ export const PERM_GROUPS: { title: string; perms: [PermKey, string, string][] }[
 			['MANAGE_CHANNELS', 'Manage channels', 'Create, edit, move and delete channels and categories, and change their permissions.'],
 			['MANAGE_ROLES', 'Manage roles', 'Create and edit roles below their own highest role, and give them to members.'],
 			['MANAGE_COMMUNITY', 'Manage community', 'Change the name, icon, rules, relays and blocklists, and revoke any invite.'],
+			['MANAGE_EMOJIS', 'Manage emoji', 'Add, rename and delete the community’s custom emojis.'],
 			['VIEW_AUDIT_LOG', 'View audit log', 'See who changed what.']
 		]
 	},
@@ -555,7 +588,12 @@ export function requiredPerm(a: ActionInput): number {
 		case 'rename':
 		case 'setIcon':
 		case 'transferOwnership':
+		case 'setEmojiSharing':
 			return P.MANAGE_COMMUNITY;
+		case 'addEmoji':
+		case 'renameEmoji':
+		case 'deleteEmoji':
+			return P.MANAGE_EMOJIS;
 		default:
 			return P.MANAGE_CHANNELS;
 	}

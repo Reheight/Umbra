@@ -5,6 +5,9 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
+	import Emo from './Emo.svelte';
+	import { EMOJI, useEmoji } from '#lib/emoji.ts';
+	import { emojis, expandShortcodes, parseToken, shownText, tokenOf } from '#lib/cemoji.svelte.ts';
 
 	let text = $state('');
 	let files = $state<File[]>([]);
@@ -91,15 +94,44 @@
 	});
 
 	let emoji = $state(false);
+	// Custom emojis show as `:name:` while typing; these are the ones picked
+	// for this draft (names can repeat across communities).
+	const picked = new Map<string, string>();
 	function addEmoji(e: string) {
-		app.insert(e);
+		const t = parseToken(e);
+		if (t) picked.set(t.name.toLowerCase(), t.raw);
+		app.insert(t ? `:${t.name}: ` : e);
 	}
 
-	// @mention autocomplete: the word after an `@` just before the caret.
-	let at = $state<{ start: number; query: string } | null>(null);
+	// Autocomplete: the word after an `@` (members) or a `:` (emojis) just
+	// before the caret.
+	interface Option {
+		id: string;
+		name: string;
+		color: number | null;
+		/** An emoji: the character or custom token. */
+		emoji?: string;
+		hint?: string;
+	}
+	let at = $state<{ start: number; query: string; kind: '@' | ':' } | null>(null);
 	let pick = $state(0);
-	const options = $derived.by(() => {
-		if (!at || !app.community) return [];
+	const options = $derived.by((): Option[] => {
+		if (!at) return [];
+		if (at.kind === ':') {
+			const q = at.query.toLowerCase();
+			const custom: Option[] = emojis
+				.usable(app.activeConv)
+				.flatMap((p) => p.emojis.map((e) => ({ e, p })))
+				// The same picture can be in several communities.
+				.filter(({ e }, i, all) => e.name.toLowerCase().includes(q) && all.findIndex((x) => x.e.id === e.id) === i)
+				.sort((a, b) => Number(b.e.name.toLowerCase().startsWith(q)) - Number(a.e.name.toLowerCase().startsWith(q)))
+				.map(({ e, p }) => ({ id: e.id, name: e.name, color: null, emoji: tokenOf(e), hint: p.conv === app.activeConv ? '' : p.name }));
+			const std: Option[] = EMOJI.flatMap((g) => g.items)
+				.filter(([, words]) => words.split(' ').some((w) => w.startsWith(q)))
+				.map(([ch, words]) => ({ id: ch, name: words.split(' ')[0], color: null, emoji: ch }));
+			return [...custom, ...std].slice(0, 8);
+		}
+		if (!app.community) return [];
 		const q = at.query.toLowerCase();
 		const c = app.community;
 		const out: { id: string; name: string; color: number | null }[] = c.members
@@ -112,16 +144,29 @@
 
 	function track() {
 		const caret = input.selectionStart ?? text.length;
-		const m = /(^|\s)@([^@\n]{0,32})$/.exec(text.slice(0, caret));
-		const next = m ? { start: caret - m[2].length - 1, query: m[2] } : null;
+		const before = text.slice(0, caret);
+		const m = /(^|\s)@([^@\n]{0,32})$/.exec(before);
+		const c = /(^|[\s(]):([A-Za-z0-9_]{2,32})$/.exec(before);
+		const next = m
+			? { start: caret - m[2].length - 1, query: m[2], kind: '@' as const }
+			: c
+				? { start: caret - c[2].length - 1, query: c[2], kind: ':' as const }
+				: null;
 		if (next?.query !== at?.query) pick = 0;
 		at = next;
 	}
 
-	function choose(name: string) {
+	function choose(o: Option) {
 		if (!at) return;
 		const caret = input.selectionStart ?? text.length;
-		const before = text.slice(0, at.start) + '@' + name + ' ';
+		let ins = '@' + o.name;
+		if (o.emoji) {
+			useEmoji(o.emoji);
+			const t = parseToken(o.emoji);
+			if (t) picked.set(t.name.toLowerCase(), t.raw);
+			ins = t ? `:${t.name}:` : o.emoji;
+		}
+		const before = text.slice(0, at.start) + ins + ' ';
 		text = before + text.slice(caret);
 		at = null;
 		queueMicrotask(() => {
@@ -142,8 +187,15 @@
 			app.toast('info', `Slowmode: wait ${waitLeft} s`);
 			return;
 		}
-		const t = text.trim();
+		const t = expandShortcodes(text.trim(), picked, app.activeConv);
 		if (!t && !files.length) return;
+		// Other communities' emojis: ask the first time they would go here.
+		emojis.withShareOk(app.activeConv, t, () => post(t));
+	}
+
+	async function post(t: string) {
+		if (sending) return;
+		picked.clear();
 		sending = true;
 		const fs = files;
 		text = '';
@@ -168,7 +220,7 @@
 			}
 			if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing) {
 				e.preventDefault();
-				choose(options[pick].name);
+				choose(options[pick]);
 				return;
 			}
 			if (e.key === 'Escape') {
@@ -218,7 +270,7 @@
 	{#if app.replyTo}
 		<div class="flex items-center gap-2 rounded-t-xl bg-bg-3 px-3 py-1.5 text-xs text-muted">
 			<Icon name="reply" size={13} class="-scale-x-100" /> Replying to <span class="font-semibold text-text">{app.replyTo.authorName}</span>
-			<span class="flex-1 truncate opacity-70">{app.replyTo.text}</span>
+			<span class="flex-1 truncate opacity-70">{shownText(app.replyTo.text)}</span>
 			<button class="hover:text-text" onclick={() => (app.replyTo = null)} aria-label="Cancel reply"><Icon name="x" size={14} /></button>
 		</div>
 	{/if}
@@ -240,7 +292,13 @@
 	{/if}
 	{#if at && options.length}
 		<div class="relative">
-			<ul class="absolute right-0 bottom-1 left-0 z-20 overflow-hidden rounded-xl border border-line bg-bg-1 p-1 shadow-xl" role="listbox" id="mention-list" aria-label="Mention a member" data-testid="mention-list">
+			<ul
+				class="absolute right-0 bottom-1 left-0 z-20 overflow-hidden rounded-xl border border-line bg-bg-1 p-1 shadow-xl"
+				role="listbox"
+				id="mention-list"
+				aria-label={at.kind === ':' ? 'Emoji' : 'Mention a member'}
+				data-testid={at.kind === ':' ? 'emoji-list' : 'mention-list'}
+			>
 				{#each options as o, i (o.id)}
 					<li role="option" aria-selected={i === pick} id="mention-{i}">
 						<button
@@ -249,11 +307,15 @@
 							class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm {i === pick ? 'bg-bg-3 text-text' : 'text-muted'}"
 							onmousedown={(e) => {
 								e.preventDefault();
-								choose(o.name);
+								choose(o);
 							}}
 							onmouseenter={() => (pick = i)}
 						>
-							{#if o.id === 'everyone'}
+							{#if o.emoji}
+								<span class="grid size-6 place-items-center text-lg"><Emo e={o.emoji} class="size-6" /></span>
+								<span class="flex-1 truncate">:{o.name}:</span>
+								{#if o.hint}<span class="truncate text-xs text-faint">{o.hint}</span>{/if}
+							{:else if o.id === 'everyone'}
 								<span class="grid size-6 place-items-center rounded-full bg-bg-4 text-faint"><Icon name="users" size={14} /></span>
 								<span class="flex-1 truncate">@everyone</span>
 								<span class="text-xs text-faint">Notifies all members</span>

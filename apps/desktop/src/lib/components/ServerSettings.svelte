@@ -5,6 +5,8 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import Toggle from './Toggle.svelte';
+	import { emojiImage, emojiName, squareWebp, toBase64 } from '#lib/images.ts';
+	import { emojis } from '#lib/cemoji.svelte.ts';
 
 	let { tab: start = 'overview', role: startRole, onclose }: { tab?: ServerTab; role?: string; onclose: () => void } = $props();
 
@@ -20,6 +22,7 @@
 		overview: ['Overview', 'settings', 'Name, icon and rules', true],
 		roles: ['Roles', 'shield', 'Who can do what. Higher roles manage the ones below them.', true],
 		members: ['Members', 'users', 'Everyone in this community', true],
+		emoji: ['Emoji', 'smile', 'Custom emojis, and whether members may use them elsewhere', true],
 		invites: ['Invites', 'link', 'Links that let people in', can(P.INVITE) || can(P.MANAGE_COMMUNITY)],
 		bans: ['Bans', 'x', 'Members removed for good', can(P.BAN)],
 		log: ['Audit log', 'history', 'Every change, signed by whoever made it', can(P.VIEW_AUDIT_LOG)],
@@ -27,7 +30,7 @@
 		danger: [owner ? 'Ownership' : 'Leave', owner ? 'crown' : 'logout', owner ? 'Hand the community to someone else' : 'Leave this community', true]
 	});
 	const GROUPS: [string, ServerTab[]][] = [
-		['Community', ['overview', 'roles', 'members', 'invites']],
+		['Community', ['overview', 'roles', 'members', 'emoji', 'invites']],
 		['Moderation', ['bans', 'log', 'safety']],
 		['', ['danger']]
 	];
@@ -44,28 +47,55 @@
 	async function pickIcon(file: File) {
 		iconBusy = true;
 		try {
-			const bmp = await createImageBitmap(file);
-			const size = 128;
-			const cv = document.createElement('canvas');
-			cv.width = cv.height = size;
-			const g = cv.getContext('2d')!;
-			const s = Math.min(bmp.width, bmp.height);
-			g.drawImage(bmp, (bmp.width - s) / 2, (bmp.height - s) / 2, s, s, 0, 0, size, size);
-			let blob: Blob | null = null;
-			for (const q of [0.9, 0.75, 0.6, 0.4]) {
-				blob = await new Promise<Blob | null>((r) => cv.toBlob(r, 'image/webp', q));
-				if (blob && blob.size <= 60_000) break;
-			}
-			if (!blob || blob.size > 64 * 1024) throw new Error('That image is too large even after shrinking.');
-			const buf = new Uint8Array(await blob.arrayBuffer());
-			let bin = '';
-			for (const b of buf) bin += String.fromCharCode(b);
-			await app.act({ type: 'setIcon', icon: btoa(bin) }, 'Icon updated');
+			const icon = toBase64(await squareWebp(file, 128, 60_000, true));
+			await app.act({ type: 'setIcon', icon }, 'Icon updated');
 		} catch (e) {
 			app.toast('error', e instanceof Error ? e.message : String(e));
 		} finally {
 			iconBusy = false;
 		}
+	}
+
+	// ---- emoji
+	const MAX_EMOJIS = 100;
+	let emojiBusy = $state(false);
+	let emojiFilter = $state('');
+	const emojiList = $derived((c?.emojis ?? []).filter((e) => e.name.toLowerCase().includes(emojiFilter.trim().toLowerCase())));
+	$effect(() => emojis.need((c?.emojis ?? []).map((e) => e.id)));
+
+	async function uploadEmojis(files: FileList) {
+		emojiBusy = true;
+		const taken = new Set((c?.emojis ?? []).map((e) => e.name.toLowerCase()));
+		let added = 0;
+		try {
+			for (const f of Array.from(files).slice(0, MAX_EMOJIS - (c?.emojis.length ?? 0))) {
+				try {
+					const { image, animated } = await emojiImage(f);
+					let name = emojiName(f.name);
+					for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${emojiName(f.name).slice(0, 29)}_${i}`;
+					taken.add(name.toLowerCase());
+					if (await app.act({ type: 'addEmoji', name, image, animated })) added++;
+				} catch (e) {
+					app.toast('error', `${f.name}: ${e instanceof Error ? e.message : String(e)}`);
+				}
+			}
+			if (added) app.toast('info', added === 1 ? 'Emoji added' : `${added} emojis added`);
+		} finally {
+			emojiBusy = false;
+		}
+	}
+
+	function renameEmoji(id: string, old: string, input: HTMLInputElement) {
+		const name = input.value.trim();
+		if (name === old) return;
+		if (!/^[A-Za-z0-9_]{2,32}$/.test(name)) {
+			app.toast('error', 'Emoji names are 2 to 32 letters, digits or _.');
+			input.value = old;
+			return;
+		}
+		app.act({ type: 'renameEmoji', id, name }, `Renamed to :${name}:`).then((ok) => {
+			if (!ok) input.value = old;
+		});
 	}
 
 	// ---- roles
@@ -163,6 +193,7 @@
 	let logActor = $state('');
 	const KINDS: Record<string, string> = {
 		ban: 'Bans',
+		emoji: 'Emoji',
 		kick: 'Kicks',
 		timeout: 'Timeouts',
 		message: 'Removed messages',
@@ -428,6 +459,88 @@
 								</button>
 							{:else}
 								<p class="text-sm text-faint">No member matches.</p>
+							{/each}
+						{:else if tab === 'emoji'}
+							<div class="mb-4 flex items-start gap-4">
+								<div class="flex-1 text-sm text-muted">
+									<p>Custom emojis for this community. Where allowed below, members can also use them in other communities and DMs: the picture travels with the message, encrypted like it.</p>
+									<p class="mt-1 text-xs text-faint">PNG, JPEG, WebP or GIF. Pictures are shrunk to 128 px; animated GIFs and WebPs are kept as they are, up to 128 KB. Names: 2 to 32 letters, digits or _.</p>
+								</div>
+								{#if can(P.MANAGE_EMOJIS)}
+									<label class="btn shrink-0 cursor-pointer {emojiBusy || c.emojis.length >= MAX_EMOJIS ? 'pointer-events-none opacity-50' : ''}">
+										<Icon name="plus" size={15} /> {emojiBusy ? 'Uploading…' : 'Upload emoji'}
+										<input
+											type="file"
+											accept="image/png,image/jpeg,image/webp,image/gif"
+											multiple
+											class="sr-only"
+											disabled={emojiBusy || c.emojis.length >= MAX_EMOJIS}
+											data-testid="emoji-upload"
+											onchange={(e) => {
+												const el = e.currentTarget;
+												if (el.files?.length) uploadEmojis(el.files).then(() => (el.value = ''));
+											}}
+										/>
+									</label>
+								{/if}
+							</div>
+							<div class="mb-4 flex items-center gap-4 rounded-xl border border-line p-4">
+								<div class="flex-1 text-sm">
+									<div class="font-medium">Let members use these elsewhere</div>
+									<p class="mt-0.5 text-xs text-muted">
+										In other communities and DMs. The picture goes along with the message, so people there may tell that the sender is in this community. Turned off, these emojis work only here; pictures already sent elsewhere stay there.
+									</p>
+								</div>
+								<Toggle
+									label="Let members use these elsewhere"
+									checked={c.emojisShared}
+									disabled={!can(P.MANAGE_COMMUNITY)}
+									onchange={(v) => app.act({ type: 'setEmojiSharing', allow: v }, v ? 'Members can use these emojis elsewhere' : 'These emojis now work only here')}
+								/>
+							</div>
+							<div class="mb-3 flex items-center gap-3">
+								<input class="input flex-1" placeholder="Search emojis" bind:value={emojiFilter} aria-label="Search emojis" />
+								<span class="text-xs whitespace-nowrap text-faint" data-testid="emoji-count">{c.emojis.length} / {MAX_EMOJIS}</span>
+							</div>
+							{#each emojiList as e (e.id)}
+								{@const by = c.members.find((m) => m.id === e.by)}
+								<div class="group mb-1 flex items-center gap-3 rounded-lg p-2 hover:bg-bg-3/60" data-testid="emoji-row">
+									<div class="grid size-10 shrink-0 place-items-center rounded-md bg-bg-0">
+										{#if emojis.urls[e.id]}<img src={emojis.urls[e.id]} alt=":{e.name}:" class="size-8 object-contain" />{/if}
+									</div>
+									{#if can(P.MANAGE_EMOJIS)}
+										<span class="text-faint">:</span>
+										<input
+											class="input -mx-2 h-8 w-48 bg-transparent font-mono text-sm hover:bg-bg-0 focus:bg-bg-0"
+											value={e.name}
+											maxlength="32"
+											aria-label="Name of :{e.name}:"
+											onkeydown={(ev) => ev.key === 'Enter' && ev.currentTarget.blur()}
+											onblur={(ev) => renameEmoji(e.id, e.name, ev.currentTarget)}
+										/>
+										<span class="text-faint">:</span>
+									{:else}
+										<span class="font-mono text-sm">:{e.name}:</span>
+									{/if}
+									{#if e.animated}<span class="chip py-0 text-[0.65rem]">GIF</span>{/if}
+									<span class="flex flex-1 items-center justify-end gap-1.5 truncate text-xs text-faint">
+										{#if by}<Avatar id={by.id} name={by.name} size={18} color={by.color} /> {by.name}{:else}a former member{/if}
+									</span>
+									{#if can(P.MANAGE_EMOJIS)}
+										<button
+											class="icon-btn opacity-0 group-hover:opacity-100 hover:!text-danger focus:opacity-100"
+											title="Delete :{e.name}:"
+											aria-label="Delete :{e.name}:"
+											onclick={(ev) => {
+												const run = () => void app.act({ type: 'deleteEmoji', id: e.id }, `Deleted :${e.name}:`);
+												if (ev.shiftKey) run();
+												else app.confirm(`Delete :${e.name}:?`, 'It disappears from the community. Messages that used it show its name instead.', run);
+											}}><Icon name="trash" size={16} /></button
+										>
+									{/if}
+								</div>
+							{:else}
+								<p class="text-sm text-faint">{c.emojis.length ? 'No emoji matches.' : 'No custom emojis yet.'}</p>
 							{/each}
 						{:else if tab === 'invites'}
 							<div class="mb-4 flex items-center">

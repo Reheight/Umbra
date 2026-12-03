@@ -20,10 +20,11 @@ import type {
 	NotifyLevel
 } from './types';
 import { FOREVER, OWNER_RANK } from './types';
+import { emojis } from './cemoji.svelte.ts';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
 export type View = 'chat';
-export type ServerTab = 'overview' | 'roles' | 'members' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
+export type ServerTab = 'overview' | 'roles' | 'members' | 'emoji' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
 export type ModalKind =
 	| null
 	| 'settings'
@@ -329,6 +330,7 @@ export class App {
 		await this.refreshStatus();
 		await this.loadDevices();
 		this.phase = 'ready';
+		emojis.refreshSoon();
 		const first = this.list.convs.find((c) => c.status === 'active') ?? this.list.convs[0];
 		if (first) await this.openConv(first.id);
 	}
@@ -597,9 +599,14 @@ export class App {
 				case 'convUpdated':
 					if (e.conv === this.activeConv) this.scheduleRefresh();
 					listDirty = true;
+					emojis.refreshSoon();
 					break;
 				case 'convListChanged':
 					listDirty = true;
+					emojis.refreshSoon();
+					break;
+				case 'emojis':
+					emojis.arrived(e.ids);
 					break;
 				case 'typing': {
 					const k = key(e.conv, e.channel);
@@ -727,7 +734,10 @@ export class App {
 	}
 
 	react(message: string, emoji: string, add: boolean) {
-		return this.try(() => this.call('react', { conv: this.activeConv, message, emoji, add }));
+		const conv = this.activeConv;
+		const go = () => this.try(() => this.call('react', { conv, message, emoji, add }));
+		if (add) emojis.withShareOk(conv, emoji, go);
+		else go();
 	}
 
 	private lastTyping = 0;

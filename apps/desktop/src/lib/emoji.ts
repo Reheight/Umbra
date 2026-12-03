@@ -104,8 +104,8 @@ export function useEmoji(e: string) {
 }
 
 /** Frequent picks first, then defaults, for a quick-reaction row. */
-export function quickReactions(n = 6): string[] {
-	const out = frequentEmoji(n);
+export function quickReactions(n = 6, ok: (e: string) => boolean = () => true): string[] {
+	const out = frequentEmoji(n * 4).filter(ok).slice(0, n);
 	for (const e of ['👍', '❤️', '😂', '🎉', '👀', '🔥']) if (out.length < n && !out.includes(e)) out.push(e);
 	return out;
 }

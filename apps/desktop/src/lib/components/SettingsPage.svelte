@@ -223,6 +223,15 @@
 							</div>
 							<Toggle label="Developer mode" checked={p.prefs.devMode} onchange={(v) => app.patchPrefs({ devMode: v })} />
 						</div>
+						<div class="flex items-center gap-4 rounded-xl border border-line p-4">
+							<div class="flex-1">
+								<div class="font-medium">Community emojis in direct messages</div>
+								<p class="mt-0.5 text-xs text-muted">
+									Offer your communities' custom emojis in DMs. Their pictures are sent to the DM, so the other person may tell which communities you are in. Off by default; you are asked before the first use in each DM.
+								</p>
+							</div>
+							<Toggle label="Community emojis in direct messages" checked={p.prefs.shareEmojisInDms} onchange={(v) => app.patchPrefs({ shareEmojisInDms: v })} />
+						</div>
 						<div class="rounded-xl border border-line p-4">
 							<div class="font-medium">Blocked members</div>
 							<p class="mt-0.5 text-xs text-muted">Their messages are collapsed, and they can't notify you, call you in a direct message or send you requests. They are not told. Block or unblock from the right-click menu on a member or a conversation.</p>

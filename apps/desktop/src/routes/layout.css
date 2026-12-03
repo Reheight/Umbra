@@ -406,3 +406,19 @@
 .fixed.inset-0 {
 	top: var(--titlebar, 0px);
 }
+
+/* Custom emojis (`<span class="cemoji">` from umbra-core, given an <img>). */
+.md .cemoji {
+	display: inline-block;
+	vertical-align: -0.3em;
+}
+.md .cemoji img {
+	width: auto;
+	height: 1.375em;
+	max-width: 3em;
+	object-fit: contain;
+}
+.md .cemoji.jumbo img {
+	height: 3rem;
+	max-width: 6rem;
+}

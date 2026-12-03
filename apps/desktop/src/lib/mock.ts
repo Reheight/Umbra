@@ -4,7 +4,7 @@
 // rules as umbra-ledger so the settings screens behave realistically.
 
 import type { Backend } from './backend';
-import type { ActionInput, Category, Channel, ChannelKind, Community, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
+import type { ActionInput, Category, Channel, ChannelKind, Community, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
 import { P, OWNER_RANK } from './types';
 import { randomHex } from './util';
 
@@ -18,7 +18,7 @@ const EVERYONE = '00'.repeat(16);
 const B = (n: number) => BigInt(n);
 const N = (b: bigint) => Number(b);
 const has = (p: bigint, bit: number) => (p & B(bit)) !== 0n;
-const ALL = (1n << 25n) - 1n + B(P.ADMIN);
+const ALL = (1n << 26n) - 1n + B(P.ADMIN);
 const DEFAULT_EVERYONE =
 	P.SEND_MESSAGES + P.INVITE + P.CONNECT_VOICE + P.ATTACH_FILES + P.VIEW_CHANNEL + P.READ_HISTORY + P.CHANGE_NICKNAME + P.ADD_REACTIONS + P.SPEAK + P.VIDEO;
 
@@ -49,6 +49,8 @@ interface Conv {
 	owner: string;
 	rules: string;
 	icon: string | null;
+	emojis: (CustomEmoji & { url: string })[];
+	emojisShared: boolean;
 	members: RawMember[];
 	roles: Omit<Role, 'members'>[];
 	categories: Category[];
@@ -71,6 +73,12 @@ function mention(h: string): string {
 	return h.replace(/@you\b/g, '<span class="mention me">@you</span>');
 }
 
+/** A demo emoji: a round face in a colour, as an SVG data: URL. */
+function demoEmoji(fill: string, mouth: string): string {
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="${fill}"/><circle cx="11" cy="13" r="2.5" fill="#111"/><circle cx="21" cy="13" r="2.5" fill="#111"/><path d="${mouth}" stroke="#111" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>`;
+	return 'data:image/svg+xml;base64,' + btoa(svg);
+}
+
 function md(s: string): string {
 	return mention(
 		'<p>' +
@@ -79,6 +87,7 @@ function md(s: string): string {
 				.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
 				.replace(/\*(.+?)\*/g, '<em>$1</em>')
 				.replace(/`(.+?)`/g, '<code>$1</code>')
+				.replace(/&lt;a?:([A-Za-z0-9_]{2,32}):([0-9a-f]{32})&gt;/g, '<span class="cemoji" data-e="$2" title=":$1:">:$1:</span>')
 				.replace(/\n/g, '<br>') +
 			'</p>'
 	);
@@ -183,6 +192,8 @@ function view(c: Conv, me: string): Community {
 		myRank: rank(c, me),
 		rules: c.rules,
 		icon: c.icon,
+		emojisShared: c.emojisShared,
+		emojis: c.emojis.map(({ id, name, animated, by }) => ({ id, name, animated, by })),
 		members: c.members.map((m) => memberDto(c, m)),
 		roles: [...c.roles].sort((a, b) => b.position - a.position).map((r) => ({ ...r, members: c.members.filter((m) => m.roles.includes(r.id)).length || (r.id === EVERYONE ? c.members.length : 0) })),
 		categories: structuredClone([...c.categories].sort((a, b) => a.position - b.position)),
@@ -289,7 +300,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711 }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false }
 	};
 	const muted = new Set<string>();
 
@@ -337,6 +348,12 @@ export function mockBackend(): Backend {
 			owner,
 			rules: '1. No doxxing.\n2. No illegal content.\n3. Disagree with ideas, not people.',
 			icon: null,
+			emojis: [
+				{ id: 'c0ffee00c0ffee00c0ffee00c0ffee01', name: 'umbra_happy', animated: false, by: owner, url: demoEmoji('#8b7cf6', 'M10 20q6 6 12 0') },
+				{ id: 'c0ffee00c0ffee00c0ffee00c0ffee02', name: 'umbra_hmm', animated: false, by: owner, url: demoEmoji('#5eead4', 'M11 22h10') },
+				{ id: 'c0ffee00c0ffee00c0ffee00c0ffee03', name: 'umbra_sad', animated: false, by: owner, url: demoEmoji('#f0b232', 'M10 23q6 -5 12 0') }
+			],
+			emojisShared: true,
 			members,
 			roles: [
 				{ id: 'admin', name: 'Admin', color: 0xf0b232, perms: P.ADMIN, position: 3, hoist: true, mentionable: false, icon: '' },
@@ -423,6 +440,8 @@ export function mockBackend(): Backend {
 			owner: me,
 			rules: '',
 			icon: null,
+			emojis: [],
+			emojisShared: true,
 			members: [self, structuredClone(person)],
 			roles: [{ id: EVERYONE, name: 'everyone', color: 0, perms: DEFAULT_EVERYONE, position: 0, hoist: false, mentionable: false, icon: '' }],
 			categories: [],
@@ -723,6 +742,31 @@ export function mockBackend(): Backend {
 				check(c, can(P.MANAGE_COMMUNITY));
 				c.icon = act.icon ? `data:image/webp;base64,${act.icon}` : null;
 				return 'Changed the icon|community';
+			case 'addEmoji': {
+				check(c, can(P.MANAGE_EMOJIS));
+				check(c, /^[A-Za-z0-9_]{2,32}$/.test(act.name), 'invalid: emoji names are 2 to 32 letters, digits or _');
+				check(c, !c.emojis.some((e) => e.name.toLowerCase() === act.name.toLowerCase()), 'invalid: an emoji with that name exists');
+				check(c, c.emojis.length < 100, 'invalid: this community has 100 emojis');
+				const mime = act.image.startsWith('R0lG') ? 'gif' : act.image.startsWith('iVBOR') ? 'png' : 'webp';
+				c.emojis.push({ id: randomHex(16), name: act.name, animated: act.animated, by: me, url: `data:image/${mime};base64,${act.image}` });
+				return `Added the emoji :${act.name}:|emoji`;
+			}
+			case 'renameEmoji': {
+				check(c, can(P.MANAGE_EMOJIS));
+				const e = c.emojis.find((x) => x.id === act.id);
+				check(c, !!e, 'not found: emoji');
+				check(c, /^[A-Za-z0-9_]{2,32}$/.test(act.name), 'invalid: emoji names are 2 to 32 letters, digits or _');
+				e!.name = act.name;
+				return `Renamed an emoji to :${act.name}:|emoji`;
+			}
+			case 'setEmojiSharing':
+				check(c, can(P.MANAGE_COMMUNITY));
+				c.emojisShared = act.allow;
+				return `${act.allow ? 'Let members use the emojis elsewhere' : 'Kept the emojis to this community'}|emoji`;
+			case 'deleteEmoji':
+				check(c, can(P.MANAGE_EMOJIS));
+				c.emojis = c.emojis.filter((x) => x.id !== act.id);
+				return 'Deleted an emoji|emoji';
 		}
 	}
 
@@ -762,7 +806,8 @@ export function mockBackend(): Backend {
 		update_settings: (a) => Object.assign(settings, a.settings),
 		change_passphrase: () => undefined,
 		update_prefs: (a) => {
-			Object.assign(profile.prefs, a.prefs);
+			// A plain copy: the app passes live (proxied) state.
+			Object.assign(profile.prefs, JSON.parse(JSON.stringify(a.prefs)));
 			// Like the core: requests from people you blocked go away.
 			const gone = new Set((profile.prefs.blocked as string[]).map((x) => x.slice(x.lastIndexOf(':') + 1)));
 			for (let i = requests.length - 1; i >= 0; i--) if (gone.has(requests[i].fromId)) requests.splice(i, 1);
@@ -868,6 +913,12 @@ export function mockBackend(): Backend {
 		},
 		conversations: list,
 		community: (a) => view(get(a.conv), me),
+		emoji_catalog: () =>
+			[...convs.values()]
+				.filter((c) => !c.dm && c.emojis.length)
+				.map((c) => ({ conv: c.id, name: c.name, icon: c.icon, shared: c.emojisShared, emojis: view(c, me).emojis })),
+		emoji_images: (a) =>
+			Object.fromEntries([...convs.values()].flatMap((c) => c.emojis).filter((e) => a.ids.includes(e.id)).map((e) => [e.id, e.url])),
 		create_community: (a) => {
 			const x = mkCommunity(a.name, true);
 			x.msgs.clear();

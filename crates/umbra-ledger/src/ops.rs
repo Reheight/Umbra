@@ -40,6 +40,8 @@ bitflags::bitflags! {
         const MUTE_MEMBERS     = 1 << 22;
         const MOVE_MEMBERS     = 1 << 23;
         const VIEW_AUDIT_LOG   = 1 << 24;
+        /// Add, rename and delete the community's custom emojis.
+        const MANAGE_EMOJIS    = 1 << 25;
         /// Holds every permission and ignores channel overwrites, but still
         /// cannot act on members or roles at or above its own highest role.
         const ADMIN            = 1 << 62;
@@ -171,10 +173,49 @@ pub enum Action {
     ClearOverwrite { scope: Scope, target: Target },
     /// A small image of at most [`MAX_ICON`] bytes; empty removes it.
     SetIcon { icon: Vec<u8> },
+    /// A custom emoji: a PNG, GIF or WebP of at most [`MAX_EMOJI_STATIC`]
+    /// bytes ([`MAX_EMOJI_ANIMATED`] when animated). Its id is [`emoji_id`].
+    AddEmoji { name: String, image: Vec<u8>, animated: bool },
+    RenameEmoji { id: EmojiId, name: String },
+    DeleteEmoji { id: EmojiId },
+    /// Whether members may use this community's emojis in other communities
+    /// and DMs (on by default).
+    SetEmojiSharing { allow: bool },
 }
 
 /// Largest community icon, in bytes.
 pub const MAX_ICON: usize = 64 * 1024;
+/// Largest still custom emoji, in bytes.
+pub const MAX_EMOJI_STATIC: usize = 64 * 1024;
+/// Largest animated custom emoji, in bytes.
+pub const MAX_EMOJI_ANIMATED: usize = 128 * 1024;
+/// Custom emojis one community may hold.
+pub const MAX_EMOJIS: usize = 100;
+
+/// A custom emoji's id: derived from its image, so anyone holding the bytes
+/// can check they belong to the id.
+pub type EmojiId = [u8; 16];
+
+pub fn emoji_id(image: &[u8]) -> EmojiId {
+    umbra_crypto::hash(&[b"umbra-emoji", image])[..16].try_into().expect("16 bytes")
+}
+
+/// An emoji name: 2 to 32 letters, digits or underscores.
+pub fn valid_emoji_name(name: &str) -> bool {
+    (2..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `image` is a PNG, GIF or WebP within the size limit.
+pub fn valid_emoji_image(image: &[u8], animated: bool) -> Result<(), &'static str> {
+    let max = if animated { MAX_EMOJI_ANIMATED } else { MAX_EMOJI_STATIC };
+    if image.len() > max {
+        return Err(if animated { "an animated emoji may be at most 128 KB" } else { "an emoji may be at most 64 KB" });
+    }
+    let png = image.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let gif = image.starts_with(b"GIF87a") || image.starts_with(b"GIF89a");
+    let webp = image.len() > 12 && &image[..4] == b"RIFF" && &image[8..12] == b"WEBP";
+    if png || gif || webp { Ok(()) } else { Err("an emoji must be a PNG, GIF or WebP image") }
+}
 
 /// What a permission overwrite is attached to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -212,7 +253,9 @@ impl Action {
             | SetRules { .. }
             | Rename { .. }
             | SetIcon { .. }
+            | SetEmojiSharing { .. }
             | TransferOwnership { .. } => Perms::MANAGE_COMMUNITY,
+            AddEmoji { .. } | RenameEmoji { .. } | DeleteEmoji { .. } => Perms::MANAGE_EMOJIS,
             SetNickname { .. } => Perms::MANAGE_NICKNAMES,
             SetSlowmode { .. }
             | CreateCategory { .. }

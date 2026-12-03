@@ -7,8 +7,10 @@
 	import Icon from './Icon.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
 	import { contextmenu, menu } from '#lib/menu.svelte.ts';
-	import { memberMenu, messageMenu } from '#lib/menus.ts';
+	import { emojiMenu, memberMenu, messageMenu } from '#lib/menus.ts';
 	import { quickReactions, useEmoji } from '#lib/emoji.ts';
+	import { emojis, expandShortcodes, parseToken, shownText } from '#lib/cemoji.svelte.ts';
+	import Emo from './Emo.svelte';
 
 	let { msg, grouped, parent }: { msg: Message; grouped: boolean; parent: Message | null } = $props();
 
@@ -22,10 +24,12 @@
 	const blockedAuthor = $derived(!msg.mine && app.isBlocked(msg.author));
 	// Editing can start elsewhere (the ↑ key, the menu): load the text then.
 	let seededFor = '';
+	// Custom emojis are edited as `:name:`, and turned back on save.
+	const picked = new Map<string, string>();
 	$effect.pre(() => {
 		if (editing && seededFor !== msg.id) {
 			seededFor = msg.id;
-			draft = msg.text;
+			draft = shownText(msg.text, picked);
 		} else if (!editing) seededFor = '';
 	});
 	const canModerate = $derived(hasPerm(app.channel?.myPerms ?? app.community?.myPerms ?? 0, P.MANAGE_MESSAGES));
@@ -33,15 +37,21 @@
 	const nameColor = $derived(inkColor(msg.authorColor));
 
 	function startEdit() {
-		draft = msg.text;
+		draft = shownText(msg.text, picked);
 		seededFor = msg.id;
 		app.editing = msg.id;
 	}
 
 	async function saveEdit() {
-		const t = draft.trim();
-		app.editing = null;
-		if (t && t !== msg.text) await app.edit(msg.id, t);
+		const t = expandShortcodes(draft.trim(), picked, app.activeConv);
+		if (!t || t === msg.text) {
+			app.editing = null;
+			return;
+		}
+		emojis.withShareOk(app.activeConv, t, () => {
+			app.editing = null;
+			app.edit(msg.id, t);
+		});
 	}
 
 	function editKey(e: KeyboardEvent) {
@@ -62,7 +72,7 @@
 	}
 
 	function openPicker() {
-		quick = quickReactions(6);
+		quick = quickReactions(6, (e) => emojis.canUse(app.activeConv, e));
 		picker = !picker;
 	}
 
@@ -77,6 +87,13 @@
 	}
 
 	function mentionMenu(e: MouseEvent) {
+		const em = (e.target as HTMLElement).closest<HTMLElement>('.cemoji[data-e]');
+		if (em) {
+			e.preventDefault();
+			e.stopPropagation();
+			menu.show(e.clientX, e.clientY, emojiMenu(em.dataset.e!, em.title.replace(/:/g, '')));
+			return;
+		}
 		const id = mentioned(e);
 		if (!id) return;
 		e.preventDefault();
@@ -195,7 +212,7 @@
 				<Icon name="reply" size={13} class="shrink-0 -scale-x-100" />
 				{#if parent}
 					<span class="font-semibold" style:color={inkColor(parent.authorColor)} use:contextmenu={() => memberMenu(parent.author)}>{parent.authorName}</span>
-					<span class="truncate">{parent.retracted ? 'deleted message' : parent.text}</span>
+					<span class="truncate">{parent.retracted ? 'deleted message' : shownText(parent.text)}</span>
 				{:else}
 					<span class="italic">Original message not loaded</span>
 				{/if}
@@ -263,11 +280,14 @@
 		{#if !hidden && msg.reactions.length}
 			<div class="mt-1 flex flex-wrap gap-1">
 				{#each msg.reactions as r (r.emoji)}
+					{@const tok = parseToken(r.emoji)}
 					<button
 						class="flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-sm transition {r.mine ? 'border-accent bg-accent/15' : 'border-transparent bg-bg-3 hover:border-bg-4'}"
+						title={tok ? `:${tok.name}:` : undefined}
 						onclick={() => react(r.emoji)}
+						use:contextmenu={() => (tok ? emojiMenu(tok.id, tok.name) : [])}
 					>
-						<span>{r.emoji}</span><span class="text-xs font-semibold {r.mine ? 'text-accent-2' : 'text-muted'}">{r.count}</span>
+						<span class="flex"><Emo e={r.emoji} /></span><span class="text-xs font-semibold {r.mine ? 'text-accent-2' : 'text-muted'}">{r.count}</span>
 					</button>
 				{/each}
 			</div>
@@ -294,7 +314,7 @@
 							onclick={() => {
 								useEmoji(e);
 								react(e);
-							}}>{e}</button
+							}}><Emo e={e} /></button
 						>
 					{/each}
 					<button

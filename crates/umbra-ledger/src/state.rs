@@ -5,7 +5,7 @@ use thiserror::Error;
 use umbra_crypto::sig::HybridVerifyingKey;
 
 use crate::{
-    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, MAX_ICON, MemberId, MessageId, OpHash, OpKind, Perms,
+    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MAX_ICON, MemberId, MessageId, OpHash, OpKind, Perms,
     RoleId, Scope, SignedOp, Target,
 };
 
@@ -88,6 +88,16 @@ pub struct Invite {
     pub expires_ts: u64,
 }
 
+/// A community's custom emoji.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Emoji {
+    pub name: String,
+    pub image: Vec<u8>,
+    pub animated: bool,
+    /// Who added it.
+    pub by: MemberId,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModLogEntry {
     pub op: OpHash,
@@ -158,6 +168,9 @@ pub struct State {
     pub is_dm: bool,
     pub blocklists: Vec<String>,
     pub icon: Vec<u8>,
+    pub emojis: BTreeMap<EmojiId, Emoji>,
+    /// Members may not use this community's emojis anywhere else.
+    pub emojis_private: bool,
     pub mod_log: Vec<ModLogEntry>,
     pub op_count: u64,
 }
@@ -257,6 +270,8 @@ impl State {
             is_dm: *is_dm,
             blocklists: Vec::new(),
             icon: Vec::new(),
+            emojis: BTreeMap::new(),
+            emojis_private: false,
             mod_log: Vec::new(),
             op_count: 1,
         })
@@ -947,8 +962,43 @@ impl State {
                 }
                 self.icon = icon.clone();
             }
+            Action::AddEmoji { name, image, animated } => {
+                crate::valid_emoji_image(image, *animated).map_err(Reject::Invalid)?;
+                if !crate::valid_emoji_name(name) {
+                    return Err(Reject::Invalid("an emoji name is 2 to 32 letters, digits or underscores"));
+                }
+                let id = crate::emoji_id(image);
+                if self.emojis.contains_key(&id) {
+                    return Err(Reject::Invalid("that emoji is already here"));
+                }
+                if self.emojis.values().any(|e| e.name.eq_ignore_ascii_case(name)) {
+                    return Err(Reject::Invalid("another emoji has that name"));
+                }
+                if self.emojis.len() >= MAX_EMOJIS {
+                    return Err(Reject::Invalid("this community has the most emojis it can hold"));
+                }
+                self.emojis.insert(id, Emoji { name: name.clone(), image: image.clone(), animated: *animated, by: actor });
+            }
+            Action::RenameEmoji { id, name } => {
+                if !crate::valid_emoji_name(name) {
+                    return Err(Reject::Invalid("an emoji name is 2 to 32 letters, digits or underscores"));
+                }
+                if self.emojis.iter().any(|(k, e)| k != id && e.name.eq_ignore_ascii_case(name)) {
+                    return Err(Reject::Invalid("another emoji has that name"));
+                }
+                self.emojis.get_mut(id).ok_or(Reject::NotFound)?.name = name.clone();
+            }
+            Action::DeleteEmoji { id } => {
+                self.emojis.remove(id).ok_or(Reject::NotFound)?;
+            }
+            Action::SetEmojiSharing { allow } => self.emojis_private = !allow,
         }
-        self.mod_log.push(ModLogEntry { op, ts, actor, action: action.clone() });
+        // The log keeps what happened, not a second copy of every image.
+        let logged = match action {
+            Action::AddEmoji { name, animated, .. } => Action::AddEmoji { name: name.clone(), image: Vec::new(), animated: *animated },
+            a => a.clone(),
+        };
+        self.mod_log.push(ModLogEntry { op, ts, actor, action: logged });
         Ok(fx)
     }
 }
