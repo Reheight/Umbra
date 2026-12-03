@@ -45,6 +45,8 @@ mod devices;
 mod emoji;
 mod friends;
 mod backfill;
+mod debug;
+pub use debug::DebugGroup;
 mod footprint;
 mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
@@ -1271,6 +1273,10 @@ impl Core {
             Intent::Add { key_package, display_name, invite_id, reply_secret } => {
                 let Ok((_, binding)) = st.mls.parse_key_package(&key_package) else { return };
                 let conv = st.convs.get_mut(id).expect("exists");
+                // A test playing a modified client: in, and nothing else.
+                if conv.rogue_add {
+                    return;
+                }
                 if conv.ledger.state().is_some_and(|s| s.members.contains_key(&binding.member_id())) {
                     // A member whose leaf went missing is let back in. The
                     // ledger already has them: no new op.
@@ -1338,7 +1344,7 @@ impl Core {
             }
         }
         let strangers = &conv.strangers;
-        let overdue = |m: &MemberId| strangers.get(m).is_some_and(|t| now.saturating_sub(*t) > v4::STRANGER_GRACE_MS);
+        let overdue = |m: &MemberId| strangers.get(m).is_some_and(|t| now.saturating_sub(*t) > debug::stranger_grace());
         let targets: Vec<MemberId> =
             in_group.into_iter().filter(|m| *m != me && (state.should_be_removed(m) || overdue(m))).collect();
         if targets.is_empty() {

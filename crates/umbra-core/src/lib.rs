@@ -32,7 +32,7 @@ mod engine;
 mod markdown;
 
 pub use api::*;
-pub use engine::{Core, parse_blocklist};
+pub use engine::{Core, DebugGroup, parse_blocklist};
 pub use umbra_store::{SlotInfo, SlotKind, SlotParams, Unlock};
 
 #[derive(Debug, thiserror::Error)]

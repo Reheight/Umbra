@@ -121,6 +121,8 @@ pub struct Conv {
     pub seen_checked: bool,
     pub seen_at: u64,
     pub tamper: bool,
+    /// A test playing a client that adds people with no ledger decision.
+    pub rogue_add: bool,
 }
 
 /// A queued change to a private channel's group.
@@ -199,6 +201,7 @@ impl Conv {
             seen_checked: false,
             seen_at: 0,
             tamper: false,
+            rogue_add: false,
         }
     }
 

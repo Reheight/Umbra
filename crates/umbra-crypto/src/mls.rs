@@ -806,6 +806,72 @@ mod tests {
         assert!(c.mls.process(&mut gc, &fake).is_err());
     }
 
+    /// a, b and d in a group; c outside it.
+    fn three() -> (Client, Client, Client, MlsGroup, MlsGroup, MlsGroup) {
+        let (a, b, d) = (client(), client(), client());
+        let mut ga = a.mls.create_group(&a.id, b"group-1").unwrap();
+        let kps: Vec<_> = [&b, &d].iter().map(|x| a.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0).collect();
+        let out = a.mls.add_members(&mut ga, &a.id, &kps).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        let gb = b.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        let gd = d.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        (a, b, d, ga, gb, gd)
+    }
+
+    #[test]
+    fn nobody_is_added_under_a_copied_credential() {
+        let (a, b, d, mut ga, mut gb, mut gd) = three();
+        let c = client();
+        // b copies c's credential (it is public, in c's key packages) onto
+        // a key package signed with a fresh key b holds, and adds that.
+        let fresh = MlsIdentity::for_persona(&RootSecret::generate().home_persona());
+        let forged = CredentialWithKey { credential: c.id.credential.credential.clone(), signature_key: fresh.credential.signature_key.clone() };
+        let kp = KeyPackage::builder().build(CIPHERSUITE, &b.mls.provider, &fresh.signer, forged).unwrap().key_package().clone();
+        assert!(b.mls.parse_key_package(&MlsMessageOut::from(kp.clone()).to_bytes().unwrap()).is_err(), "an honest admitter refuses it");
+        let out = b.mls.add_members(&mut gb, &b.id, &[kp]).unwrap();
+        assert!(a.mls.process(&mut ga, &out.commit).is_err());
+        assert!(d.mls.process(&mut gd, &out.commit).is_err());
+        assert_eq!(a.mls.member_ids(&ga).len(), 3);
+    }
+
+    #[test]
+    fn a_member_cannot_turn_into_another_identity() {
+        let (a, b, d, mut ga, mut gb, mut gd) = three();
+        // b holds a second, fully valid identity and moves its leaf onto it:
+        // the certificate checks out, but the member changes.
+        let other = MlsIdentity::for_persona(&RootSecret::generate().home_persona());
+        let bundle = gb
+            .commit_builder()
+            .load_psks(b.mls.provider.storage())
+            .unwrap()
+            .build_with_new_signer(
+                b.mls.provider.rand(),
+                b.mls.provider.crypto(),
+                &b.id.signer,
+                NewSignerBundle { signer: &other.signer, credential_with_key: other.credential.clone() },
+                |_| true,
+            )
+            .unwrap()
+            .stage_commit(&b.mls.provider)
+            .unwrap();
+        let commit = bundle.into_commit().to_bytes().unwrap();
+        assert!(a.mls.process(&mut ga, &commit).is_err());
+        assert!(d.mls.process(&mut gd, &commit).is_err());
+        assert!(a.mls.member_ids(&ga).contains(&b.id.member_id));
+        assert!(!a.mls.member_ids(&ga).contains(&other.member_id));
+    }
+
+    #[test]
+    fn a_welcome_for_another_group_is_refused() {
+        let (a, x) = (client(), client());
+        let mut g = a.mls.create_group(&a.id, b"group-other").unwrap();
+        let kp = a.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0;
+        let out = a.mls.add_members(&mut g, &a.id, &[kp]).unwrap();
+        a.mls.merge_pending(&mut g).unwrap();
+        let err = x.mls.join_expecting(out.welcome.as_ref().unwrap(), b"group-1").unwrap_err();
+        assert!(err.to_string().contains("another group"), "{err}");
+    }
+
     #[test]
     fn only_changed_keys_are_saved() {
         let a = client();

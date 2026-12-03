@@ -1,0 +1,119 @@
+//! Hooks that make this client behave like a modified one, for tests that
+//! check what the honest members do about it. Nothing in the app calls
+//! them; each one only changes what this device itself sends.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+
+static STRANGER_GRACE: AtomicU64 = AtomicU64::new(v4::STRANGER_GRACE_MS);
+
+/// How long a stranger may sit in the encrypted group.
+pub(super) fn stranger_grace() -> u64 {
+    STRANGER_GRACE.load(Ordering::Relaxed)
+}
+
+/// What a test can see of a community's encrypted group on one device.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DebugGroup {
+    /// Distinct members with a leaf in the group.
+    pub members: usize,
+    pub epoch: u64,
+    /// Periods from which each known routing secret applies.
+    pub routing_from: Vec<u64>,
+    pub lamport: u64,
+}
+
+impl Core {
+    /// For tests: shorten the grace period for strangers in every Core of
+    /// this process.
+    #[doc(hidden)]
+    pub fn debug_set_stranger_grace(ms: u64) {
+        STRANGER_GRACE.store(ms, Ordering::Relaxed);
+    }
+
+    /// For tests: send any message body to the group as it is, with the
+    /// clocks given, skipping every check and local effect.
+    #[doc(hidden)]
+    pub async fn debug_send_app(&self, conv: &str, body: AppBody, ts: Option<u64>, lamport: Option<u64>) -> Result<String> {
+        self.with_conv_out(conv, |core, st, id| {
+            let St { mls, convs, .. } = &mut *st;
+            let conv = convs.get_mut(id).expect("checked");
+            let msg = AppMessage {
+                id: umbra_crypto::random_bytes(),
+                lamport: lamport.unwrap_or(conv.rec.lamport + 1),
+                ts: ts.unwrap_or_else(now_ms),
+                body,
+            };
+            let group = conv.group.as_mut().ok_or(CoreError::NotFound("group"))?;
+            let ct = mls.encrypt(group, &conv.mid, &msg.encode())?;
+            let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::MlsApp(ct));
+            let out = Out { relays: conv.relays(), env, gossip: false };
+            core.save_mls(st);
+            Ok((hx(&msg.id), vec![out]))
+        })
+        .await
+    }
+
+    /// For tests: announce the group's state at this epoch, truthfully or
+    /// not (as a member on a forked group would see it).
+    #[doc(hidden)]
+    pub async fn debug_send_beacon(&self, conv: &str, honest: bool) -> Result<()> {
+        self.with_conv_out(conv, |_, st, id| {
+            let conv = &st.convs[id];
+            let group = conv.group.as_ref().ok_or(CoreError::NotFound("group"))?;
+            let salt: [u8; 16] = umbra_crypto::random_bytes();
+            let auth = if honest { st.mls.epoch_authenticator(group) } else { umbra_crypto::random_bytes::<32>().to_vec() };
+            let tag = umbra_crypto::hash(&[b"umbra-beacon", &auth, &salt]);
+            let wire = Wire::Beacon { epoch: st.mls.epoch(group), salt, tag };
+            let env = conv.rec.current_routing().seal(period_of(now_ms()), &wire);
+            Ok(((), vec![Out { relays: conv.relays(), env, gossip: false }]))
+        })
+        .await
+    }
+
+    /// For tests: a key package for the persona this device would join
+    /// community `conv` with.
+    #[doc(hidden)]
+    pub async fn debug_key_package(&self, conv: &str) -> Result<Vec<u8>> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let persona = self.inner.root.community_persona(&id, st.profile.settings.linked_personas);
+        let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
+        let kp = st.mls.key_package(&mid)?;
+        self.save_mls(&st);
+        Ok(kp)
+    }
+
+    /// For tests: put someone in the encrypted group with no ledger
+    /// decision, as a modified client could.
+    #[doc(hidden)]
+    pub async fn debug_force_add(&self, conv: &str, key_package: Vec<u8>) -> Result<()> {
+        self.with_conv_out(conv, |core, st, id| {
+            let c = st.convs.get_mut(id).expect("checked");
+            c.rogue_add = true;
+            c.rec.intents.push(Intent::Add { key_package, display_name: "stranger".into(), invite_id: [0; 16], reply_secret: [0; 32] });
+            Ok(((), core.drive(st, id)))
+        })
+        .await
+    }
+
+    /// For tests: the encrypted group as this device sees it.
+    #[doc(hidden)]
+    pub async fn debug_group(&self, conv: &str) -> Result<DebugGroup> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let group = c.group.as_ref().ok_or(CoreError::NotFound("group"))?;
+        let mut members = st.mls.member_ids(group);
+        members.sort();
+        members.dedup();
+        Ok(DebugGroup {
+            members: members.len(),
+            epoch: st.mls.epoch(group),
+            routing_from: c.rec.routing.iter().map(|(p, _)| *p).collect(),
+            lamport: c.rec.lamport,
+        })
+    }
+}
