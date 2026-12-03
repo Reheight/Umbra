@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { app, type ServerTab } from '#lib/state.svelte.ts';
-	import { P, PERM_GROUPS, OWNER_RANK, hasPerm, hasBit, togglePerm, type Role } from '#lib/types.ts';
+	import { P, PERM_GROUPS, OWNER_RANK, RETENTION, DEFAULT_POLICY, hasPerm, hasBit, togglePerm, type Policy, type Role } from '#lib/types.ts';
 	import { copy, fmtDay, fmtFull, fmtRelative, hexColor, inkColor, shortFp } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
@@ -23,6 +23,7 @@
 		roles: ['Roles', 'shield', 'Who can do what. Higher roles manage the ones below them.', true],
 		members: ['Members', 'users', 'Everyone in this community', true],
 		emoji: ['Emoji', 'smile', 'Custom emojis, and whether members may use them elsewhere', true],
+		storage: ['Storage', 'clock', 'What every member keeps, and for how long', true],
 		invites: ['Invites', 'link', 'Links that let people in', can(P.INVITE) || can(P.MANAGE_COMMUNITY)],
 		bans: ['Bans', 'x', 'Members removed for good', can(P.BAN)],
 		log: ['Audit log', 'history', 'Every change, signed by whoever made it', can(P.VIEW_AUDIT_LOG)],
@@ -30,7 +31,7 @@
 		danger: [owner ? 'Ownership' : 'Leave', owner ? 'crown' : 'logout', owner ? 'Hand the community to someone else' : 'Leave this community', true]
 	});
 	const GROUPS: [string, ServerTab[]][] = [
-		['Community', ['overview', 'roles', 'members', 'emoji', 'invites']],
+		['Community', ['overview', 'roles', 'members', 'emoji', 'storage', 'invites']],
 		['Moderation', ['bans', 'log', 'safety']],
 		['', ['danger']]
 	];
@@ -54,6 +55,43 @@
 		} finally {
 			iconBusy = false;
 		}
+	}
+
+	// ---- storage
+	type Feature = 'attachments' | 'reactions' | 'edits' | 'pins' | 'nicknames' | 'emojis' | 'icon' | 'privateChannels';
+	const FEATURES: [Feature, string, string][] = [
+		['attachments', 'Attachments', 'Files and pictures in messages. The largest part of most communities.'],
+		['reactions', 'Reactions', 'Emoji reactions under messages.'],
+		['edits', 'Editing', 'Members change their messages after sending. Off, a message stays as it was sent.'],
+		['pins', 'Pinned messages', 'Switching this off removes the pins there are.'],
+		['nicknames', 'Nicknames', 'Per-community names. Switching this off clears them.'],
+		['emojis', 'Custom emojis', 'Every member keeps every emoji picture. Switching this off deletes them.'],
+		['icon', 'Community icon', 'Switching this off removes the icon.'],
+		['privateChannels', 'Private channels', 'Each one is a separate encrypted group that every viewer stores. Off, no new channel can be hidden from everyone.']
+	];
+	const SIZES: [number, string][] = [
+		[0, 'App limit'],
+		[1, '1 MB'],
+		[5, '5 MB'],
+		[10, '10 MB'],
+		[25, '25 MB']
+	];
+	const clonePolicy = (p?: Policy): Policy => JSON.parse(JSON.stringify(p ?? DEFAULT_POLICY));
+	let pol = $state<Policy>(clonePolicy(app.community?.policy));
+	const polDirty = $derived(!!c && JSON.stringify(pol) !== JSON.stringify(c.policy));
+	const ownRetention = $derived(c ? Object.keys(c.policy.channelRetention).length : 0);
+	async function savePolicy() {
+		if (!c) return;
+		// Per-channel retention is set from each channel's own settings.
+		const policy = { ...clonePolicy(pol), channelRetention: clonePolicy(c.policy).channelRetention };
+		if (await app.act({ type: 'setStoragePolicy', policy }, 'Storage settings saved')) pol = policy;
+	}
+	function upgrade() {
+		app.confirm(
+			'Upgrade this community?',
+			'Members on an older version of the app can no longer take part until they update. A notice is posted for them first. This cannot be undone.',
+			() => app.upgradeCommunity()
+		);
 	}
 
 	// ---- emoji
@@ -542,6 +580,79 @@
 							{:else}
 								<p class="text-sm text-faint">{c.emojis.length ? 'No emoji matches.' : 'No custom emojis yet.'}</p>
 							{/each}
+						{:else if tab === 'storage'}
+							{@const edit = can(P.MANAGE_COMMUNITY)}
+							{#if c.proto < 4}
+								<div class="rounded-xl border border-line p-4" data-testid="upgrade-card">
+									<h3 class="font-semibold">This community uses the older format</h3>
+									<p class="mt-1 text-sm text-muted">
+										In it, the record of every change is kept for good on every member's device, and nothing can be switched off or expire. Upgrading lets devices drop old records, lets the community decide what is kept, and closes several ways a member could tamper with the group while others are offline.
+									</p>
+									<p class="mt-2 text-sm text-muted">Members on an older version of the app are locked out until they update. A notice is posted in the first channel before the switch.</p>
+									{#if owner}
+										<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={upgrade} data-testid="upgrade">Upgrade community</button></div>
+									{:else}
+										<p class="mt-3 text-xs text-faint">Only the owner, {app.memberName(c.owner)}, can upgrade it.</p>
+									{/if}
+								</div>
+							{:else}
+								<label class="label" for="keep">Keep messages</label>
+								<select id="keep" class="input mb-1" bind:value={pol.retentionDays} disabled={!edit} data-testid="retention">
+									{#each RETENTION as [v, l] (v)}<option value={v}>{l}</option>{/each}
+									{#if !RETENTION.some(([v]) => v === pol.retentionDays)}<option value={pol.retentionDays}>{pol.retentionDays} days</option>{/if}
+								</select>
+								<p class="mb-5 text-xs text-faint">
+									Older messages and their files are deleted from every member's device, also for members who come back after a long time. It cannot bring back what was already deleted, and it cannot stop someone from copying a message while they can read it.
+									{#if ownRetention}{ownRetention} channel{ownRetention === 1 ? ' has' : 's have'} their own setting.{:else}Single channels can have their own setting in their channel settings.{/if}
+								</p>
+
+								<div class="eyebrow mb-2">Features</div>
+								<p class="mb-3 text-xs text-muted">Everything switched off here is refused by every member's app, so it takes no room on anyone's device.</p>
+								<div class="mb-5 divide-y divide-line rounded-xl border border-line">
+									{#each FEATURES as [key, title, text] (key)}
+										<div class="flex items-center gap-4 p-3.5">
+											<div class="flex-1 text-sm">
+												<div class="font-medium">{title}</div>
+												<p class="mt-0.5 text-xs text-muted">{text}</p>
+											</div>
+											{#if key === 'attachments' && pol.attachments}
+												<select class="input w-28 text-xs" bind:value={pol.maxAttachmentMb} disabled={!edit} aria-label="Largest attachment">
+													{#each SIZES as [v, l] (v)}<option value={v}>{l}</option>{/each}
+													{#if !SIZES.some(([v]) => v === pol.maxAttachmentMb)}<option value={pol.maxAttachmentMb}>{pol.maxAttachmentMb} MB</option>{/if}
+												</select>
+											{/if}
+											<Toggle label={title} checked={pol[key]} disabled={!edit} onchange={(v) => (pol[key] = v)} />
+										</div>
+									{/each}
+								</div>
+
+								<div class="eyebrow mb-2">History</div>
+								<div class="divide-y divide-line rounded-xl border border-line">
+									<div class="flex items-center gap-4 p-3.5">
+										<div class="flex-1 text-sm">
+											<div class="font-medium">Members fill in what they missed</div>
+											<p class="mt-0.5 text-xs text-muted">A member who was away longer than relays hold messages gets them from another member, checked against each author's signature. Off, they see a gap instead, and devices do less work.</p>
+										</div>
+										<Toggle label="Members fill in what they missed" checked={pol.backfill} disabled={!edit} onchange={(v) => (pol.backfill = v)} />
+									</div>
+									<div class="flex items-center gap-4 p-3.5">
+										<div class="flex-1 text-sm">
+											<div class="font-medium">New members read earlier messages</div>
+											<p class="mt-0.5 text-xs text-muted">Off, someone who joins sees only what is written from then on.</p>
+										</div>
+										<Toggle label="New members read earlier messages" checked={pol.historyForNewMembers} disabled={!edit || !pol.backfill} onchange={(v) => (pol.historyForNewMembers = v)} />
+									</div>
+								</div>
+								{#if edit}
+									<div class="mt-6 flex items-center justify-end gap-3">
+										{#if polDirty}<span class="text-xs text-warn">Unsaved changes</span>{/if}
+										<button class="btn" disabled={!polDirty} onclick={() => (pol = clonePolicy(c.policy))}>Reset</button>
+										<button class="btn btn-primary" disabled={!polDirty} onclick={savePolicy} data-testid="save-policy">Save</button>
+									</div>
+								{:else}
+									<p class="mt-4 text-xs text-faint">Only members who can manage the community change these.</p>
+								{/if}
+							{/if}
 						{:else if tab === 'invites'}
 							<div class="mb-4 flex items-center">
 								<p class="flex-1 text-sm text-muted">Anyone holding a link can ask to join; an online member who may invite admits them.</p>

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { P, CHANNEL_PERMS, hasPerm, hasBit, permInfo, togglePerm, type Overwrite } from '#lib/types.ts';
+	import { P, CHANNEL_PERMS, RETENTION, hasPerm, hasBit, permInfo, togglePerm, type Overwrite } from '#lib/types.ts';
 	import { inkColor } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
@@ -29,6 +29,10 @@
 	let name = $state('');
 	let topic = $state('');
 	let slowmode = $state(0);
+	/** Days; -1 follows the community. */
+	let keep = $state(-1);
+	const keepNow = $derived(ch && c ? (c.policy.channelRetention[ch.id] ?? -1) : -1);
+	const canKeep = $derived(!!c && c.proto >= 4 && hasPerm(c.myPerms, P.MANAGE_COMMUNITY));
 	let moveTo = $state<string>('');
 	$effect.pre(() => {
 		// Seed the form once.
@@ -36,6 +40,7 @@
 			name = ch.name;
 			topic = ch.topic;
 			slowmode = ch.slowmode;
+			keep = keepNow;
 			moveTo = ch.category ?? '';
 		} else if (cat && !name) name = cat.name;
 	});
@@ -56,12 +61,18 @@
 			const n = ch.kind === 'voice' ? name.trim() : name.trim().toLowerCase().replace(/\s+/g, '-');
 			if (n !== ch.name || topic !== ch.topic) await app.act({ type: 'editChannel', id: ch.id, name: n || ch.name, topic }, 'Channel saved');
 			if (slowmode !== ch.slowmode) await app.act({ type: 'setSlowmode', channel: ch.id, secs: slowmode }, 'Slowmode updated');
+			if (keep !== keepNow && c) {
+				const channelRetention = { ...c.policy.channelRetention };
+				if (keep < 0) delete channelRetention[ch.id];
+				else channelRetention[ch.id] = keep;
+				await app.act({ type: 'setStoragePolicy', policy: { ...c.policy, channelRetention } }, 'Retention updated');
+			}
 			if ((moveTo || null) !== ch.category) await app.act({ type: 'moveChannel', id: ch.id, category: moveTo || null, position: 9999, sync: true }, 'Channel moved');
 		} else if (cat && name.trim() !== cat.name) {
 			await app.act({ type: 'editCategory', id: cat.id, name: name.trim() }, 'Category renamed');
 		}
 	}
-	const dirty = $derived(ch ? name !== ch.name || topic !== ch.topic || slowmode !== ch.slowmode || (moveTo || null) !== ch.category : cat ? name !== cat.name : false);
+	const dirty = $derived(ch ? name !== ch.name || topic !== ch.topic || slowmode !== ch.slowmode || keep !== keepNow || (moveTo || null) !== ch.category : cat ? name !== cat.name : false);
 
 	// ---- permissions
 	const overwrites = $derived<Overwrite[]>(ch ? ch.overwrites : (cat?.overwrites ?? []));
@@ -182,6 +193,14 @@
 									{#each SLOW as [v, l] (v)}<option value={v}>{l}</option>{/each}
 								</select>
 								<p class="mb-4 text-xs text-faint">How long members wait between messages. Members who can manage messages or channels are exempt. Other members' clients drop messages sent faster.</p>
+							{/if}
+							{#if ch.kind !== 'voice' && c.proto >= 4}
+								<label class="label" for="csk">Keep messages</label>
+								<select id="csk" class="input mb-1" bind:value={keep} disabled={!canKeep} data-testid="channel-retention">
+									<option value={-1}>Same as the community ({RETENTION.find(([v]) => v === c.policy.retentionDays)?.[1].toLowerCase() ?? `${c.policy.retentionDays} days`})</option>
+									{#each RETENTION as [v, l] (v)}<option value={v}>{l}</option>{/each}
+								</select>
+								<p class="mb-4 text-xs text-faint">Older messages in this channel are deleted from every member's device. Needs permission to manage the community.</p>
 							{/if}
 							<label class="label" for="csc">Category</label>
 							<select id="csc" class="input" bind:value={moveTo} disabled={!canManage}>

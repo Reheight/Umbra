@@ -335,3 +335,55 @@ fn custom_emojis_need_the_permission_and_valid_images() {
     }
     assert!(matches!(c.act(None, add("onemore", png(250))), Some(Reject::Invalid(_))));
 }
+
+#[test]
+fn a_storage_policy_switches_features_off_and_clears_what_they_stored() {
+    let mut c = C::new(2);
+    let chan = c.general();
+    let m0 = c.id(0);
+    let all = Policy::default();
+    assert_eq!(c.act(None, Action::SetNickname { member: m0, nick: "Zero".into() }), None);
+    assert_eq!(c.act(None, Action::Pin { channel: chan, message: [1; 16] }), None);
+    assert_eq!(c.act(None, Action::AddEmoji { name: "party".into(), image: png(1), animated: false }), None);
+
+    // Not before the upgrade, not by a member, not with nonsense in it.
+    assert!(matches!(c.act(None, Action::SetStoragePolicy(all.clone())), Some(Reject::Invalid(_))));
+    assert_eq!(c.op(None, OpKind::Upgrade { proto: PROTO_V4 }), None);
+    assert!(matches!(c.act(Some(0), Action::SetStoragePolicy(all.clone())), Some(Reject::MissingPerm(_))));
+    let too_long = Policy { retention_days: MAX_RETENTION_DAYS + 1, ..all.clone() };
+    assert!(matches!(c.act(None, Action::SetStoragePolicy(too_long)), Some(Reject::Invalid(_))));
+
+    let lean = Policy {
+        retention_days: 30,
+        channel_retention: [(chan, 7), ([77; 16], 1)].into_iter().collect(),
+        attachments: false,
+        reactions: false,
+        pins: false,
+        nicknames: false,
+        emojis: false,
+        private_channels: false,
+        ..all.clone()
+    };
+    assert_eq!(c.act(None, Action::SetStoragePolicy(lean)), None);
+    let st = c.st();
+    assert_eq!(st.policy.retention_ms(&chan), Some(7 * DAY));
+    assert_eq!(st.policy.retention_ms(&[5; 16]), Some(30 * DAY));
+    assert_eq!(st.policy.channel_retention.len(), 1, "a channel that does not exist is not kept");
+    assert!(st.emojis.is_empty() && st.channels[&chan].pins.is_empty());
+    assert_eq!(st.members[&m0].shown_name(), "m0");
+    assert!(!st.can_attach(&m0, &chan, c.t) && !st.can_react(&m0, &chan, c.t));
+    assert!(st.can_send(&m0, &chan, c.t));
+
+    // What is switched off is refused from then on, for the owner too.
+    assert!(matches!(c.act(None, Action::Pin { channel: chan, message: [2; 16] }), Some(Reject::Invalid(_))));
+    assert!(matches!(c.act(None, Action::SetNickname { member: m0, nick: "Z".into() }), Some(Reject::Invalid(_))));
+    assert!(matches!(c.act(None, Action::AddEmoji { name: "two".into(), image: png(2), animated: false }), Some(Reject::Invalid(_))));
+    assert!(matches!(
+        c.act(None, Action::SetOverwrite { scope: Scope::Channel(chan), target: Target::Role(EVERYONE_ROLE), allow: Perms::empty(), deny: Perms::VIEW_CHANNEL }),
+        Some(Reject::Invalid(_))
+    ));
+    // And comes back when switched on again.
+    assert_eq!(c.act(None, Action::SetStoragePolicy(all)), None);
+    assert_eq!(c.act(None, Action::Pin { channel: chan, message: [2; 16] }), None);
+    assert_eq!(c.st().policy.retention_ms(&chan), None);
+}

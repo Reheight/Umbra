@@ -24,7 +24,7 @@ import { emojis } from './cemoji.svelte.ts';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
 export type View = 'chat';
-export type ServerTab = 'overview' | 'roles' | 'members' | 'emoji' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
+export type ServerTab = 'overview' | 'roles' | 'members' | 'emoji' | 'storage' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
 export type ModalKind =
 	| null
 	| 'settings'
@@ -781,6 +781,17 @@ export class App {
 		}, ok);
 		if (r) this.scheduleRefresh();
 		return r;
+	}
+
+	/** Move the open community to the current format. Owner only; cannot be undone. */
+	async upgradeCommunity() {
+		const conv = this.activeConv;
+		if (!conv) return;
+		const r = await this.try(async () => {
+			await this.call('upgrade_community', { conv });
+			return true;
+		}, 'Community upgraded');
+		if (r) this.scheduleRefresh();
 	}
 
 	async leave(conv: string) {

@@ -19,6 +19,8 @@ const BEACON_EVERY_MS: u64 = 6 * 3_600_000;
 const PULL_GAP_MS: u64 = 30_000;
 const BUNDLE_GAP_MS: u64 = 60_000;
 const ALARM_GAP_MS: u64 = 3_600_000;
+/// How often messages past their retention are looked for.
+const SWEEP_EVERY_MS: u64 = 10 * 60_000;
 /// How long someone may sit in the encrypted group without being a member
 /// in the ledger before they are removed from it.
 pub(super) const STRANGER_GRACE_MS: u64 = 120_000;
@@ -233,6 +235,7 @@ impl Core {
             let _ = self.checkpoint_now(st, id, &mut outs);
         }
         self.reconcile(st, id);
+        self.sweep_retention(st, id, now, false);
         if pull {
             outs.extend(self.pull_out(st, id));
         }
@@ -240,6 +243,55 @@ impl Core {
             outs.extend(self.beacon_out(st, id));
         }
         outs
+    }
+
+    /// Delete messages older than the community keeps, with the files
+    /// cached for them. Returns how many went.
+    pub(super) fn sweep_retention(&self, st: &mut St, id: &ConvId, now: u64, force: bool) -> usize {
+        let Some(conv) = st.convs.get_mut(id) else { return 0 };
+        if !force && now.saturating_sub(conv.last_sweep) < SWEEP_EVERY_MS {
+            return 0;
+        }
+        conv.last_sweep = now;
+        let Some(state) = conv.ledger.state() else { return 0 };
+        let store = &self.inner.store;
+        let mut gone = 0;
+        for channel in state.channels.keys() {
+            let Some(keep) = state.policy.retention_ms(channel) else { continue };
+            loop {
+                let Ok(rows) = store.messages_before(id, Some(channel), now.saturating_sub(keep), 500) else { break };
+                if rows.is_empty() {
+                    break;
+                }
+                let mut ids = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    ids.push(row.id);
+                    if let Ok(m) = postcard::from_bytes::<StoredMessage>(&row.value) {
+                        for a in &m.attachments {
+                            let _ = store.file_forget(&a.sha3, id);
+                        }
+                    }
+                }
+                if store.delete_messages(id, &ids).is_err() {
+                    break;
+                }
+                gone += ids.len();
+            }
+        }
+        if gone > 0 {
+            tracing::info!(conv = %hx(&id[..4]), gone, "messages past retention deleted");
+            let _ = store.reclaim(u32::MAX);
+            self.emit(CoreEvent::HistorySynced { conv: hx(id) });
+        }
+        gone
+    }
+
+    /// For tests: run the retention sweep now.
+    #[doc(hidden)]
+    pub async fn debug_sweep(&self, conv: &str, ahead_ms: u64) -> Result<usize> {
+        let id: ConvId = unhex(conv)?;
+        let mut st = self.inner.st.lock().await;
+        Ok(self.sweep_retention(&mut st, &id, now_ms() + ahead_ms, true))
     }
 
     /// "This is where my ledger stands."

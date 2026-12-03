@@ -253,7 +253,57 @@ export interface Community {
 	blocklists: string[];
 	/** Hashes this device loaded from the community's shared blocklists. */
 	blockedHashes: number;
+	/** 0 until the owner upgrades the community, then 4 or later. */
+	proto: number;
+	policy: Policy;
 }
+
+/** What a community keeps and which features it uses. */
+export interface Policy {
+	/** Days messages are kept; 0 = for good. */
+	retentionDays: number;
+	/** Channels with their own retention: channel id to days (0 = for good). */
+	channelRetention: Record<string, number>;
+	attachments: boolean;
+	/** MiB; 0 = the app's own limit. */
+	maxAttachmentMb: number;
+	reactions: boolean;
+	edits: boolean;
+	pins: boolean;
+	nicknames: boolean;
+	emojis: boolean;
+	icon: boolean;
+	privateChannels: boolean;
+	backfill: boolean;
+	historyForNewMembers: boolean;
+}
+
+export const DEFAULT_POLICY: Policy = {
+	retentionDays: 0,
+	channelRetention: {},
+	attachments: true,
+	maxAttachmentMb: 0,
+	reactions: true,
+	edits: true,
+	pins: true,
+	nicknames: true,
+	emojis: true,
+	icon: true,
+	privateChannels: true,
+	backfill: true,
+	historyForNewMembers: false
+};
+
+/** Retention choices offered in settings: days and label. */
+export const RETENTION: [number, string][] = [
+	[0, 'Keep for good'],
+	[1, '1 day'],
+	[7, '7 days'],
+	[30, '30 days'],
+	[90, '90 days'],
+	[180, '6 months'],
+	[365, '1 year']
+];
 
 export interface CustomEmoji {
 	id: string;
@@ -422,7 +472,8 @@ export type ActionInput =
 	| { type: 'addEmoji'; name: string; image: string; animated: boolean }
 	| { type: 'renameEmoji'; id: string; name: string }
 	| { type: 'deleteEmoji'; id: string }
-	| { type: 'setEmojiSharing'; allow: boolean };
+	| { type: 'setEmojiSharing'; allow: boolean }
+	| { type: 'setStoragePolicy'; policy: Policy };
 
 /** Permission bits (umbra-ledger `Perms`). */
 export const P = {
@@ -589,6 +640,7 @@ export function requiredPerm(a: ActionInput): number {
 		case 'setIcon':
 		case 'transferOwnership':
 		case 'setEmojiSharing':
+		case 'setStoragePolicy':
 			return P.MANAGE_COMMUNITY;
 		case 'addEmoji':
 		case 'renameEmoji':

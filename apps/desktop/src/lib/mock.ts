@@ -5,7 +5,7 @@
 
 import type { Backend } from './backend';
 import type { ActionInput, Category, Channel, ChannelKind, Community, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
-import { P, OWNER_RANK } from './types';
+import { P, OWNER_RANK, DEFAULT_POLICY, type Policy } from './types';
 import { randomHex } from './util';
 
 const WORDS =
@@ -60,6 +60,8 @@ interface Conv {
 	relays: string[];
 	blocklists: string[];
 	ops: number;
+	proto?: number;
+	policy?: Policy;
 	msgs: Map<string, Message[]>;
 	/** A direct message: friendship and whether the other person has joined. */
 	dm?: { friend: FriendState | null; joined: boolean };
@@ -206,7 +208,9 @@ function view(c: Conv, me: string): Community {
 		ledgerOps: c.ops,
 		owner: c.owner,
 		blocklists: [...c.blocklists],
-		blockedHashes: 0
+		blockedHashes: 0,
+		proto: c.proto ?? 0,
+		policy: structuredClone(c.policy ?? DEFAULT_POLICY)
 	};
 }
 
@@ -380,6 +384,7 @@ export function mockBackend(): Backend {
 			relays: settings.relays,
 			blocklists: [],
 			ops: 318,
+			proto: 4,
 			msgs: new Map()
 		};
 		const lines = [
@@ -760,6 +765,16 @@ export function mockBackend(): Backend {
 				e!.name = act.name;
 				return `Renamed an emoji to :${act.name}:|emoji`;
 			}
+			case 'setStoragePolicy': {
+				check(c, can(P.MANAGE_COMMUNITY));
+				check(c, (c.proto ?? 0) >= 4, 'invalid: upgrade the community first');
+				const pol = structuredClone(act.policy);
+				if (!pol.emojis) c.emojis = [];
+				if (!pol.icon) c.icon = null;
+				if (!pol.pins) for (const ch of c.channels) ch.pins = [];
+				c.policy = pol;
+				return `${pol.retentionDays ? `Changed what the community keeps (messages for ${pol.retentionDays} days)` : 'Changed what the community keeps'}|community`;
+			}
 			case 'setEmojiSharing':
 				check(c, can(P.MANAGE_COMMUNITY));
 				c.emojisShared = act.allow;
@@ -933,6 +948,12 @@ export function mockBackend(): Backend {
 			throw 'demo mode: joining needs the desktop app and a relay';
 		},
 		cancel_join: () => undefined,
+		upgrade_community: (a) => {
+			const c = get(a.conv);
+			if (c.owner !== me) throw 'not allowed: only the owner can upgrade the community';
+			c.proto = 4;
+			c.ops++;
+		},
 		leave: (a) => {
 			const c = get(a.conv);
 			if (!c.dm && c.owner === me && c.members.length > 1) throw 'not allowed: transfer ownership before leaving';

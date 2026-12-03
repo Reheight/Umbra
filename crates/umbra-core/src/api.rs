@@ -390,6 +390,75 @@ pub struct CommunityDto {
     /// last successful fetch gave this device.
     pub blocklists: Vec<String>,
     pub blocked_hashes: usize,
+    pub policy: PolicyDto,
+}
+
+/// What a community keeps and which features it uses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDto {
+    /// Days messages are kept; 0 = for good.
+    pub retention_days: u32,
+    /// Channels with their own retention: channel id to days.
+    pub channel_retention: std::collections::BTreeMap<String, u32>,
+    pub attachments: bool,
+    /// MiB; 0 = the app's own limit.
+    pub max_attachment_mb: u32,
+    pub reactions: bool,
+    pub edits: bool,
+    pub pins: bool,
+    pub nicknames: bool,
+    pub emojis: bool,
+    pub icon: bool,
+    pub private_channels: bool,
+    pub backfill: bool,
+    pub history_for_new_members: bool,
+}
+
+impl From<&umbra_ledger::Policy> for PolicyDto {
+    fn from(p: &umbra_ledger::Policy) -> Self {
+        Self {
+            retention_days: p.retention_days,
+            channel_retention: p.channel_retention.iter().map(|(c, d)| (hex::encode(c), *d)).collect(),
+            attachments: p.attachments,
+            max_attachment_mb: p.max_attachment_mb,
+            reactions: p.reactions,
+            edits: p.edits,
+            pins: p.pins,
+            nicknames: p.nicknames,
+            emojis: p.emojis,
+            icon: p.icon,
+            private_channels: p.private_channels,
+            backfill: p.backfill,
+            history_for_new_members: p.history_for_new_members,
+        }
+    }
+}
+
+impl PolicyDto {
+    fn to_policy(&self) -> Result<umbra_ledger::Policy, CoreError> {
+        let mut channel_retention = std::collections::BTreeMap::new();
+        for (c, d) in &self.channel_retention {
+            channel_retention.insert(unhex(c)?, *d);
+        }
+        let p = umbra_ledger::Policy {
+            retention_days: self.retention_days,
+            channel_retention,
+            attachments: self.attachments,
+            max_attachment_mb: self.max_attachment_mb,
+            reactions: self.reactions,
+            edits: self.edits,
+            pins: self.pins,
+            nicknames: self.nicknames,
+            emojis: self.emojis,
+            icon: self.icon,
+            private_channels: self.private_channels,
+            backfill: self.backfill,
+            history_for_new_members: self.history_for_new_members,
+        };
+        p.valid().map_err(|e| CoreError::BadInput(e.into()))?;
+        Ok(p)
+    }
 }
 
 /// A custom emoji of a community.
@@ -537,6 +606,7 @@ pub enum ActionInput {
     RenameEmoji { id: String, name: String },
     DeleteEmoji { id: String },
     SetEmojiSharing { allow: bool },
+    SetStoragePolicy { policy: PolicyDto },
 }
 
 fn kind_of(s: &str) -> ChannelKind {
@@ -655,6 +725,7 @@ impl ActionInput {
             ActionInput::RenameEmoji { id, name } => Action::RenameEmoji { id: unhex(&id)?, name },
             ActionInput::DeleteEmoji { id } => Action::DeleteEmoji { id: unhex(&id)? },
             ActionInput::SetEmojiSharing { allow } => Action::SetEmojiSharing { allow },
+            ActionInput::SetStoragePolicy { policy } => Action::SetStoragePolicy(policy.to_policy()?),
         })
     }
 }
@@ -678,9 +749,13 @@ pub fn action_kind(a: &Action) -> &'static str {
         Timeout { .. } => "timeout",
         DeleteMessage { .. } | RestoreMessage { .. } => "message",
         Pin { .. } | Unpin { .. } => "pin",
-        SetGovernance { .. } | SetRelays { .. } | SetBlocklists { .. } | SetRules { .. } | Rename { .. } | SetIcon { .. } => {
-            "community"
-        }
+        SetGovernance { .. }
+        | SetRelays { .. }
+        | SetBlocklists { .. }
+        | SetRules { .. }
+        | Rename { .. }
+        | SetIcon { .. }
+        | SetStoragePolicy(_) => "community",
         AddEmoji { .. } | RenameEmoji { .. } | DeleteEmoji { .. } | SetEmojiSharing { .. } => "emoji",
     }
 }
@@ -745,6 +820,10 @@ pub fn describe(
         Action::DeleteEmoji { .. } => "Deleted an emoji".into(),
         Action::SetEmojiSharing { allow: true } => "Let members use the emojis elsewhere".into(),
         Action::SetEmojiSharing { allow: false } => "Kept the emojis to this community".into(),
+        Action::SetStoragePolicy(p) if p.retention_days > 0 => {
+            format!("Changed what the community keeps (messages for {} days)", p.retention_days)
+        }
+        Action::SetStoragePolicy(_) => "Changed what the community keeps".into(),
     }
 }
 

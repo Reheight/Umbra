@@ -1469,6 +1469,14 @@ impl Core {
                 {
                     return Handled::Done;
                 }
+                // Already past what the community keeps: not stored at all.
+                if state.policy.retention_ms(&channel).is_some_and(|keep| msg.ts.saturating_add(keep) < now_ms()) {
+                    return Handled::Done;
+                }
+                let max_file = match state.policy.max_attachment_mb {
+                    0 => MAX_FILE as u64,
+                    mb => (mb as u64 * 1024 * 1024).min(MAX_FILE as u64),
+                };
                 // Slowmode: each member's messages must be spaced by the
                 // channel's interval, by their own timestamps (which cannot
                 // run more than a minute ahead of ours).
@@ -1493,7 +1501,7 @@ impl Core {
                     ts: msg.ts,
                     text: text.chars().take(8000).collect(),
                     reply_to,
-                    attachments: attachments.into_iter().filter(attachment_ok).take(10).collect(),
+                    attachments: attachments.into_iter().filter(|a| attachment_ok(a) && a.size <= max_file).take(10).collect(),
                     edited: None,
                     reactions: BTreeMap::new(),
                     retracted: false,
@@ -1510,7 +1518,7 @@ impl Core {
                     // Only a current member edits, and an older edit never
                     // replaces a newer one, whatever order they arrive in.
                     let newest = sm.edited.unwrap_or(sm.ts);
-                    if known && sm.author == sender && sm.channel == channel && !sm.retracted && msg.ts >= newest {
+                    if known && state.policy.edits && sm.author == sender && sm.channel == channel && !sm.retracted && msg.ts >= newest {
                         sm.text = text.chars().take(8000).collect();
                         sm.edited = Some(msg.ts);
                         self.put_message(id, &sm);
@@ -2585,6 +2593,7 @@ impl Core {
             owner: hx(&s.owner),
             blocklists: s.blocklists.clone(),
             blocked_hashes: self.inner.blocklists.lock().get(&id).map(|b| b.hashes.len()).unwrap_or(0),
+            policy: (&s.policy).into(),
         })
     }
 
@@ -2865,6 +2874,9 @@ impl Core {
             if sm.author != st.convs[id].my_id() {
                 return Err(CoreError::Denied("you can only edit your own messages".into()));
             }
+            if st.convs[id].ledger.state().is_some_and(|s| !s.policy.edits) {
+                return Err(CoreError::Denied("this community has editing switched off".into()));
+            }
             let text = core.filter_emojis(st, id, &text);
             let mut outs = core.emoji_out(st, id, sm.channel, &text)?;
             let out = core.send_app(st, id, AppBody::Edit { channel: sm.channel, target: mid, text: text.clone() })?;
@@ -3093,6 +3105,12 @@ impl Core {
             let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
             if !s.perms(&c.my_id()).allows(Perms::ATTACH_FILES) {
                 return Err(CoreError::Denied("you can't attach files here".into()));
+            }
+            if !s.policy.attachments {
+                return Err(CoreError::Denied("this community has attachments switched off".into()));
+            }
+            if s.policy.max_attachment_mb > 0 && data.len() as u64 > s.policy.max_attachment_mb as u64 * 1024 * 1024 {
+                return Err(CoreError::Denied(format!("this community takes files up to {} MiB", s.policy.max_attachment_mb)));
             }
             c.relays()
         };

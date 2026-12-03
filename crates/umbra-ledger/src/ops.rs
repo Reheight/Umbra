@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use umbra_crypto::sig::{HybridSignature, HybridSigningKey, HybridVerifyingKey};
 
@@ -181,6 +183,82 @@ pub enum Action {
     /// Whether members may use this community's emojis in other communities
     /// and DMs (on by default).
     SetEmojiSharing { allow: bool },
+    // ---- v4. Append only. ----
+    /// What the community keeps and which features it uses. Needs an
+    /// upgraded community.
+    SetStoragePolicy(Policy),
+}
+
+/// What a community keeps, and which features it has switched off to stay
+/// small. Every member's app enforces it: what the policy does not allow is
+/// dropped on arrival, and what is past its retention is deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// Messages older than this many days are deleted on every device.
+    /// 0 keeps them for good.
+    pub retention_days: u32,
+    /// Channels with their own retention, in days (0 = for good).
+    pub channel_retention: BTreeMap<ChannelId, u32>,
+    pub attachments: bool,
+    /// Largest attachment in MiB; 0 is the app's own limit.
+    pub max_attachment_mb: u32,
+    pub reactions: bool,
+    pub edits: bool,
+    pub pins: bool,
+    pub nicknames: bool,
+    pub emojis: bool,
+    pub icon: bool,
+    /// Channels hidden from part of the community. Each has its own
+    /// encrypted group, which costs every viewer storage.
+    pub private_channels: bool,
+    /// Members hand each other history they missed.
+    pub backfill: bool,
+    /// New members may be given messages from before they joined.
+    pub history_for_new_members: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            retention_days: 0,
+            channel_retention: BTreeMap::new(),
+            attachments: true,
+            max_attachment_mb: 0,
+            reactions: true,
+            edits: true,
+            pins: true,
+            nicknames: true,
+            emojis: true,
+            icon: true,
+            private_channels: true,
+            backfill: true,
+            history_for_new_members: false,
+        }
+    }
+}
+
+/// Longest retention that can be set, in days.
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+
+impl Policy {
+    pub fn valid(&self) -> Result<(), &'static str> {
+        if self.retention_days > MAX_RETENTION_DAYS || self.channel_retention.values().any(|d| *d > MAX_RETENTION_DAYS) {
+            return Err("retention is at most ten years");
+        }
+        if self.channel_retention.len() > 500 {
+            return Err("too many channels with their own retention");
+        }
+        if self.max_attachment_mb > 1024 {
+            return Err("that attachment size is not possible");
+        }
+        Ok(())
+    }
+
+    /// How long messages in `channel` are kept, in milliseconds.
+    pub fn retention_ms(&self, channel: &ChannelId) -> Option<u64> {
+        let days = *self.channel_retention.get(channel).unwrap_or(&self.retention_days);
+        (days > 0).then(|| days as u64 * 86_400_000)
+    }
 }
 
 /// Largest community icon, in bytes.
@@ -254,6 +332,7 @@ impl Action {
             | Rename { .. }
             | SetIcon { .. }
             | SetEmojiSharing { .. }
+            | SetStoragePolicy(_)
             | TransferOwnership { .. } => Perms::MANAGE_COMMUNITY,
             AddEmoji { .. } | RenameEmoji { .. } | DeleteEmoji { .. } => Perms::MANAGE_EMOJIS,
             SetNickname { .. } => Perms::MANAGE_NICKNAMES,

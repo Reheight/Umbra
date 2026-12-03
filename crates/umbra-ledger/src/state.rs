@@ -183,6 +183,7 @@ pub struct State {
     // `ledger.rs` will say so.
     /// 0 until the owner upgrades the community; then [`PROTO_V4`] or later.
     pub proto: u16,
+    pub policy: crate::Policy,
 }
 
 /// Entries of the moderation log a checkpoint keeps.
@@ -288,6 +289,7 @@ impl State {
             mod_log: Vec::new(),
             op_count: 1,
             proto: 0,
+            policy: crate::Policy::default(),
         })
     }
 
@@ -317,6 +319,8 @@ impl State {
         for c in self.categories.values_mut() {
             c.overwrites.retain(live);
         }
+        let channels = &self.channels;
+        self.policy.channel_retention.retain(|c, _| channels.contains_key(c));
     }
 
     /// Apply an op that the ledger has accepted onto the spine.
@@ -466,11 +470,11 @@ impl State {
     }
 
     pub fn can_react(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
-        self.channel_perms(member, channel).contains(Perms::ADD_REACTIONS) && !self.is_timed_out(member, ts)
+        self.policy.reactions && self.channel_perms(member, channel).contains(Perms::ADD_REACTIONS) && !self.is_timed_out(member, ts)
     }
 
     pub fn can_attach(&self, member: &MemberId, channel: &ChannelId, ts: u64) -> bool {
-        self.can_send(member, channel, ts) && self.channel_perms(member, channel).contains(Perms::ATTACH_FILES)
+        self.policy.attachments && self.can_send(member, channel, ts) && self.channel_perms(member, channel).contains(Perms::ATTACH_FILES)
     }
 
     /// Joining a voice channel's call.
@@ -862,6 +866,9 @@ impl State {
                 }
             }
             Action::SetOverwrite { scope, target, allow, deny } => {
+                if !self.policy.private_channels && *target == Target::Role(EVERYONE_ROLE) && deny.contains(Perms::VIEW_CHANNEL) {
+                    return Err(Reject::Invalid("private channels are switched off in this community"));
+                }
                 if !Perms::channel_scoped().contains(*allow | *deny) {
                     return Err(Reject::Invalid("that permission cannot be set per channel"));
                 }
@@ -960,6 +967,9 @@ impl State {
             }
             Action::SetNickname { member, nick } => {
                 let n = sanitize_name(nick);
+                if !n.is_empty() && !self.policy.nicknames {
+                    return Err(Reject::Invalid("nicknames are switched off in this community"));
+                }
                 self.members.get_mut(member).ok_or(Reject::NotFound)?.nick = if n.is_empty() { None } else { Some(n) };
             }
             Action::TransferOwnership { to } => {
@@ -1010,6 +1020,9 @@ impl State {
                 fx.push(Effect::MessageRestored(*channel, *message));
             }
             Action::Pin { channel, message } => {
+                if !self.policy.pins {
+                    return Err(Reject::Invalid("pins are switched off in this community"));
+                }
                 if self.deleted_messages.contains(&(*channel, *message)) {
                     return Err(Reject::NotFound);
                 }
@@ -1036,12 +1049,18 @@ impl State {
             Action::SetRules { rules } => self.rules = rules.chars().take(8000).collect(),
             Action::Rename { name } => self.name = sanitize_name(name),
             Action::SetIcon { icon } => {
+                if !icon.is_empty() && !self.policy.icon {
+                    return Err(Reject::Invalid("the community icon is switched off"));
+                }
                 if icon.len() > MAX_ICON {
                     return Err(Reject::Invalid("the icon is larger than 64 KB"));
                 }
                 self.icon = icon.clone();
             }
             Action::AddEmoji { name, image, animated } => {
+                if !self.policy.emojis {
+                    return Err(Reject::Invalid("custom emojis are switched off in this community"));
+                }
                 crate::valid_emoji_image(image, *animated).map_err(Reject::Invalid)?;
                 if !crate::valid_emoji_name(name) {
                     return Err(Reject::Invalid("an emoji name is 2 to 32 letters, digits or underscores"));
@@ -1071,6 +1090,33 @@ impl State {
                 self.emojis.remove(id).ok_or(Reject::NotFound)?;
             }
             Action::SetEmojiSharing { allow } => self.emojis_private = !allow,
+            Action::SetStoragePolicy(policy) => {
+                if self.proto < PROTO_V4 {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                policy.valid().map_err(Reject::Invalid)?;
+                let mut policy = policy.clone();
+                policy.channel_retention.retain(|c, _| self.channels.contains_key(c));
+                // Switching a feature off also drops what it stored.
+                if !policy.emojis {
+                    self.emojis.clear();
+                }
+                if !policy.icon {
+                    self.icon.clear();
+                }
+                if !policy.pins {
+                    for c in self.channels.values_mut() {
+                        c.pins.clear();
+                    }
+                }
+                if !policy.nicknames {
+                    for m in self.members.values_mut() {
+                        m.nick = None;
+                    }
+                }
+                self.policy = policy;
+                fx.push(Effect::AccessChanged);
+            }
         }
         // The log keeps what happened, not a second copy of every image.
         let logged = match action {

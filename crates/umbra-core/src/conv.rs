@@ -96,6 +96,7 @@ pub struct Conv {
     pub last_bundle: u64,
     pub last_beacon: u64,
     pub last_alarm: u64,
+    pub last_sweep: u64,
 }
 
 /// A queued change to a private channel's group.
@@ -165,6 +166,7 @@ impl Conv {
             last_bundle: 0,
             last_beacon: 0,
             last_alarm: 0,
+            last_sweep: 0,
         }
     }
 

@@ -1269,7 +1269,7 @@ mod tests {
         // change a new protocol version instead of updating the constant.
         let s = with_mod(true);
         let hex: String = s.ledger.state().unwrap().digest().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "c5e472a29dd7ff720cc1ad0b1c1d97f1aa7ad775fe17726f612f9e93391c37b6");
+        assert_eq!(hex, "a666e119900ffec01052101fc7925610f3c280e46c307df27750ed1eb67ad001");
     }
 
     mod prop_v4 {

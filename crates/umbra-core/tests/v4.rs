@@ -164,3 +164,36 @@ async fn a_member_pushed_out_without_a_decision_can_come_back() {
     says(&alice, &carol, &conv, &general, "good").await;
     assert_eq!(alice.community(&conv).await.unwrap().members.len(), 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_community_decides_what_is_kept() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, _link) = upgraded(&dir, &relay).await;
+    says(&alice, &bob, &conv, &general, "to be forgotten").await;
+    says(&bob, &alice, &conv, &general, "this too").await;
+    let mine = bob.messages(&conv, &general, None, 100).await.unwrap().into_iter().find(|m| m.text == "this too").unwrap().id;
+
+    // Only someone who manages the community sets the policy.
+    let mut policy = alice.community(&conv).await.unwrap().policy;
+    assert_eq!(policy.retention_days, 0);
+    policy.retention_days = 1;
+    policy.edits = false;
+    policy.attachments = false;
+    assert!(bob.act(&conv, ActionInput::SetStoragePolicy { policy: policy.clone() }).await.is_err());
+    alice.act(&conv, ActionInput::SetStoragePolicy { policy }).await.unwrap();
+    eventually("bob has the policy", || async { bob.community(&conv).await.unwrap().policy.retention_days == 1 }).await;
+
+    // Switched-off features are refused where they start.
+    assert!(bob.edit_message(&conv, &mine, "changed").await.is_err());
+    assert!(bob.send_file(&conv, &general, "a.txt", "text/plain", vec![1, 2, 3], "").await.is_err());
+
+    // Nothing is a day old yet; a day and a bit later everything is.
+    assert_eq!(bob.debug_sweep(&conv, 0).await.unwrap(), 0);
+    let later = 86_400_000 + 60_000;
+    assert!(bob.debug_sweep(&conv, later).await.unwrap() >= 2);
+    assert!(alice.debug_sweep(&conv, later).await.unwrap() >= 2);
+    assert!(!texts(&bob, &conv, &general).await.iter().any(|t| t == "to be forgotten" || t == "this too"));
+    assert!(!texts(&alice, &conv, &general).await.iter().any(|t| t == "to be forgotten" || t == "this too"));
+    says(&alice, &bob, &conv, &general, "a new day").await;
+}
