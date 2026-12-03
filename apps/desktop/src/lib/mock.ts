@@ -948,6 +948,7 @@ export function mockBackend(): Backend {
 			throw 'demo mode: joining needs the desktop app and a relay';
 		},
 		cancel_join: () => undefined,
+		request_history: () => false,
 		upgrade_community: (a) => {
 			const c = get(a.conv);
 			if (c.owner !== me) throw 'not allowed: only the owner can upgrade the community';

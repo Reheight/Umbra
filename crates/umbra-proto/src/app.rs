@@ -71,6 +71,96 @@ pub enum AppBody {
     /// dropped after checkpoints): a [`crate::JoinBundle`] without the tree,
     /// in chunks under `key`.
     LedgerBundle { key: [u8; 32], chunks: u32, sha3: [u8; 32] },
+    /// A Chat, Edit or Retract with the sending device's own signature, so
+    /// that members can hand the message on later and the receiver can still
+    /// tell who wrote it.
+    Proved { proof: Proof, body: Box<AppBody> },
+    /// "`to`, send me what I lack of `channel`": messages dated after
+    /// `after` and before `before`. The answer's key is sealed to `kem`.
+    HistoryPull { channel: ChannelId, to: MemberId, after: u64, before: u64, kem: umbra_crypto::kem::XWingPublicKey },
+    /// The answer: a [`HistoryData`] in chunks, under a key only `to` can open.
+    HistoryBundle { channel: ChannelId, to: MemberId, key: SealedBox, chunks: u32, sha3: [u8; 32] },
+}
+
+/// A device's signature on one of its messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proof {
+    /// The device's leaf key in the community's group.
+    pub leaf: [u8; 32],
+    /// Counts this device's messages in the channel, from 1. A missing
+    /// number is a message someone left out.
+    pub seq: u64,
+    #[serde(with = "serde_bytes")]
+    pub sig: Vec<u8>,
+}
+
+/// A [`Proof`] with what it was made over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed {
+    pub ts: u64,
+    pub lamport: u64,
+    pub digest: [u8; 32],
+    pub proof: Proof,
+}
+
+impl Signed {
+    /// The bytes the device signed for message `id` in `community`.
+    pub fn statement(community: &[u8; 32], id: &MessageId, ts: u64, lamport: u64, seq: u64, leaf: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+        umbra_crypto::hash(&[b"umbra-msg-v1", community, id, &ts.to_le_bytes(), &lamport.to_le_bytes(), &seq.to_le_bytes(), leaf, digest])
+    }
+
+    pub fn verify(&self, community: &[u8; 32], id: &MessageId) -> bool {
+        let st = Self::statement(community, id, self.ts, self.lamport, self.proof.seq, &self.proof.leaf, &self.digest);
+        umbra_crypto::mls::verify_leaf_sig(&self.proof.leaf, &st, &self.proof.sig)
+    }
+}
+
+pub fn text_digest(text: &str) -> [u8; 32] {
+    umbra_crypto::hash(&[b"umbra-text", text.as_bytes()])
+}
+
+/// What a chat message's proof covers. The text goes in by its hash, so a
+/// message that was edited since can still be shown to be the one sent.
+pub fn chat_digest(text: &[u8; 32], channel: &ChannelId, reply_to: &Option<MessageId>, attachments: &[Attachment]) -> [u8; 32] {
+    let rest = postcard::to_stdvec(&(channel, reply_to, attachments)).expect("serializable");
+    umbra_crypto::hash(&[b"umbra-chat", text, &rest])
+}
+
+/// What a proof covers, for the bodies that can carry one.
+pub fn body_digest(body: &AppBody) -> Option<[u8; 32]> {
+    match body {
+        AppBody::Chat { channel, text, reply_to, attachments } => Some(chat_digest(&text_digest(text), channel, reply_to, attachments)),
+        AppBody::Edit { .. } | AppBody::Retract { .. } => Some(umbra_crypto::hash(&[b"umbra-body", &postcard::to_stdvec(body).expect("serializable")])),
+        _ => None,
+    }
+}
+
+/// One message handed on by another member, with its author's proofs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryItem {
+    pub id: MessageId,
+    pub author: MemberId,
+    pub chat: Signed,
+    /// The text as it stands (after the last edit; empty when retracted).
+    pub text: String,
+    pub reply_to: Option<MessageId>,
+    pub attachments: Vec<Attachment>,
+    /// Hash of the text as first sent, when it was edited or retracted since.
+    pub sent_text: Option<[u8; 32]>,
+    /// The last edit: its message id and proof.
+    pub edit: Option<(MessageId, Signed)>,
+    pub retract: Option<(MessageId, Signed)>,
+}
+
+/// What a [`AppBody::HistoryBundle`] carries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryData {
+    pub items: Vec<HistoryItem>,
+    /// For every device that signed one of the items: its identity's
+    /// signature on its leaf key.
+    pub bindings: Vec<umbra_crypto::mls::LeafBinding>,
+    /// There is more in the range than fitted.
+    pub more: bool,
 }
 
 /// One custom emoji's image, for [`AppBody::Emojis`].
@@ -92,7 +182,10 @@ impl AppBody {
             | AppBody::Retract { channel, .. }
             | AppBody::React { channel, .. }
             | AppBody::Typing { channel }
+            | AppBody::HistoryPull { channel, .. }
+            | AppBody::HistoryBundle { channel, .. }
             | AppBody::Emojis { channel, .. } => Some(*channel),
+            AppBody::Proved { body, .. } => body.channel(),
             AppBody::Call(sig) => Some(sig.channel),
             AppBody::Ledger(_)
             | AppBody::LedgerSync { .. }

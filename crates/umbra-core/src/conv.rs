@@ -70,6 +70,18 @@ pub struct RetryItem {
     pub attempts: u32,
 }
 
+/// A request for earlier messages that is waiting for its answer.
+#[derive(Clone)]
+pub struct Pull {
+    pub channel: ChannelId,
+    pub after: u64,
+    pub before: u64,
+    /// Who was asked, last one last.
+    pub tried: Vec<MemberId>,
+    pub at: u64,
+    pub rounds: u8,
+}
+
 pub struct Conv {
     pub rec: ConvRecord,
     pub persona: Persona,
@@ -97,6 +109,18 @@ pub struct Conv {
     pub last_beacon: u64,
     pub last_alarm: u64,
     pub last_sweep: u64,
+    /// Device leaf keys and whose they are, as far as looked up.
+    pub leaves: HashMap<[u8; 32], MemberId>,
+    /// Answers to our requests for earlier messages are sealed to this.
+    pub history_kem: Option<umbra_crypto::kem::XWingKeypair>,
+    pub pulls: Vec<Pull>,
+    /// When each member was last sent earlier messages.
+    pub served: HashMap<MemberId, u64>,
+    /// Ask for everything after this time, at the next tick.
+    pub backfill_from: Option<u64>,
+    pub seen_checked: bool,
+    pub seen_at: u64,
+    pub tamper: bool,
 }
 
 /// A queued change to a private channel's group.
@@ -167,6 +191,14 @@ impl Conv {
             last_beacon: 0,
             last_alarm: 0,
             last_sweep: 0,
+            leaves: HashMap::new(),
+            history_kem: None,
+            pulls: Vec::new(),
+            served: HashMap::new(),
+            backfill_from: None,
+            seen_checked: false,
+            seen_at: 0,
+            tamper: false,
         }
     }
 

@@ -236,6 +236,7 @@ impl Core {
         }
         self.reconcile(st, id);
         self.sweep_retention(st, id, now, false);
+        outs.extend(self.history_tick(st, id, now));
         if pull {
             outs.extend(self.pull_out(st, id));
         }
@@ -266,6 +267,7 @@ impl Core {
                 let mut ids = Vec::with_capacity(rows.len());
                 for row in &rows {
                     ids.push(row.id);
+                    let _ = store.delete(&backfill::proof_key(id, &row.id));
                     if let Ok(m) = postcard::from_bytes::<StoredMessage>(&row.value) {
                         for a in &m.attachments {
                             let _ = store.file_forget(&a.sha3, id);
@@ -331,7 +333,7 @@ impl Core {
     }
 
     /// Show a warning, at most once an hour per community.
-    fn alarm(&self, conv: &mut Conv, text: String) {
+    pub(super) fn alarm(&self, conv: &mut Conv, text: String) {
         let now = now_ms();
         if now.saturating_sub(conv.last_alarm) > ALARM_GAP_MS {
             conv.last_alarm = now;

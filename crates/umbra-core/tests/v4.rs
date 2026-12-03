@@ -197,3 +197,87 @@ async fn a_community_decides_what_is_kept() {
     assert!(!texts(&alice, &conv, &general).await.iter().any(|t| t == "to be forgotten" || t == "this too"));
     says(&alice, &bob, &conv, &general, "a new day").await;
 }
+
+async fn join(dir: &tempfile::TempDir, name: &str, relay: &str, link: &str, conv: &str) -> Core {
+    let c = client(dir, name, relay).await;
+    c.join(link).await.unwrap();
+    eventually("joined", || async { active(&c, conv).await }).await;
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earlier_messages_come_from_other_members_and_are_checked() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
+    says(&alice, &bob, &conv, &general, "first").await;
+    says(&bob, &alice, &conv, &general, "second, before the edit").await;
+    says(&alice, &bob, &conv, &general, "a secret I take back").await;
+    let find = |c: &Core, text: &'static str| {
+        let (c, conv, general) = (c.clone(), conv.clone(), general.clone());
+        async move { c.messages(&conv, &general, None, 100).await.unwrap().into_iter().find(|m| m.text == text).unwrap().id }
+    };
+    bob.edit_message(&conv, &find(&bob, "second, before the edit").await, "second, edited").await.unwrap();
+    alice.retract_message(&conv, &find(&alice, "a secret I take back").await).await.unwrap();
+    eventually("alice has the edit", || async { texts(&alice, &conv, &general).await.contains(&"second, edited".to_string()) }).await;
+    eventually("bob has the retraction", || async { !texts(&bob, &conv, &general).await.contains(&"a secret I take back".to_string()) }).await;
+
+    // By default a new member gets nothing from before they joined, whoever
+    // they ask.
+    let carol = join(&dir, "carol", &relay, &link, &conv).await;
+    eventually("alice sees carol", || async { alice.community(&conv).await.unwrap().members.len() == 3 }).await;
+    eventually("bob sees carol", || async { bob.community(&conv).await.unwrap().members.len() == 3 }).await;
+    assert!(carol.request_history(&conv, &general).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!texts(&carol, &conv, &general).await.contains(&"first".to_string()));
+
+    // The community allows it: Carol asks again and gets the channel as it
+    // stands, edit and retraction included.
+    let mut policy = alice.community(&conv).await.unwrap().policy;
+    policy.history_for_new_members = true;
+    alice.act(&conv, ActionInput::SetStoragePolicy { policy: policy.clone() }).await.unwrap();
+    for c in [&bob, &carol] {
+        eventually("policy", || async { c.community(&conv).await.unwrap().policy.history_for_new_members }).await;
+    }
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(carol.request_history(&conv, &general).await.unwrap());
+    eventually("carol has the history", || async {
+        let t = texts(&carol, &conv, &general).await;
+        t.contains(&"first".to_string()) && t.contains(&"second, edited".to_string())
+    })
+    .await;
+    let t = texts(&carol, &conv, &general).await;
+    assert!(!t.iter().any(|x| x.contains("secret") || x.contains("before the edit")), "{t:?}");
+    let got = carol.messages(&conv, &general, None, 100).await.unwrap();
+    let second = got.iter().find(|m| m.text == "second, edited").unwrap();
+    assert_eq!(second.author, bob.community(&conv).await.unwrap().my_id, "under its real author");
+
+    // Dave asks members who alter what they hand on: nothing of it is kept.
+    alice.debug_tamper_history(&conv, true).await.unwrap();
+    bob.debug_tamper_history(&conv, true).await.unwrap();
+    carol.debug_tamper_history(&conv, true).await.unwrap();
+    let dave = join(&dir, "dave", &relay, &link, &conv).await;
+    for c in [&alice, &bob, &carol] {
+        eventually("sees dave", || async { c.community(&conv).await.unwrap().members.len() == 4 }).await;
+    }
+    eventually("dave has the policy", || async { dave.community(&conv).await.unwrap().policy.history_for_new_members }).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(dave.request_history(&conv, &general).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let t = texts(&dave, &conv, &general).await;
+    assert!(!t.iter().any(|x| x.contains("altered") || x.contains("first")), "{t:?}");
+
+    // The same members answering honestly are believed.
+    for c in [&alice, &bob, &carol] {
+        c.debug_tamper_history(&conv, false).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(dave.request_history(&conv, &general).await.unwrap());
+    eventually("dave has the history", || async { texts(&dave, &conv, &general).await.contains(&"first".to_string()) }).await;
+
+    // With the switch off nobody asks and nobody answers.
+    policy.backfill = false;
+    alice.act(&conv, ActionInput::SetStoragePolicy { policy }).await.unwrap();
+    eventually("dave has it", || async { !dave.community(&conv).await.unwrap().policy.backfill }).await;
+    assert!(!dave.request_history(&conv, &general).await.unwrap());
+}

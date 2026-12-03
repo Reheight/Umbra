@@ -129,6 +129,18 @@ impl LeafBinding {
         self.vk.id()
     }
 
+    /// Whether the member's identity key really signed this leaf key.
+    pub fn check(&self) -> Result<(), CryptoError> {
+        self.vk.verify(BINDING_CTX, &self.mls_sig_pk, &self.sig)
+    }
+
+    /// Decode without checking the signature: for leaves already in a
+    /// group, which were checked when they entered it.
+    fn peek(c: &Credential) -> Option<Self> {
+        let basic = BasicCredential::try_from(c.clone()).ok()?;
+        postcard::from_bytes(basic.identity()).ok()
+    }
+
     fn from_credential(c: &Credential) -> Result<Self, CryptoError> {
         let basic = BasicCredential::try_from(c.clone()).map_err(mls_err)?;
         let b: LeafBinding = postcard::from_bytes(basic.identity())?;
@@ -145,6 +157,16 @@ impl LeafBinding {
         }
         Ok(b)
     }
+}
+
+const LEAF_SIG_CTX: &[u8] = b"umbra leaf statement v1";
+
+/// Check a signature made with [`MlsIdentity::sign_leaf`].
+pub fn verify_leaf_sig(leaf_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let Ok(pk) = <[u8; 32]>::try_from(leaf_key) else { return false };
+    let Ok(pk) = ed25519_dalek::VerifyingKey::from_bytes(&pk) else { return false };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else { return false };
+    pk.verify_strict(&[LEAF_SIG_CTX, msg].concat(), &sig).is_ok()
 }
 
 /// A persona's MLS signing material.
@@ -190,6 +212,13 @@ impl MlsIdentity {
     /// leaf inside a group.
     pub fn leaf_key(&self) -> &[u8] {
         self.credential.signature_key.as_slice()
+    }
+
+    /// Sign with this device's leaf key, outside MLS: for statements that
+    /// must stay checkable after the group's epoch keys are gone.
+    pub fn sign_leaf(&self, msg: &[u8]) -> Vec<u8> {
+        use openmls_traits::signatures::Signer;
+        self.signer.sign(&[LEAF_SIG_CTX, msg].concat()).expect("ed25519 signing")
     }
 }
 
@@ -648,6 +677,12 @@ impl Mls {
             .members()
             .filter_map(|m| LeafBinding::from_credential(&m.credential).ok().map(|b| b.member_id()))
             .collect()
+    }
+
+    /// The binding of the leaf with this signature key, if it is in the group.
+    pub fn leaf_binding(&self, group: &MlsGroup, leaf_key: &[u8]) -> Option<LeafBinding> {
+        let m = group.members().find(|m| m.signature_key == leaf_key)?;
+        LeafBinding::peek(&m.credential).filter(|b| b.mls_sig_pk == leaf_key)
     }
 
     pub fn member_bindings(&self, group: &MlsGroup) -> Vec<LeafBinding> {

@@ -869,6 +869,35 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest `limit` messages of a channel dated after `after_ts` and
+    /// before `before_ts`, newest first.
+    pub fn messages_between(
+        &self,
+        conv: &[u8; 32],
+        channel: &[u8; 16],
+        after_ts: u64,
+        before_ts: u64,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached(
+            "SELECT id, lamport, ts, v FROM messages
+             WHERE conv=?1 AND channel=?2 AND ts > ?3 AND ts < ?4 ORDER BY ts DESC LIMIT ?5",
+        )?;
+        let cap = |t: u64| t.min(i64::MAX as u64) as i64;
+        let rows = st.query_map(params![conv.to_vec(), channel.to_vec(), cap(after_ts), cap(before_ts), limit as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, l, t, v) = row?;
+            let id: [u8; 16] = id.try_into().map_err(|_| StoreError::Corrupt)?;
+            let rk = [conv.as_slice(), id.as_slice()].concat();
+            out.push(MessageRow { id, lamport: l as u64, ts: t as u64, value: self.open_val("msg", &rk, &v)? });
+        }
+        Ok(out)
+    }
+
     pub fn get_message(&self, conv: &[u8; 32], id: &[u8; 16]) -> Result<Option<MessageRow>> {
         let row: Option<(i64, i64, Vec<u8>)> = self
             .conn

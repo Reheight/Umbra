@@ -44,6 +44,7 @@ mod chans;
 mod devices;
 mod emoji;
 mod friends;
+mod backfill;
 mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -1442,8 +1443,20 @@ impl Core {
         via: Option<ChannelId>,
         outs: &mut Vec<Out>,
     ) -> Handled {
-        let conv = st.convs.get_mut(id).expect("exists");
         let mut msg = msg;
+        // A proved message is checked and unwrapped first; the proof is
+        // kept with the message once the message itself is accepted.
+        let mut proved = None;
+        if matches!(msg.body, AppBody::Proved { .. }) {
+            match self.open_proved(st, id, &sender, msg) {
+                Some((m, p)) => {
+                    msg = m;
+                    proved = p;
+                }
+                None => return Handled::Done,
+            }
+        }
+        let conv = st.convs.get_mut(id).expect("exists");
         msg.lamport = clamp_lamport(conv.rec.lamport, msg.lamport);
         msg.ts = clamp_ts(msg.ts, now_ms());
         conv.rec.lamport = conv.rec.lamport.max(msg.lamport);
@@ -1510,6 +1523,9 @@ impl Core {
                     return Handled::Done;
                 }
                 self.put_message(id, &sm);
+                if let Some(p) = proved {
+                    self.note_proof(id, &msg.id, backfill::Slot::Chat, p);
+                }
                 let dto = self.message_dto(conv, &sm);
                 self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: dto });
             }
@@ -1519,6 +1535,9 @@ impl Core {
                     // replaces a newer one, whatever order they arrive in.
                     let newest = sm.edited.unwrap_or(sm.ts);
                     if known && state.policy.edits && sm.author == sender && sm.channel == channel && !sm.retracted && msg.ts >= newest {
+                        if let Some(p) = proved {
+                            self.note_proof(id, &msg.id, backfill::Slot::Edit { target, was: umbra_proto::text_digest(&sm.text) }, p);
+                        }
                         sm.text = text.chars().take(8000).collect();
                         sm.edited = Some(msg.ts);
                         self.put_message(id, &sm);
@@ -1531,6 +1550,9 @@ impl Core {
             AppBody::Retract { channel, target } => {
                 if let Some(mut sm) = self.get_message(id, &target) {
                     if known && sm.author == sender && sm.channel == channel {
+                        if let Some(p) = proved {
+                            self.note_proof(id, &msg.id, backfill::Slot::Retract { target, was: umbra_proto::text_digest(&sm.text) }, p);
+                        }
                         sm.retracted = true;
                         sm.text.clear();
                         sm.attachments.clear();
@@ -1590,6 +1612,18 @@ impl Core {
                     self.on_ledger_bundle(st, id, sender, key, chunks, sha3);
                 }
             }
+            AppBody::HistoryPull { channel, to, after, before, kem } => {
+                if known {
+                    self.on_history_pull(st, id, sender, channel, to, after, before, kem, outs);
+                }
+            }
+            AppBody::HistoryBundle { channel, to, key, chunks, sha3 } => {
+                if known {
+                    self.on_history_bundle(st, id, sender, channel, to, &key, chunks, sha3);
+                }
+            }
+            // Unwrapped above; a proof inside a proof is nothing.
+            AppBody::Proved { .. } => {}
             AppBody::Card(card) => {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
@@ -2067,7 +2101,8 @@ impl Core {
         }
         let private = body.channel().filter(|c| conv.ledger.state().is_some_and(|s| s.is_private(c)));
         conv.rec.lamport = (conv.rec.lamport + 1).min(LAMPORT_CAP);
-        let msg = AppMessage { id: umbra_crypto::random_bytes(), lamport: conv.rec.lamport, ts: now_ms(), body };
+        let mut msg = AppMessage { id: umbra_crypto::random_bytes(), lamport: conv.rec.lamport, ts: now_ms(), body };
+        self.prove(id, conv, &mut msg);
         if let Some(channel) = private {
             let out = self.send_chan_app(st, id, channel, &msg)?;
             return Ok((out, msg.id));
@@ -2787,10 +2822,10 @@ impl Core {
             }
             drop_key_packages(&st.mls, &self.inner.store, &format!("chan/{h}/"))?;
             drop_key_packages(&st.mls, &self.inner.store, &format!("dev/{h}"))?;
-            for k in self.inner.store.keys_with_prefix(&format!("retry/{h}/")).unwrap_or_default() {
+            for k in ["retry", "proof", "leaf", "seq"].iter().flat_map(|p| self.inner.store.keys_with_prefix(&format!("{p}/{h}/")).unwrap_or_default()) {
             let _ = self.inner.store.delete(&k);
         }
-        for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
+        for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}"), format!("seenat/{h}")] {
                 self.inner.store.delete(&k)?;
             }
             self.inner.blocklists.lock().remove(&id);

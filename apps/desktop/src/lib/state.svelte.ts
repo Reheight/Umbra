@@ -783,6 +783,16 @@ export class App {
 		return r;
 	}
 
+	/** Ask another member for the messages before the oldest one here. */
+	async askHistory() {
+		const conv = this.activeConv;
+		const channel = this.activeChannel;
+		if (!conv || !channel) return;
+		const asked = await this.try(() => this.call<boolean>('request_history', { conv, channel }));
+		if (asked) this.toast('info', 'Asked another member. What they send is checked against each author’s signature.');
+		else if (asked === false) this.toast('info', 'Nobody to ask right now. Try again when another member is online.');
+	}
+
 	/** Move the open community to the current format. Owner only; cannot be undone. */
 	async upgradeCommunity() {
 		const conv = this.activeConv;

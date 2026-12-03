@@ -144,6 +144,15 @@
 										? 'This conversation is end-to-end encrypted. Verify fingerprints out of band to rule out impersonation.'
 										: `This is the start of #${ch.name}. Messages are end-to-end encrypted; relays only ever see padded ciphertext.`}
 								</p>
+								{#if !isDm && app.community && app.community.proto >= 4 && app.community.policy.backfill}
+									<button class="btn mt-3 text-xs" onclick={() => app.askHistory()} data-testid="ask-history">
+										<Icon name="history" size={14} /> Ask members for earlier messages
+									</button>
+									<p class="mt-1.5 text-xs text-faint">
+										This device may not have everything.
+										{app.community.policy.historyForNewMembers ? '' : 'Messages from before you joined are not handed out here.'}
+									</p>
+								{/if}
 							</div>
 						{/snippet}
 					</MessageList>

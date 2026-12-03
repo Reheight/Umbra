@@ -187,6 +187,11 @@ async fn upgrade_community(s: State<'_, AppState>, conv: String) -> R<()> {
 }
 
 #[tauri::command]
+async fn request_history(s: State<'_, AppState>, conv: String, channel: String) -> R<bool> {
+    core(&s).await?.request_history(&conv, &channel).await.map_err(e)
+}
+
+#[tauri::command]
 async fn revoke_invite(s: State<'_, AppState>, conv: String, invite: String) -> R<()> {
     core(&s).await?.revoke_invite(&conv, &invite).await.map_err(e)
 }
@@ -435,6 +440,7 @@ pub fn run() {
             create_community,
             create_invite,
             upgrade_community,
+            request_history,
             revoke_invite,
             join,
             cancel_join,
