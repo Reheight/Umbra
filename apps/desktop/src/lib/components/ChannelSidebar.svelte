@@ -6,7 +6,7 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import { menu as ctx, contextmenu } from '#lib/menu.svelte.ts';
-	import { categoryMenu, channelMenu, communityMenu, dmMenu } from '#lib/menus.ts';
+	import { categoryMenu, channelMenu, communityMenu, dmMenu, memberMenu } from '#lib/menus.ts';
 
 	const collapsed = $derived(app.collapsed);
 
@@ -94,19 +94,28 @@
 </script>
 
 <aside class="flex w-60 shrink-0 flex-col">
-	{#if isDm || !c}
+	{#if isDm || !c || app.friendsOpen}
 		<header class="flex h-[3.75rem] items-center px-2">
 			<button class="flex h-8 flex-1 items-center gap-2 rounded-lg bg-bg-3 px-2.5 text-left text-sm text-muted hover:bg-bg-4" onclick={() => (app.modal = 'dm')}>
 				<Icon name="message" size={15} /> Start a conversation
 			</button>
 		</header>
 		<div class="flex-1 overflow-y-auto px-2 py-3">
-			{#if app.list.dmRequests.length}
+			<button
+				class="mb-2 flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left font-medium {app.friendsOpen ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
+				onclick={() => app.openFriends()}
+				data-testid="friends-button"
+			>
+				<Icon name="users" size={20} />
+				<span class="flex-1">Friends</span>
+				{#if app.friendPending}<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.65rem] font-bold text-white">{app.friendPending}</span>{/if}
+			</button>
+			{#if app.list.dmRequests.some((r) => !r.friend)}
 				<div class="eyebrow px-2 pb-1">Message requests</div>
-				{#each app.list.dmRequests as r (r.id)}
+				{#each app.list.dmRequests.filter((r) => !r.friend) as r (r.id)}
 					<div class="mb-2 rounded-xl border border-line bg-bg-1 p-2.5 text-sm">
 						<div class="font-semibold">{r.fromName}</div>
-						<div class="font-mono text-[0.7rem] text-faint">{shortFp(r.fingerprint)}</div>
+						<div class="font-mono text-[0.7rem] text-faint">{shortFp(r.fingerprint)}{r.via ? ` · via ${r.via}` : ''}</div>
 						{#if r.greeting}<p class="mt-1 text-muted">“{r.greeting}”</p>{/if}
 						<div class="mt-2 flex gap-1.5">
 							<button class="btn btn-primary flex-1 py-1 text-xs" onclick={() => acceptDm(r.id)}>Accept</button>
@@ -121,6 +130,7 @@
 				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)} use:contextmenu={() => dmMenu(d)}>
 					<Avatar id={d.id} name={d.name} size={32} />
 					<span class="flex-1 truncate">{d.name}</span>
+					{#if d.friend === 'friends'}<Icon name="usercheck" size={13} class="shrink-0 text-faint" />{/if}
 					{#if d.muted}<Icon name="belloff" size={13} class="shrink-0 text-faint" />{/if}
 					{#if app.unreadFor(d.id)}<span class="size-2 rounded-full bg-danger"></span>{/if}
 				</button>
@@ -237,7 +247,7 @@
 							<div class="mb-1 ml-7 flex flex-col gap-0.5">
 								{#each inCall as p (p.id)}
 									{@const peer = call.peers.find((x) => x.id === p.id)}
-									<div class="flex items-center gap-2 py-0.5 text-sm text-muted">
+									<div class="flex items-center gap-2 rounded py-0.5 text-sm text-muted hover:bg-bg-3/60" role="listitem" use:contextmenu={() => memberMenu(p.id)}>
 										<Avatar id={p.id} name={p.name} size={22} ring={peer?.speaking || (p.id === c.myId && call.speaking)} />
 										<span class="truncate">{p.name}</span>
 										{#if peer?.muted || (p.id === c.myId && call.muted)}<Icon name="micoff" size={13} class="text-danger" />{/if}

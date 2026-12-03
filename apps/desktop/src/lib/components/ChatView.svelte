@@ -8,7 +8,7 @@
 	import Avatar from './Avatar.svelte';
 	import { P, hasPerm } from '#lib/types.ts';
 	import { contextmenu } from '#lib/menu.svelte.ts';
-	import { channelMenu } from '#lib/menus.ts';
+	import { channelMenu, dmMenu } from '#lib/menus.ts';
 
 	let query = $state('');
 	let timer: ReturnType<typeof setTimeout>;
@@ -43,7 +43,8 @@
 	<header class="bar">
 		{#if isDm}
 			<Avatar id={app.activeConv ?? ''} name={app.conv?.name ?? ''} size={24} />
-			<h2 class="font-semibold tracking-tight">{app.conv?.name}</h2>
+			<h2 class="font-semibold tracking-tight" use:contextmenu={() => (app.conv ? dmMenu(app.conv) : [])}>{app.conv?.name}</h2>
+			{#if app.conv?.friend === 'friends'}<span class="chip text-secure"><Icon name="usercheck" size={13} /> Friend</span>{/if}
 		{:else if ch}
 			<Icon name={ch.kind === 'announcement' ? 'megaphone' : 'hash'} size={20} class="text-faint" />
 			<h2 class="font-semibold tracking-tight" use:contextmenu={() => channelMenu(ch)}>{ch.name}</h2>
@@ -58,6 +59,12 @@
 		</span>
 		{#if isDm && app.conv}
 			{@const c = app.conv}
+			{#if c.status === 'active' && c.friend !== 'friends'}
+				<button class="btn py-1 text-xs" onclick={() => app.setFriend(c.id, c.friend !== 'outgoing')} data-testid="dm-friend">
+					<Icon name={c.friend === 'outgoing' ? 'userminus' : 'userplus'} size={14} />
+					{c.friend === 'incoming' ? 'Accept friend request' : c.friend === 'outgoing' ? 'Cancel friend request' : 'Add friend'}
+				</button>
+			{/if}
 			<button class="icon-btn" title={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-label={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-pressed={c.muted} onclick={() => app.setMuted(c.id, !c.muted)} data-testid="dm-mute">
 				<Icon name={c.muted ? 'belloff' : 'bell'} size={19} class={c.muted ? 'text-warn' : ''} />
 			</button>
@@ -141,6 +148,12 @@
 						{/snippet}
 					</MessageList>
 				{/key}
+				{#if isDm && app.conv && app.conv.memberCount < 2}
+					<div class="mx-4 mb-1 flex items-center gap-2 rounded-lg bg-warn/10 px-3 py-2 text-xs text-warn" data-testid="dm-waiting">
+						<Icon name="clock" size={14} />
+						Waiting for {app.conv.name} to accept. They won’t see messages sent before they join.
+					</div>
+				{/if}
 				<Composer />
 			{:else}
 				{#if !app.community}

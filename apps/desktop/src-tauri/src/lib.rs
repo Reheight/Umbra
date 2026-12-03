@@ -286,6 +286,21 @@ async fn start_dm(s: State<'_, AppState>, card: String, greeting: String) -> R<S
 }
 
 #[tauri::command]
+async fn message_member(s: State<'_, AppState>, conv: String, member: String, friend: bool, greeting: String) -> R<String> {
+    core(&s).await?.message_member(&conv, &member, friend, &greeting).await.map_err(e)
+}
+
+#[tauri::command]
+async fn set_friend(s: State<'_, AppState>, conv: String, on: bool) -> R<()> {
+    core(&s).await?.set_friend(&conv, on).await.map_err(e)
+}
+
+#[tauri::command]
+async fn add_friend(s: State<'_, AppState>, card: String) -> R<String> {
+    core(&s).await?.add_friend(&card).await.map_err(e)
+}
+
+#[tauri::command]
 async fn accept_dm(s: State<'_, AppState>, request: String) -> R<String> {
     core(&s).await?.accept_dm(&request).await.map_err(e)
 }
@@ -407,6 +422,9 @@ pub fn run() {
             set_nickname,
             start_dm,
             accept_dm,
+            message_member,
+            set_friend,
+            add_friend,
             decline_dm,
             call_key,
             call_signal,

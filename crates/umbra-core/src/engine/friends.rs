@@ -1,0 +1,508 @@
+//! Friends, and messaging someone you share a community with.
+//!
+//! **Reaching a community member.** Every member posts the contact card of
+//! their persona in that community ([`AppBody::Card`]) once after joining,
+//! and again when someone asks ([`AppBody::CardRequest`]). To message or
+//! befriend a member, a client founds a new DM and sends its invite through
+//! the community group sealed to that member's card ([`AppBody::Direct`]).
+//! Other members see who sent a sealed message to whom, not what it says. The invite carries the sender's home card,
+//! as a DM started from a pasted card does, so the recipient learns which
+//! home identity is behind the community member. That is what accepting
+//! means; the UI says so.
+//!
+//! **Friendship lives in the DM.** Each side says whether it wants to be
+//! friends with an [`AppBody::Friend`] message in their 1:1 DM; both saying
+//! yes makes them friends. A friend request is a DM invite marked as one,
+//! and accepting it says yes. The state is kept per DM and re-sent once the
+//! other person is in the group, since MLS gives newcomers no history.
+
+use super::*;
+
+/// How often to ask for a card that has not arrived.
+const CARD_ASK_EVERY_MS: u64 = 5 * 60_000;
+/// Answer card requests at most this often.
+const CARD_REPOST_MIN_MS: u64 = 60_000;
+/// Give up on delivering a request whose recipient never posts a card.
+const DIRECT_GIVE_UP_MS: u64 = 7 * 86_400_000;
+
+const DIRECT_AAD: &[u8] = b"umbra-direct";
+const FRIEND_INVITE_AAD: &[u8] = b"umbra-friend-invite";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct FriendRec {
+    /// This side wants to be friends.
+    pub me: bool,
+    /// The other side said it wants to be friends.
+    pub them: bool,
+    /// `me` has reached the other person.
+    pub sent: bool,
+    /// Who the request went to, shown until they join the DM.
+    pub name: String,
+}
+
+/// Extra facts about a DM request, kept beside it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ReqExtra {
+    pub friend: bool,
+    /// The community it came through, if any.
+    pub via: String,
+}
+
+/// A DM or friend request waiting for the recipient's card.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PendingDirect {
+    pub dm: ConvId,
+    pub community: ConvId,
+    pub to: MemberId,
+    pub friend: bool,
+    pub payload: DmInvitePayload,
+    pub created: u64,
+    pub asked: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Friends {
+    pub recs: HashMap<ConvId, FriendRec>,
+    pub extra: HashMap<[u8; 16], ReqExtra>,
+    pub waiting: HashMap<ConvId, PendingDirect>,
+    /// When this device last posted its card in each community.
+    pub posted: HashMap<ConvId, u64>,
+}
+
+impl Friends {
+    pub fn load(store: &Store) -> Result<Self> {
+        let mut f = Friends::default();
+        for k in store.keys_with_prefix("friend/")? {
+            if let (Some(rec), Ok(id)) = (store.get::<FriendRec>(&k)?, unhex::<32>(&k["friend/".len()..])) {
+                f.recs.insert(id, rec);
+            }
+        }
+        for k in store.keys_with_prefix("dmreqx/")? {
+            if let (Some(x), Ok(id)) = (store.get::<ReqExtra>(&k)?, unhex::<16>(&k["dmreqx/".len()..])) {
+                f.extra.insert(id, x);
+            }
+        }
+        for k in store.keys_with_prefix("direct/")? {
+            if let Some(p) = store.get::<PendingDirect>(&k)? {
+                f.waiting.insert(p.dm, p);
+            }
+        }
+        for k in store.keys_with_prefix("cardsent/")? {
+            if let (Some(t), Ok(id)) = (store.get::<u64>(&k)?, unhex::<32>(&k["cardsent/".len()..])) {
+                f.posted.insert(id, t);
+            }
+        }
+        Ok(f)
+    }
+}
+
+fn card_key(conv: &ConvId, member: &MemberId) -> String {
+    format!("card/{}/{}", hx(conv), hx(member))
+}
+
+impl Core {
+    fn save_friend(&self, id: &ConvId, rec: &FriendRec) {
+        let _ = self.inner.store.put(&format!("friend/{}", hx(id)), rec);
+    }
+
+    /// "friends", "outgoing" or "incoming" for a DM, if any of that applies.
+    pub(super) fn friend_status(&self, conv: &ConvId) -> Option<&'static str> {
+        let f = self.inner.friends.lock();
+        let r = f.recs.get(conv)?;
+        match (r.me, r.them) {
+            (true, true) => Some("friends"),
+            (true, false) => Some("outgoing"),
+            (false, true) => Some("incoming"),
+            _ => None,
+        }
+    }
+
+    /// Name to show for a DM nobody else has joined yet.
+    pub(super) fn friend_name(&self, conv: &ConvId) -> Option<String> {
+        self.inner.friends.lock().recs.get(conv).map(|r| r.name.clone()).filter(|n| !n.is_empty())
+    }
+
+    pub(super) fn request_extra(&self, id: &[u8; 16]) -> Option<ReqExtra> {
+        self.inner.friends.lock().extra.get(id).cloned()
+    }
+
+    /// Record a DM request (from a pasted card or a community) and tell the UI.
+    pub(super) fn add_dm_request(&self, st: &mut St, payload: DmInvitePayload, friend: bool, via: String) -> Result<()> {
+        if payload.from.body.vk.id() == self.inner.home.id() || st.convs.contains_key(&payload.invite.community) {
+            return Ok(());
+        }
+        // The same invite arriving twice (two of our devices, a resend) is one request.
+        if st.dm_requests.values().any(|r| r.payload.invite.community == payload.invite.community) {
+            return Ok(());
+        }
+        let id: [u8; 16] = umbra_crypto::random_bytes();
+        let req = DmRequest { id, payload, received: now_ms() };
+        let extra = ReqExtra { friend, via };
+        self.inner.store.put(&format!("dmreqx/{}", hx(&id)), &extra)?;
+        self.inner.store.put(&format!("dmreq/{}", hx(&id)), &req)?;
+        self.inner.friends.lock().extra.insert(id, extra);
+        self.emit(CoreEvent::DmRequest(self.dm_dto(&req)));
+        st.dm_requests.insert(id, req);
+        Ok(())
+    }
+
+    pub(super) fn dm_dto(&self, r: &DmRequest) -> DmRequestDto {
+        let x = self.request_extra(&r.id);
+        DmRequestDto {
+            id: hx(&r.id),
+            from_name: r.payload.from.body.display_name.clone(),
+            fingerprint: r.payload.from.body.vk.fingerprint(),
+            greeting: r.payload.greeting.clone(),
+            received: r.received,
+            friend: x.as_ref().is_some_and(|x| x.friend),
+            via: x.map(|x| x.via).filter(|v| !v.is_empty()),
+        }
+    }
+
+    /// A [`Wire::FriendInvite`] in our inbox.
+    pub(super) fn on_friend_invite(&self, st: &mut St, sealed: &umbra_crypto::kem::SealedBox) -> Result<()> {
+        let plain = self.inner.home.kem.open(FRIEND_INVITE_AAD, sealed)?;
+        let body: DirectBody = postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        let (payload, friend) = match body {
+            DirectBody::Dm(p) => (p, false),
+            DirectBody::Friend(p) => (p, true),
+        };
+        payload.from.verify()?;
+        self.add_dm_request(st, payload, friend, String::new())
+    }
+
+    // ---- inside a community -------------------------------------------------
+
+    pub(super) fn on_card(&self, id: &ConvId, sender: MemberId, card: ContactCard) {
+        if card.body.vk.id() != sender || card.verify().is_err() {
+            return;
+        }
+        let _ = self.inner.store.put(&card_key(id, &sender), &card);
+    }
+
+    pub(super) fn on_card_request(&self, id: &ConvId) {
+        let mut f = self.inner.friends.lock();
+        let last = f.posted.get(id).copied().unwrap_or(0);
+        if now_ms().saturating_sub(last) >= CARD_REPOST_MIN_MS {
+            // The next tick posts it.
+            f.posted.remove(id);
+            let _ = self.inner.store.delete(&format!("cardsent/{}", hx(id)));
+        }
+    }
+
+    /// An [`AppBody::Direct`] addressed to us.
+    pub(super) fn on_direct(&self, st: &mut St, id: &ConvId, sealed: &umbra_crypto::kem::SealedBox) -> Result<()> {
+        let conv = st.convs.get(id).ok_or(CoreError::NotFound("conversation"))?;
+        let persona = self.inner.root.community_persona(id, conv.rec.linked);
+        let via = conv.name();
+        let mut aad = DIRECT_AAD.to_vec();
+        aad.extend_from_slice(id);
+        let plain = persona.kem.open(&aad, sealed)?;
+        let body: DirectBody = postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        let (payload, friend) = match body {
+            DirectBody::Dm(p) => (p, false),
+            DirectBody::Friend(p) => (p, true),
+        };
+        payload.from.verify()?;
+        self.add_dm_request(st, payload, friend, via)
+    }
+
+    /// In a DM: someone (possibly our own other device) said whether they want
+    /// to be friends.
+    pub(super) fn on_friend(&self, id: &ConvId, from_me: bool, on: bool) {
+        let mut f = self.inner.friends.lock();
+        let rec = f.recs.entry(*id).or_default();
+        if from_me {
+            if rec.me == on && rec.sent {
+                return;
+            }
+            rec.me = on;
+            rec.sent = true;
+        } else {
+            if rec.them == on {
+                return;
+            }
+            rec.them = on;
+        }
+        let rec = rec.clone();
+        drop(f);
+        self.save_friend(id, &rec);
+        self.emit(CoreEvent::ConvListChanged);
+    }
+
+    /// Post our card where it is missing, deliver requests whose card has
+    /// arrived, and tell DM partners whether we want to be friends.
+    pub(super) fn friends_tick(&self, st: &mut St, now: u64) -> Vec<Out> {
+        let mut outs = Vec::new();
+        let ids: Vec<ConvId> = st.convs.keys().copied().collect();
+        let mut post = Vec::new();
+        let mut tell = Vec::new();
+        {
+            let f = self.inner.friends.lock();
+            for id in &ids {
+                let c = &st.convs[id];
+                let Some(s) = c.ledger.state() else { continue };
+                if c.rec.status != ConvStatus::Active || c.group.is_none() || !s.members.contains_key(&c.my_id()) {
+                    continue;
+                }
+                if !s.is_dm && !f.posted.contains_key(id) {
+                    post.push(*id);
+                }
+                if s.is_dm
+                    && let Some(r) = f.recs.get(id)
+                    && !r.sent
+                    && s.members.len() > 1
+                {
+                    tell.push((*id, r.me));
+                }
+            }
+        }
+        for id in post {
+            let (linked, name) = (st.convs[&id].rec.linked, st.profile.display_name.clone());
+            let card = self.inner.root.community_persona(&id, linked).card(&name, Vec::new());
+            match self.send_app(st, &id, AppBody::Card(Box::new(card))) {
+                Ok(o) => {
+                    outs.push(o);
+                    self.inner.friends.lock().posted.insert(id, now);
+                    let _ = self.inner.store.put(&format!("cardsent/{}", hx(&id)), &now);
+                }
+                Err(e) => tracing::debug!(error = %e, "post card"),
+            }
+        }
+        for (id, on) in tell {
+            if let Ok(o) = self.send_app(st, &id, AppBody::Friend { on }) {
+                outs.push(o);
+                let mut f = self.inner.friends.lock();
+                if let Some(r) = f.recs.get_mut(&id) {
+                    r.sent = true;
+                    let r = r.clone();
+                    drop(f);
+                    self.save_friend(&id, &r);
+                }
+            }
+        }
+        let waiting: Vec<PendingDirect> = self.inner.friends.lock().waiting.values().cloned().collect();
+        for mut p in waiting {
+            let community_gone = st.convs.get(&p.community).is_none_or(|c| c.rec.status != ConvStatus::Active);
+            if community_gone || !st.convs.contains_key(&p.dm) || now.saturating_sub(p.created) > DIRECT_GIVE_UP_MS {
+                self.drop_waiting(&p.dm);
+                continue;
+            }
+            if let Ok(Some(card)) = self.inner.store.get::<ContactCard>(&card_key(&p.community, &p.to)) {
+                match self.send_direct(st, &p, &card) {
+                    Ok(o) => {
+                        outs.push(o);
+                        self.drop_waiting(&p.dm);
+                    }
+                    Err(e) => tracing::debug!(error = %e, "deliver direct"),
+                }
+            } else if now.saturating_sub(p.asked) > CARD_ASK_EVERY_MS
+                && let Ok(o) = self.send_app(st, &p.community, AppBody::CardRequest { to: p.to })
+            {
+                outs.push(o);
+                p.asked = now;
+                let _ = self.inner.store.put(&format!("direct/{}", hx(&p.dm)), &p);
+                self.inner.friends.lock().waiting.insert(p.dm, p);
+            }
+        }
+        outs
+    }
+
+    fn drop_waiting(&self, dm: &ConvId) {
+        self.inner.friends.lock().waiting.remove(dm);
+        let _ = self.inner.store.delete(&format!("direct/{}", hx(dm)));
+    }
+
+    fn send_direct(&self, st: &mut St, p: &PendingDirect, card: &ContactCard) -> Result<Out> {
+        let body = if p.friend { DirectBody::Friend(p.payload.clone()) } else { DirectBody::Dm(p.payload.clone()) };
+        let mut aad = DIRECT_AAD.to_vec();
+        aad.extend_from_slice(&p.community);
+        let sealed = card.body.kem.seal(&aad, &postcard::to_stdvec(&body).expect("ser"))?;
+        self.send_app(st, &p.community, AppBody::Direct { to: p.to, sealed })
+    }
+
+    /// Forget friend state and undelivered requests for a conversation we left.
+    pub(super) fn forget_friend(&self, id: &ConvId) {
+        let mut f = self.inner.friends.lock();
+        f.recs.remove(id);
+        f.posted.remove(id);
+        drop(f);
+        self.drop_waiting(id);
+        let _ = self.inner.store.delete(&format!("friend/{}", hx(id)));
+        let _ = self.inner.store.delete(&format!("cardsent/{}", hx(id)));
+        if let Ok(keys) = self.inner.store.keys_with_prefix(&format!("card/{}/", hx(id))) {
+            for k in keys {
+                let _ = self.inner.store.delete(&k);
+            }
+        }
+    }
+
+    pub(super) fn forget_request(&self, id: &[u8; 16]) {
+        self.inner.friends.lock().extra.remove(id);
+        let _ = self.inner.store.delete(&format!("dmreqx/{}", hx(id)));
+    }
+
+    /// Accepting a friend request says yes on our side.
+    pub(super) fn accepted_request(&self, id: &[u8; 16], dm: &ConvId, name: &str) {
+        let friend = self.request_extra(id).is_some_and(|x| x.friend);
+        self.forget_request(id);
+        if friend {
+            let rec = FriendRec { me: true, them: false, sent: false, name: name.to_owned() };
+            self.save_friend(dm, &rec);
+            self.inner.friends.lock().recs.insert(*dm, rec);
+        }
+    }
+
+    // ---- public API ---------------------------------------------------------
+
+    /// Message or befriend a member of a community. Returns the DM, which the
+    /// member joins when they accept. If you already have a DM with them
+    /// (which happens when your personas are linked), that one is used.
+    pub async fn message_member(&self, conv: &str, member: &str, friend: bool, greeting: &str) -> Result<String> {
+        let cid: ConvId = unhex(conv)?;
+        let to: MemberId = unhex(member)?;
+        let name = {
+            let st = self.inner.st.lock().await;
+            let c = st.convs.get(&cid).ok_or(CoreError::NotFound("community"))?;
+            let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+            if s.is_dm || c.rec.status != ConvStatus::Active {
+                return Err(CoreError::BadInput("not a community".into()));
+            }
+            if to == c.my_id() {
+                return Err(CoreError::BadInput("that's you".into()));
+            }
+            let m = s.members.get(&to).ok_or(CoreError::NotFound("member"))?;
+            let existing = st.convs.values().find(|d| {
+                d.rec.is_dm && d.rec.status == ConvStatus::Active && d.ledger.state().is_some_and(|ds| ds.members.contains_key(&to))
+            });
+            if let Some(d) = existing {
+                let dm = d.rec.id;
+                drop(st);
+                if friend {
+                    self.set_friend(&hx(&dm), true).await?;
+                }
+                return Ok(hx(&dm));
+            }
+            m.display_name.clone()
+        };
+        let dm = self.found("Direct message", GovModel::FounderLed, true).await?;
+        let link = self.create_invite(&hx(&dm), 1, 24 * 30).await?;
+        let invite = Invite::decode(&link)?;
+        let mut st = self.inner.st.lock().await;
+        let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+        let payload = DmInvitePayload { from: me, invite, greeting: greeting.trim().chars().take(500).collect() };
+        let rec = FriendRec { me: friend, them: false, sent: !friend, name: name.clone() };
+        self.save_friend(&dm, &rec);
+        self.inner.friends.lock().recs.insert(dm, rec);
+        let p = PendingDirect { dm, community: cid, to, friend, payload, created: now_ms(), asked: 0 };
+        let mut outs = Vec::new();
+        match self.inner.store.get::<ContactCard>(&card_key(&cid, &to))? {
+            Some(card) => outs.push(self.send_direct(&mut st, &p, &card)?),
+            None => {
+                // Ask for their card; the tick delivers once it arrives.
+                outs.push(self.send_app(&mut st, &cid, AppBody::CardRequest { to })?);
+                let p = PendingDirect { asked: now_ms(), ..p };
+                self.inner.store.put(&format!("direct/{}", hx(&dm)), &p)?;
+                self.inner.friends.lock().waiting.insert(dm, p);
+            }
+        }
+        drop(st);
+        self.flush(outs).await;
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(hx(&dm))
+    }
+
+    /// Say whether you want to be friends with the other person in a DM.
+    pub async fn set_friend(&self, conv: &str, on: bool) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let outs = {
+            let mut st = self.inner.st.lock().await;
+            let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+            if !c.rec.is_dm {
+                return Err(CoreError::BadInput("friends are made in direct messages".into()));
+            }
+            let present = c.ledger.state().is_some_and(|s| s.members.len() > 1);
+            let name = self.friend_name(&id).unwrap_or_else(|| c.name());
+            let rec = {
+                let mut f = self.inner.friends.lock();
+                let r = f.recs.entry(id).or_default();
+                r.me = on;
+                r.sent = false;
+                if r.name.is_empty() {
+                    r.name = name;
+                }
+                r.clone()
+            };
+            self.save_friend(&id, &rec);
+            let mut outs = Vec::new();
+            if present && let Ok(o) = self.send_app(&mut st, &id, AppBody::Friend { on }) {
+                outs.push(o);
+                let mut f = self.inner.friends.lock();
+                if let Some(r) = f.recs.get_mut(&id) {
+                    r.sent = true;
+                    let r = r.clone();
+                    drop(f);
+                    self.save_friend(&id, &r);
+                }
+            }
+            outs
+        };
+        self.flush(outs).await;
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(())
+    }
+
+    /// Send a friend request to someone's contact card.
+    pub async fn add_friend(&self, card: &str) -> Result<String> {
+        let card = ContactCard::decode(card)?;
+        card.verify()?;
+        if card.body.vk.id() == self.inner.home.id() {
+            return Err(CoreError::BadInput("that's your own card".into()));
+        }
+        // Already talking to them: say yes in that DM.
+        let existing = {
+            let st = self.inner.st.lock().await;
+            st.convs
+                .values()
+                .find(|d| {
+                    d.rec.is_dm
+                        && d.rec.status == ConvStatus::Active
+                        && d.ledger.state().is_some_and(|s| s.members.contains_key(&card.body.vk.id()))
+                })
+                .map(|d| d.rec.id)
+        };
+        if let Some(dm) = existing {
+            self.set_friend(&hx(&dm), true).await?;
+            return Ok(hx(&dm));
+        }
+        let dm = self.found("Direct message", GovModel::FounderLed, true).await?;
+        let link = self.create_invite(&hx(&dm), 1, 24 * 30).await?;
+        let invite = Invite::decode(&link)?;
+        let (env, relays) = {
+            let st = self.inner.st.lock().await;
+            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let body = DirectBody::Friend(DmInvitePayload { from: me, invite, greeting: String::new() });
+            let sealed = card.body.kem.seal(FRIEND_INVITE_AAD, &postcard::to_stdvec(&body).expect("ser"))?;
+            let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
+            let mut relays = card.body.relays.clone();
+            for r in &st.profile.settings.relays {
+                if !relays.contains(r) {
+                    relays.push(r.clone());
+                }
+            }
+            (inbox.seal(period_of(now_ms()), &Wire::FriendInvite(sealed)), relays)
+        };
+        let rec = FriendRec { me: true, them: false, sent: false, name: card.body.display_name.clone() };
+        self.save_friend(&dm, &rec);
+        self.inner.friends.lock().recs.insert(dm, rec);
+        let ok = match self.net() {
+            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
+            None => 0,
+        };
+        if ok == 0 {
+            return Err(CoreError::Net("couldn't deliver the friend request to any relay".into()));
+        }
+        self.emit(CoreEvent::ConvListChanged);
+        Ok(hx(&dm))
+    }
+}

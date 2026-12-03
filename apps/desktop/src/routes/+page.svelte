@@ -7,6 +7,7 @@
 	import ServerRail from '#lib/components/ServerRail.svelte';
 	import ChannelSidebar from '#lib/components/ChannelSidebar.svelte';
 	import ChatView from '#lib/components/ChatView.svelte';
+	import FriendsView from '#lib/components/FriendsView.svelte';
 	import Modals from '#lib/components/Modals.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import CallView from '#lib/components/CallView.svelte';
@@ -151,7 +152,7 @@
 			{:else}
 				<ChannelSidebar />
 				<div class="sheet my-2 mr-2 flex min-w-0 flex-1">
-					<ChatView />
+					{#if app.friendsOpen}<FriendsView />{:else}<ChatView />{/if}
 				</div>
 			{/if}
 		</div>

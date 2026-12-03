@@ -113,6 +113,9 @@ pub enum Wire {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// Sealed (X-Wing) to a contact's inbox: a [`crate::DirectBody`], sent
+    /// from someone's contact card.
+    FriendInvite(SealedBox),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -20,7 +20,7 @@ use umbra_ledger::{
 };
 use umbra_net::{NetConfig, NetEvent, NetHub, Source, hub::CursorFn};
 use umbra_proto::{
-    AppBody, AppMessage, Attachment, CallKind, CallSignal, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
+    AppBody, AppMessage, Attachment, CallKind, CallSignal, DirectBody, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
 };
 use umbra_store::{SlotInfo, SlotParams, Store, Unlock};
@@ -37,6 +37,7 @@ use crate::{
 mod calls;
 mod chans;
 mod devices;
+mod friends;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
 const MAX_RETRY: usize = 2000;
@@ -147,6 +148,7 @@ struct Inner {
     prefs: PMutex<Prefs>,
     muted: PMutex<HashSet<ConvId>>,
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
+    friends: PMutex<friends::Friends>,
     /// Last accepted message time per (conversation, channel, sender), for slowmode.
     slowmode: PMutex<HashMap<(ConvId, ChannelId, MemberId), u64>>,
     /// Calls this device is in, by (conversation, voice channel).
@@ -310,6 +312,7 @@ impl Core {
             }
         }
 
+        let friends = friends::Friends::load(&store)?;
         let prefs: Prefs =
             store.get_raw("prefs")?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let muted: HashSet<ConvId> =
@@ -346,6 +349,7 @@ impl Core {
                 prefs: PMutex::new(prefs),
                 muted: PMutex::new(muted),
                 blocklists: PMutex::new(blocklists),
+                friends: PMutex::new(friends),
                 slowmode: PMutex::new(HashMap::new()),
                 calls: PMutex::new(HashMap::new()),
                 device,
@@ -464,6 +468,7 @@ impl Core {
             let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
             self.refresh_blocklists(st, now);
             outs.extend(self.device_tick(st, now));
+            outs.extend(self.friends_tick(st, now));
         }
         self.flush(outs).await;
     }
@@ -756,20 +761,16 @@ impl Core {
             }
             Route::Inbox => {
                 let inbox = RoutingSecret::derive(&self.inner.home.inbox_secret, "inbox");
-                if let Wire::DmInvite(sealed) = inbox.open(period, env)? {
-                    let plain = self.inner.home.kem.open(b"umbra-dm-invite", &sealed)?;
-                    let payload: DmInvitePayload =
-                        postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
-                    payload.from.verify()?;
-                    if payload.from.body.vk.id() != self.inner.home.id()
-                        && !st.convs.contains_key(&payload.invite.community)
-                    {
-                        let id: [u8; 16] = umbra_crypto::random_bytes();
-                        let req = DmRequest { id, payload, received: now_ms() };
-                        self.inner.store.put(&format!("dmreq/{}", hx(&id)), &req)?;
-                        self.emit(CoreEvent::DmRequest(dm_dto(&req)));
-                        st.dm_requests.insert(id, req);
+                match inbox.open(period, env)? {
+                    Wire::DmInvite(sealed) => {
+                        let plain = self.inner.home.kem.open(b"umbra-dm-invite", &sealed)?;
+                        let payload: DmInvitePayload =
+                            postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
+                        payload.from.verify()?;
+                        self.add_dm_request(st, payload, false, String::new())?;
                     }
+                    Wire::FriendInvite(sealed) => self.on_friend_invite(st, &sealed)?,
+                    _ => {}
                 }
                 self.inner.store.mark_seen(&env_id, now_ms())?;
             }
@@ -1207,6 +1208,40 @@ impl Core {
             }
             AppBody::Ledger(ops) => {
                 self.ingest_ops(st, id, ops, outs);
+            }
+            AppBody::Card(card) => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                if !state.is_dm {
+                    self.on_card(id, sender, *card);
+                }
+            }
+            AppBody::CardRequest { to } => {
+                if known && !state.is_dm && to == conv.my_id() && sender != to {
+                    self.on_card_request(id);
+                }
+            }
+            AppBody::Direct { to, sealed } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                if !state.is_dm
+                    && to == conv.my_id()
+                    && sender != to
+                    && let Err(e) = self.on_direct(st, id, &sealed)
+                {
+                    tracing::debug!(error = %e, "direct message");
+                }
+            }
+            AppBody::Friend { on } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                if state.is_dm {
+                    let from_me = sender == conv.my_id();
+                    self.on_friend(id, from_me, on);
+                }
             }
             AppBody::ChannelKeyPackage { channel, key_package } => {
                 if !known {
@@ -1792,9 +1827,14 @@ impl Core {
                 let mut channels: Vec<ChannelDto> =
                     c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
                 Self::mark_keys(c, &mut channels);
+                let me = c.my_id();
+                let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| s.members.keys().find(|m| **m != me).copied());
+                let name = if c.rec.is_dm && peer.is_none() { self.friend_name(&c.rec.id).unwrap_or_else(|| c.name()) } else { c.name() };
                 ConvSummary {
                     id: hx(&c.rec.id),
-                    name: c.name(),
+                    name,
+                    friend: if c.rec.is_dm { self.friend_status(&c.rec.id) } else { None },
+                    peer: peer.map(|p| hx(&p)),
                     is_dm: c.rec.is_dm,
                     status: status_str(c.rec.status),
                     my_id: hx(&c.my_id()),
@@ -1812,7 +1852,7 @@ impl Core {
             .map(|p| PendingJoinDto { id: hx(&p.id), name_hint: p.invite.name_hint.clone(), since: p.created })
             .chain(self.pending_device_dtos(&st))
             .collect();
-        let dms = st.dm_requests.values().map(dm_dto).collect();
+        let dms = st.dm_requests.values().map(|r| self.dm_dto(r)).collect();
         (convs, pending, dms)
     }
 
@@ -2121,6 +2161,7 @@ impl Core {
             }
             self.inner.store.delete(&format!("conv/{}", hx(&id)))?;
             self.inner.store.delete_conversation(&id)?;
+            self.forget_friend(&id);
             self.refresh_subscriptions(&mut st);
             outs
         };
@@ -2376,6 +2417,7 @@ impl Core {
             self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
             r
         };
+        self.accepted_request(&rid, &req.payload.invite.community, &req.payload.from.body.display_name);
         self.request_join(req.payload.invite, true).await
     }
 
@@ -2385,6 +2427,7 @@ impl Core {
         st.dm_requests.remove(&rid);
         self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
         drop(st);
+        self.forget_request(&rid);
         self.emit(CoreEvent::ConvListChanged);
         Ok(())
     }
@@ -2588,12 +2631,3 @@ fn status_str(s: ConvStatus) -> &'static str {
     }
 }
 
-fn dm_dto(r: &DmRequest) -> DmRequestDto {
-    DmRequestDto {
-        id: hx(&r.id),
-        from_name: r.payload.from.body.display_name.clone(),
-        fingerprint: r.payload.from.body.vk.fingerprint(),
-        greeting: r.payload.greeting.clone(),
-        received: r.received,
-    }
-}

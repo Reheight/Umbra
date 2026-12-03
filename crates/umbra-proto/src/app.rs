@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use umbra_crypto::{identity::ContactCard, kem::SealedBox};
 use umbra_ledger::{ChannelId, MemberId, MessageId, OpHash, SignedOp};
 
 use crate::ProtoError;
@@ -46,6 +47,17 @@ pub enum AppBody {
         #[serde(with = "serde_bytes")]
         key_package: Vec<u8>,
     },
+    /// The sender's contact card for this community's persona. Members keep
+    /// it so they can send the sender something only they can read
+    /// ([`AppBody::Direct`]). Posted once after joining and when asked.
+    Card(Box<ContactCard>),
+    /// "Post your card again": someone wants to reach `to` privately.
+    CardRequest { to: MemberId },
+    /// Sealed (X-Wing) to `to`'s card: a [`crate::DirectBody`] only they can
+    /// open. Other members see that a sealed message went to `to`.
+    Direct { to: MemberId, sealed: SealedBox },
+    /// In a DM: whether the sender wants to be friends with the other person.
+    Friend { on: bool },
 }
 
 impl AppBody {
@@ -62,7 +74,11 @@ impl AppBody {
             AppBody::Ledger(_)
             | AppBody::LedgerSync { .. }
             | AppBody::RotateRouting { .. }
-            | AppBody::ChannelKeyPackage { .. } => None,
+            | AppBody::ChannelKeyPackage { .. }
+            | AppBody::Card(_)
+            | AppBody::CardRequest { .. }
+            | AppBody::Direct { .. }
+            | AppBody::Friend { .. } => None,
         }
     }
 }

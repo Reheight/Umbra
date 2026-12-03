@@ -6,18 +6,18 @@
 	import { contextmenu } from '#lib/menu.svelte.ts';
 	import { communityMenu } from '#lib/menus.ts';
 
-	const dmUnread = $derived(app.dms.reduce((n, d) => n + app.unreadFor(d.id), 0) + app.list.dmRequests.length);
-	const inDms = $derived(app.conv?.isDm ?? false);
+	const dmUnread = $derived(
+		app.dms.reduce((n, d) => n + app.unreadFor(d.id), 0) + app.list.dmRequests.length + app.dms.filter((d) => d.friend === 'incoming').length
+	);
+	const inDms = $derived(app.friendsOpen || (app.conv?.isDm ?? false));
 
 	function openDms() {
-		const d = app.dms[0];
-		if (d) app.openConv(d.id);
-		else app.modal = 'dm';
+		app.openFriends();
 	}
 </script>
 
 <nav class="flex w-[72px] shrink-0 flex-col items-center gap-2 overflow-y-auto py-3" aria-label="Communities">
-	<button class="group relative" onclick={openDms} title="Direct messages">
+	<button class="group relative" onclick={openDms} title="Friends and direct messages">
 		<span class="absolute top-1/2 -left-3 w-1 -translate-y-1/2 rounded-r-full bg-accent transition-all {inDms ? 'h-10' : 'h-0 group-hover:h-5'}"></span>
 		<div class="grid size-12 place-items-center overflow-hidden rounded-[14px] transition {inDms ? 'bg-bg-4' : 'bg-bg-3 group-hover:bg-bg-4'}">
 			<Logo size={30} />

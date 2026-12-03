@@ -6,7 +6,7 @@
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
-	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { contextmenu, menu } from '#lib/menu.svelte.ts';
 	import { memberMenu, messageMenu } from '#lib/menus.ts';
 	import { quickReactions, useEmoji } from '#lib/emoji.ts';
 
@@ -67,7 +67,29 @@
 	}
 
 	/** Spoilers reveal on click; links are handled by the page. */
+	/** The member a rendered @mention names, if it is one. */
+	function mentioned(e: Event): string | null {
+		const sp = (e.target as HTMLElement).closest('.mention');
+		if (!sp) return null;
+		const name = (sp.textContent ?? '').replace(/^@/, '');
+		const m = app.community?.members.find((x) => x.name === name || x.displayName === name);
+		return m?.id ?? null;
+	}
+
+	function mentionMenu(e: MouseEvent) {
+		const id = mentioned(e);
+		if (!id) return;
+		e.preventDefault();
+		e.stopPropagation();
+		menu.show(e.clientX, e.clientY, memberMenu(id));
+	}
+
 	function bodyClick(e: MouseEvent) {
+		const who = mentioned(e);
+		if (who) {
+			app.modal = { kind: 'member', member: who };
+			return;
+		}
 		const sp = (e.target as HTMLElement).closest('.spoiler');
 		if (sp && !sp.classList.contains('shown')) {
 			e.preventDefault();
@@ -191,7 +213,7 @@
 			<p class="mt-1 text-[0.7rem] text-faint">escape to <button class="text-accent-2 hover:underline" onclick={() => (app.editing = null)}>cancel</button> · enter to <button class="text-accent-2 hover:underline" onclick={saveEdit}>save</button></p>
 		{:else}
 			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}" onclick={bodyClick}>
+			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}" onclick={bodyClick} oncontextmenu={mentionMenu}>
 				<!-- Sanitized by ammonia in umbra-core. -->
 				<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 				{@html msg.html}

@@ -65,6 +65,9 @@ export class App {
 	relayErrors = $state<Record<string, string | null>>({});
 
 	activeConv = $state<string | null>(null);
+	/** The Friends page is open (no conversation selected). */
+	friendsOpen = $state(false);
+	friendTab = $state<'online' | 'all' | 'pending' | 'add'>('all');
 	activeChannel = $state<string | null>(null);
 	view = $state<View>('chat');
 	community = $state<Community | null>(null);
@@ -126,6 +129,11 @@ export class App {
 	);
 	communities = $derived(this.list.convs.filter((c) => !c.isDm));
 	dms = $derived(this.list.convs.filter((c) => c.isDm));
+	friends = $derived(this.dms.filter((d) => d.friend === 'friends' && d.status === 'active'));
+	/** Incoming friend requests (not yet accepted) plus requests either side made in a DM. */
+	friendPending = $derived(
+		this.list.dmRequests.filter((r) => r.friend).length + this.dms.filter((d) => d.friend === 'incoming').length
+	);
 
 	get log(): ChannelLog | null {
 		if (!this.activeConv || !this.activeChannel) return null;
@@ -335,11 +343,11 @@ export class App {
 		const stillPending = new Set(next.pending.map((p) => p.id));
 		const joinDone = prev.pending.some((p) => !stillPending.has(p.id));
 		const fresh = next.convs.filter((c) => !known.has(c.id) && c.status === 'active');
-		const target = joinDone || !this.activeConv ? fresh[0] : null;
+		const target = joinDone || (!this.activeConv && !this.friendsOpen) ? fresh[0] : null;
 		if (target) {
 			if (joinDone) this.toast('info', `Joined ${target.name}`);
 			await this.openConv(target.id);
-		} else if (!this.activeConv && next.convs.length) {
+		} else if (!this.activeConv && !this.friendsOpen && next.convs.length) {
 			await this.openConv(next.convs[0].id);
 		}
 	}
@@ -373,7 +381,48 @@ export class App {
 
 	// ---- navigation -----------------------------------------------------
 
+	/** Show the Friends page. */
+	openFriends(tab?: 'all' | 'pending' | 'add') {
+		this.friendsOpen = true;
+		if (tab) this.friendTab = tab;
+		this.activeConv = null;
+		this.activeChannel = null;
+		this.community = null;
+		this.searchResults = null;
+		this.replyTo = null;
+	}
+
+	/** Your DM with a member, when it is known to be them (same persona). */
+	dmWith(member: string): ConvSummary | null {
+		return this.dms.find((d) => d.peer === member && d.status === 'active') ?? null;
+	}
+
+	/**
+	 * Message or befriend a member of the open community. The request goes
+	 * sealed to them alone; a DM opens when they accept.
+	 */
+	async messageMember(member: string, friend: boolean, greeting = '') {
+		const conv = this.activeConv;
+		if (!conv) return;
+		const known = this.dmWith(member);
+		if (known && !friend) return this.openConv(known.id);
+		const name = this.memberName(member);
+		const dm = await this.try(() => this.call<string>('message_member', { conv, member, friend, greeting }));
+		if (!dm) return;
+		await this.refreshList();
+		if (friend) this.toast('info', `Friend request sent to ${name}`);
+		else await this.openConv(dm);
+	}
+
+	async setFriend(conv: string, on: boolean) {
+		const d = this.list.convs.find((c) => c.id === conv);
+		await this.try(() => this.call('set_friend', { conv, on }));
+		await this.refreshList();
+		if (d) this.toast('info', on ? (d.friend === 'incoming' ? `You and ${d.name} are now friends` : `Friend request sent to ${d.name}`) : d.friend === 'friends' ? `Removed ${d.name} from friends` : 'Friend request cancelled');
+	}
+
 	async openConv(id: string) {
+		this.friendsOpen = false;
 		if (this.activeConv !== id) {
 			this.activeConv = id;
 			this.community = null;

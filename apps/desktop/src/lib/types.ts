@@ -126,6 +126,10 @@ export interface ConvSummary {
 	status: 'active' | 'removed';
 	myId: string;
 	memberCount: number;
+	/** For a DM: friends, a request you sent, or one they sent. */
+	friend: FriendState | null;
+	/** For a DM: the other person's member id, once they have joined. */
+	peer: string | null;
 	channels: Channel[];
 	/** Notifications are silenced for this conversation on this device. */
 	muted: boolean;
@@ -139,12 +143,18 @@ export interface PendingJoin {
 	since: number;
 }
 
+export type FriendState = 'friends' | 'outgoing' | 'incoming';
+
 export interface DmRequest {
 	id: string;
 	fromName: string;
 	fingerprint: string;
 	greeting: string;
 	received: number;
+	/** A friend request rather than a message request. */
+	friend: boolean;
+	/** The community it came through, if any. */
+	via: string | null;
 }
 
 export interface ConvList {

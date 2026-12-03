@@ -4,6 +4,8 @@
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
+	import { contextmenu } from '#lib/menu.svelte.ts';
+	import { memberMenu } from '#lib/menus.ts';
 
 	function media(node: HTMLMediaElement, src: MediaStream | null) {
 		node.srcObject = src;
@@ -92,7 +94,7 @@
 				</span>
 			</div>
 			{#each call.peers as p (p.id)}
-				<div class="group relative grid place-items-center overflow-hidden rounded-2xl border border-line bg-bg-2 {p.speaking ? 'ring-2 ring-secure' : ''}">
+				<div class="group relative grid place-items-center overflow-hidden rounded-2xl border border-line bg-bg-2 {p.speaking ? 'ring-2 ring-secure' : ''}" role="listitem" use:contextmenu={() => memberMenu(p.id)}>
 					{#if p.video || p.screen}
 						<video autoplay playsinline muted use:media={p.stream} class="h-full w-full {p.screen ? 'object-contain' : 'object-cover'}"></video>
 					{:else}

@@ -235,6 +235,10 @@ pub struct ConvSummary {
     pub status: &'static str,
     pub my_id: String,
     pub member_count: usize,
+    /// For a DM: "friends", "outgoing" (you asked) or "incoming" (they asked).
+    pub friend: Option<&'static str>,
+    /// For a DM: the other person's member id, once they have joined.
+    pub peer: Option<String>,
     pub channels: Vec<ChannelDto>,
     /// Notifications are silenced for this conversation on this device.
     pub muted: bool,
@@ -737,6 +741,10 @@ pub struct DmRequestDto {
     pub fingerprint: String,
     pub greeting: String,
     pub received: u64,
+    /// A friend request rather than a plain message request.
+    pub friend: bool,
+    /// The community it came through, if any.
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

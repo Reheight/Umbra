@@ -4,7 +4,7 @@
 // rules as umbra-ledger so the settings screens behave realistically.
 
 import type { Backend } from './backend';
-import type { ActionInput, Category, Channel, ChannelKind, Community, ConvList, CoreEvent, Device, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
+import type { ActionInput, Category, Channel, ChannelKind, Community, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
 import { P, OWNER_RANK } from './types';
 import { randomHex } from './util';
 
@@ -59,6 +59,8 @@ interface Conv {
 	blocklists: string[];
 	ops: number;
 	msgs: Map<string, Message[]>;
+	/** A direct message: friendship and whether the other person has joined. */
+	dm?: { friend: FriendState | null; joined: boolean };
 }
 
 function esc(s: string) {
@@ -174,7 +176,7 @@ function view(c: Conv, me: string): Community {
 	return {
 		id: c.id,
 		name: c.name,
-		isDm: false,
+		isDm: !!c.dm,
 		status: 'active',
 		myId: me,
 		myPerms: N(mine),
@@ -411,21 +413,73 @@ export function mockBackend(): Backend {
 		return c;
 	}
 
+	/** A DM with `person`. Not joined = they have not accepted yet. */
+	function mkDm(person: RawMember, friend: FriendState | null, joined: boolean, lines: [boolean, string][] = []): Conv {
+		const self: RawMember = { id: me, displayName: profile.displayName, nick: null, roles: [], timeoutUntil: 0, fingerprint: profile.fingerprint, joined: Date.now() };
+		const chan = randomHex(16);
+		const c: Conv = {
+			id: randomHex(32),
+			name: person.displayName,
+			owner: me,
+			rules: '',
+			icon: null,
+			members: [self, structuredClone(person)],
+			roles: [{ id: EVERYONE, name: 'everyone', color: 0, perms: DEFAULT_EVERYONE, position: 0, hoist: false, mentionable: false, icon: '' }],
+			categories: [],
+			channels: [{ id: chan, name: 'dm', kind: 'text', topic: '', category: null, position: 0, synced: true, overwrites: [], slowmode: 0, pins: [] }],
+			modLog: [],
+			banned: [],
+			relays: [...settings.relays],
+			blocklists: [],
+			ops: 3,
+			msgs: new Map(),
+			dm: { friend, joined }
+		};
+		lines.forEach(([mine, text]) => mkMsg(c, chan, mine ? me : person.id, text));
+		return c;
+	}
+
 	const convs = new Map<string, Conv>();
+	const requests: (DmRequest & { person: RawMember })[] = [];
+	/** A friend to talk to and a friend request waiting. */
+	function seedDms() {
+		const f = mkDm(people[3], 'friends', true, [
+			[false, 'did the relay come back up?'],
+			[true, 'yep, running from the app now'],
+			[false, 'nice 🎉']
+		]);
+		convs.set(f.id, f);
+		const echo = people[4];
+		requests.push({ id: randomHex(16), fromName: echo.displayName, fingerprint: echo.fingerprint, greeting: '', received: Date.now() - 600_000, friend: true, via: 'Umbra Commons', person: echo });
+	}
 	if (created) {
 		const a = mkCommunity('Umbra Commons', false);
 		const b = mkCommunity('Lattice Lab', true);
 		convs.set(a.id, a);
 		convs.set(b.id, b);
+		seedDms();
 	}
 
 	const list = (): ConvList => ({
 		convs: [...convs.values()].map((c) => {
 			const v = view(c, me);
-			return { id: c.id, name: c.name, isDm: false, status: 'active', myId: me, memberCount: c.members.length, channels: v.channels, muted: muted.has(c.id), icon: c.icon };
+			const peer = c.dm?.joined ? (c.members.find((m) => m.id !== me)?.id ?? null) : null;
+			return {
+				id: c.id,
+				name: c.name,
+				isDm: !!c.dm,
+				status: 'active',
+				myId: me,
+				memberCount: c.dm && !c.dm.joined ? 1 : c.members.length,
+				friend: c.dm?.friend ?? null,
+				peer,
+				channels: v.channels,
+				muted: muted.has(c.id),
+				icon: c.icon
+			};
 		}),
 		pending: [],
-		dmRequests: []
+		dmRequests: requests.map(({ person: _p, ...r }) => r)
 	});
 
 	function get(conv: string): Conv {
@@ -685,6 +739,7 @@ export function mockBackend(): Backend {
 			Object.assign(settings, a.settings);
 			const x = mkCommunity('Umbra Commons', false);
 			convs.set(x.id, x);
+			seedDms();
 			return Array.from({ length: 24 }, (_, i) => WORDS[(i * 7) % WORDS.length]).join(' ');
 		},
 		restore_profile: () => {
@@ -808,7 +863,7 @@ export function mockBackend(): Backend {
 		cancel_join: () => undefined,
 		leave: (a) => {
 			const c = get(a.conv);
-			if (c.owner === me && c.members.length > 1) throw 'not allowed: transfer ownership before leaving';
+			if (!c.dm && c.owner === me && c.members.length > 1) throw 'not allowed: transfer ownership before leaving';
 			convs.delete(a.conv);
 			emit({ type: 'convListChanged' });
 		},
@@ -905,8 +960,47 @@ export function mockBackend(): Backend {
 		start_dm: () => {
 			throw 'demo mode: DMs need the desktop app and a relay';
 		},
-		accept_dm: () => undefined,
-		decline_dm: () => undefined,
+		accept_dm: (a) => {
+			const i = requests.findIndex((r) => r.id === a.request);
+			if (i < 0) throw 'not found: DM request';
+			const [r] = requests.splice(i, 1);
+			const d = mkDm(r.person, r.friend ? 'friends' : null, true);
+			convs.set(d.id, d);
+			emit({ type: 'convListChanged' });
+			return d.id;
+		},
+		decline_dm: (a) => {
+			const i = requests.findIndex((r) => r.id === a.request);
+			if (i >= 0) requests.splice(i, 1);
+			emit({ type: 'convListChanged' });
+		},
+		message_member: (a) => {
+			const person = get(a.conv).members.find((m) => m.id === a.member);
+			if (!person || person.id === me) throw 'not found: member';
+			const d = mkDm(person, a.friend ? 'outgoing' : null, false);
+			convs.set(d.id, d);
+			// Simulate them accepting a few seconds later.
+			setTimeout(() => {
+				if (!d.dm || !convs.has(d.id)) return;
+				d.dm.joined = true;
+				if (d.dm.friend === 'outgoing') d.dm.friend = 'friends';
+				if (a.greeting) mkMsg(d, d.channels[0].id, me, String(a.greeting));
+				mkMsg(d, d.channels[0].id, person.id, a.friend ? 'hey, accepted 👋' : 'hi! got your message');
+				emit({ type: 'convListChanged' });
+			}, 3000);
+			emit({ type: 'convListChanged' });
+			return d.id;
+		},
+		set_friend: (a) => {
+			const d = get(a.conv).dm;
+			if (!d) throw 'bad input: friends are made in direct messages';
+			const f = d.friend;
+			d.friend = a.on ? (f === 'incoming' || f === 'friends' ? 'friends' : 'outgoing') : f === 'friends' || f === 'incoming' ? 'incoming' : null;
+			emit({ type: 'convListChanged' });
+		},
+		add_friend: () => {
+			throw 'demo mode: friend requests by contact card need the desktop app and a relay';
+		},
 		call_key: () => ({ epoch: 42, key: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) }),
 		call_signal: () => undefined,
 		call_servers: () => ({ ice: [], sfu: [] }),

@@ -51,6 +51,17 @@ pub struct DmInvitePayload {
     pub greeting: String,
 }
 
+/// Plaintext of an [`crate::AppBody::Direct`] sealed box, and of a
+/// [`crate::Wire::FriendInvite`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DirectBody {
+    /// "Let's talk": an invite to a new DM.
+    Dm(DmInvitePayload),
+    /// A friend request: an invite to a new DM, which becomes a friendship
+    /// when accepted.
+    Friend(DmInvitePayload),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

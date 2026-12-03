@@ -5,6 +5,7 @@
 	import Modal from './Modal.svelte';
 	import Avatar from './Avatar.svelte';
 	import Icon from './Icon.svelte';
+	import { friendAction, messageAction } from '#lib/menus.ts';
 
 	let { member, onclose }: { member: string; onclose: () => void } = $props();
 
@@ -84,6 +85,27 @@
 				{/if}
 			</div>
 		</div>
+
+		{#if !self}
+			{@const msg = messageAction(m.id)}
+			{@const fr = friendAction(m.id)}
+			{#if msg || fr}
+				<div class="mb-4 flex gap-2">
+					{#each [msg, fr] as a, i (i)}
+						{#if a}
+							<button
+								class="btn {i === 0 ? 'btn-primary' : ''} flex-1"
+								data-testid={i === 0 ? 'profile-message' : 'profile-friend'}
+								onclick={(e) => {
+									onclose();
+									a.run?.(e);
+								}}><Icon name={a.icon ?? 'users'} size={15} /> {a.label}</button
+							>
+						{/if}
+					{/each}
+				</div>
+			{/if}
+		{/if}
 
 		<div class="mb-4 rounded-lg bg-bg-0 p-3">
 			<div class="label flex items-center gap-1"><Icon name="fingerprint" size={13} /> Safety fingerprint</div>

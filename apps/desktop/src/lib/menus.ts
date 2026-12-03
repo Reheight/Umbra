@@ -133,9 +133,98 @@ const TIMEOUTS: [string, number][] = [
 	['1 week', 604800]
 ];
 
+/** Add / accept / cancel / remove, for a DM (or none yet with `dm` null). */
+function friendItem(dm: ConvSummary | null, name: string, request: () => void): MenuItem {
+	switch (dm?.friend) {
+		case 'friends':
+			return {
+				label: 'Remove friend',
+				icon: 'userminus',
+				danger: true,
+				run: () => app.confirm(`Remove ${name} from friends?`, 'Your DM stays. They see that you are no longer friends.', () => app.setFriend(dm.id, false))
+			};
+		case 'outgoing':
+			return { label: 'Cancel friend request', icon: 'userminus', run: () => app.setFriend(dm.id, false) };
+		case 'incoming':
+			return { label: 'Accept friend request', icon: 'userplus', run: () => app.setFriend(dm.id, true) };
+		default:
+			return { label: 'Add friend', icon: 'userplus', run: dm ? () => app.setFriend(dm.id, true) : request };
+	}
+}
+
+/** "Message" for a member of the open community (or the open DM's partner). */
+export function messageAction(id: string): MenuItem | null {
+	const c = app.community;
+	const m = c?.members.find((x) => x.id === id);
+	if (!c || !m || id === c.myId) return null;
+	if (c.isDm) return null;
+	const dm = app.dmWith(id);
+	return {
+		label: 'Message',
+		icon: 'message',
+		run: () =>
+			dm
+				? app.openConv(dm.id)
+				: app.prompt(
+						`Message ${m.name}`,
+						`They get a message request with this text, sealed so only they can read it. Accepting shows them your profile name and safety number.`,
+						'',
+						'Send request',
+						(v) => app.messageMember(id, false, v),
+						500
+					)
+	};
+}
+
+/** Add / accept / cancel / remove friend for a member of the open community or DM. */
+export function friendAction(id: string): MenuItem | null {
+	const c = app.community;
+	const m = c?.members.find((x) => x.id === id);
+	if (!c || !m || id === c.myId) return null;
+	if (c.isDm) return app.conv ? friendItem(app.conv, m.name, () => {}) : null;
+	return friendItem(app.dmWith(id), m.name, () =>
+		app.confirm(
+			`Send ${m.name} a friend request?`,
+			`Only ${m.name} can read the request. If they accept, you become friends in a direct message. They will see your profile name and safety number, which identify you outside this community.`,
+			() => app.messageMember(id, true),
+			false
+		)
+	);
+}
+
+/** The other person in the open DM. */
+function dmPartnerMenu(id: string): MenuEntry[] {
+	const c = app.community;
+	const d = app.conv;
+	if (!c || !d) return [];
+	const m = c.members.find((x) => x.id === id);
+	if (!m) return [];
+	const self = id === c.myId;
+	return [
+		{ label: 'Profile', icon: 'users', run: () => (app.modal = { kind: 'member', member: id }) },
+		friendAction(id),
+		'-',
+		!self && {
+			label: app.note(id) ? 'Edit note' : 'Add note',
+			icon: 'edit',
+			run: () => app.prompt(`Note about ${m.name}`, 'Only you can see this, on this device.', app.note(id), 'Save', (v) => app.setNote(id, v), 256)
+		},
+		{ label: 'Copy safety number', icon: 'key', run: () => copied(m.fingerprint, 'Safety number') },
+		devId(id),
+		'-',
+		!self && {
+			label: 'Close conversation',
+			icon: 'logout',
+			danger: true,
+			run: () => app.confirm(`Leave the conversation with ${d.name}?`, 'Its messages are deleted from your devices.', () => app.leave(d.id))
+		}
+	];
+}
+
 export function memberMenu(id: string): MenuEntry[] {
 	const c = app.community;
-	if (!c || c.isDm) return [];
+	if (!c) return [];
+	if (c.isDm) return dmPartnerMenu(id);
 	const m = c.members.find((x) => x.id === id);
 	if (!m) return [];
 	const self = id === c.myId;
@@ -149,7 +238,10 @@ export function memberMenu(id: string): MenuEntry[] {
 	const timedOut = m.timeoutUntil > Date.now();
 	return [
 		{ label: 'Profile', icon: 'users', run: () => (app.modal = { kind: 'member', member: id }) },
-		!self && { label: 'Mention', icon: 'message', run: () => app.insert(`@${m.name} `) },
+		messageAction(id),
+		friendAction(id),
+		'-',
+		!self && { label: 'Mention', icon: 'at', run: () => app.insert(`@${m.name} `) },
 		!self && {
 			label: app.note(id) ? 'Edit note' : 'Add note',
 			icon: 'edit',
@@ -380,6 +472,8 @@ export function dmMenu(s: ConvSummary): MenuEntry[] {
 	return [
 		{ label: 'Mark as read', icon: 'check', disabled: !app.unreadFor(s.id), run: () => app.markRead(s.id) },
 		{ label: s.muted ? 'Unmute' : 'Mute', icon: s.muted ? 'bell' : 'belloff', run: () => app.setMuted(s.id, !s.muted) },
+		'-',
+		s.status === 'active' && friendItem(s, s.name, () => app.setFriend(s.id, true)),
 		'-',
 		devId(s.id),
 		{
