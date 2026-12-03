@@ -161,6 +161,11 @@ impl Core {
         let _ = self.inner.store.put(&card_key(dm, &card.body.vk.id()), card);
     }
 
+    /// Whether we hold `member`'s contact card for this conversation.
+    pub(super) fn has_card(&self, conv: &ConvId, member: &MemberId) -> bool {
+        self.inner.store.get::<ContactCard>(&card_key(conv, member)).ok().flatten().is_some()
+    }
+
     /// The card of the other person in a DM, if we have it.
     pub(super) fn dm_card(&self, dm: &ConvId, me: &MemberId) -> Option<ContactCard> {
         let mine = card_key(dm, me);

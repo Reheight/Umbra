@@ -386,9 +386,18 @@ impl Mls {
         let pm = msg.try_into_protocol_message().map_err(mls_err)?;
         let processed = group.process_message(&self.provider, pm).map_err(mls_err)?;
         let sender_cred = processed.credential().clone();
+        // The sender's leaf as the group has it now, before anything is merged.
+        let sender_leaf = match processed.sender() {
+            Sender::Member(i) => group.member_at(*i),
+            _ => None,
+        };
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => {
-                let b = LeafBinding::from_credential(&sender_cred)?;
+                // The credential must certify the key this leaf really signs
+                // with. Without this a member could carry someone else's
+                // credential on their own leaf and post as them.
+                let leaf = sender_leaf.ok_or(CryptoError::BadSignature)?;
+                let b = LeafBinding::check_leaf(&sender_cred, leaf.signature_key.as_slice())?;
                 Ok(Incoming::Application { sender: b.member_id(), data: app.into_bytes() })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
@@ -396,6 +405,20 @@ impl Mls {
                 for add in staged.add_proposals() {
                     let leaf = add.add_proposal().key_package().leaf_node();
                     LeafBinding::check_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
+                }
+                // A leaf that changes must keep a valid certificate and must
+                // stay the same member: nobody becomes someone else by
+                // updating their leaf.
+                for up in staged.update_proposals() {
+                    let old = match up.sender() {
+                        Sender::Member(i) => group.member_at(*i),
+                        _ => None,
+                    };
+                    let leaf = up.update_proposal().leaf_node();
+                    Self::check_leaf_change(old.as_ref(), leaf.credential(), leaf.signature_key().as_slice())?;
+                }
+                if let Some(leaf) = staged.update_path_leaf_node() {
+                    Self::check_leaf_change(sender_leaf.as_ref(), leaf.credential(), leaf.signature_key().as_slice())?;
                 }
                 group.merge_staged_commit(&self.provider, *staged).map_err(mls_err)?;
                 let after = self.member_ids(group);
@@ -428,6 +451,18 @@ impl Mls {
             }
             ProcessedMessageContent::OwnPrivateMessage => Ok(Incoming::Own),
         }
+    }
+
+    /// A replaced leaf must carry a valid binding for its own key and belong
+    /// to the same member as the leaf it replaces.
+    fn check_leaf_change(old: Option<&Member>, cred: &Credential, leaf_sig_pk: &[u8]) -> Result<(), CryptoError> {
+        let new = LeafBinding::check_leaf(cred, leaf_sig_pk)?;
+        let old = old.ok_or(CryptoError::BadSignature)?;
+        let was = LeafBinding::from_credential(&old.credential)?;
+        if was.member_id() != new.member_id() {
+            return Err(CryptoError::BadSignature);
+        }
+        Ok(())
     }
 
     pub fn has_pending_commit(&self, group: &MlsGroup) -> bool {
@@ -529,6 +564,45 @@ mod tests {
             a.mls.export(&ga, "umbra-sframe", b"chan", 32).unwrap(),
             b.mls.export(&gb, "umbra-sframe", b"chan", 32).unwrap()
         );
+    }
+
+    /// A member rewrites their own leaf to carry another member's credential
+    /// (keeping their own signing key) and then posts. Everyone else must
+    /// refuse the commit, and must never attribute a message to the victim.
+    #[test]
+    fn stolen_credential_is_refused() {
+        let a = client();
+        let b = client();
+        let c = client();
+        let mut ga = a.mls.create_group(&a.id, b"group-1").unwrap();
+        let kps: Vec<_> = [&b, &c]
+            .iter()
+            .map(|x| a.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0)
+            .collect();
+        let out = a.mls.add_members(&mut ga, &a.id, &kps).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        let mut gb = b.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        let mut gc = c.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+
+        // b claims a's credential on b's own leaf.
+        let forged = CredentialWithKey {
+            credential: a.id.credential.credential.clone(),
+            signature_key: b.id.credential.signature_key.clone(),
+        };
+        let params = LeafNodeParameters::builder().with_credential_with_key(forged).build();
+        let bundle = gb.self_update(&b.mls.provider, &b.id.signer, params).expect("the library allows it");
+        let commit = bundle.commit().to_bytes().unwrap();
+        gb.merge_pending_commit(&b.mls.provider).unwrap();
+
+        assert!(a.mls.process(&mut ga, &commit).is_err());
+        assert!(c.mls.process(&mut gc, &commit).is_err());
+        // The honest members stay together on the old epoch.
+        assert_eq!(ga.epoch(), gc.epoch());
+        let ct = a.mls.encrypt(&mut ga, &a.id, b"still here").unwrap();
+        assert!(matches!(c.mls.process(&mut gc, &ct).unwrap(), Incoming::Application { sender, .. } if sender == a.id.member_id));
+        // And b, now alone on its own epoch, cannot post as a.
+        let fake = b.mls.encrypt(&mut gb, &b.id, b"i am a").unwrap();
+        assert!(c.mls.process(&mut gc, &fake).is_err());
     }
 
     #[test]

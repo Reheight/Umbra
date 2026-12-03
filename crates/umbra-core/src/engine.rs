@@ -50,6 +50,27 @@ const COMMIT_TIMEOUT_MS: u64 = 45_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
 const CHUNK: usize = 1024 * 1024 - 64;
 pub const MAX_FILE: usize = 25 * 1024 * 1024;
+/// A received message may raise our Lamport clock by at most this much, and
+/// the clock never passes [`LAMPORT_CAP`], so one sender cannot wrap it or
+/// push everyone's counter out of range.
+const LAMPORT_STEP: u64 = 1 << 20;
+const LAMPORT_CAP: u64 = 1 << 62;
+/// A message cannot claim to be older than relays keep traffic (plus slack),
+/// nor more than a minute newer than our clock.
+const MAX_MESSAGE_AGE_MS: u64 = 15 * 86_400_000;
+const MAX_CLOCK_AHEAD_MS: u64 = 60_000;
+
+/// The Lamport value we accept from a message, given our own clock.
+fn clamp_lamport(local: u64, claimed: u64) -> u64 {
+    // A device that has seen nothing yet takes the first value it is shown.
+    let ceiling = if local == 0 { LAMPORT_CAP } else { local.saturating_add(LAMPORT_STEP).min(LAMPORT_CAP) };
+    claimed.min(ceiling)
+}
+
+/// The timestamp we record for a message that claims `claimed`.
+fn clamp_ts(claimed: u64, now: u64) -> u64 {
+    claimed.clamp(now.saturating_sub(MAX_MESSAGE_AGE_MS), now + MAX_CLOCK_AHEAD_MS)
+}
 /// Shared blocklists: refresh interval, retry after a failure, size limits.
 const BLOCKLIST_REFRESH_MS: u64 = 6 * 3_600_000;
 const BLOCKLIST_RETRY_MS: u64 = 15 * 60_000;
@@ -755,16 +776,22 @@ impl Core {
     async fn on_blob(&self, source: Source, mailbox: MailboxId, seq: u64, blob: Vec<u8>) {
         let env = Envelope { mailbox, blob };
         let env_id = env.id();
-        if let Source::Relay(url) = &source {
-            let _ = self.inner.store.set_cursor(url, &mailbox, seq);
-        }
+        // The cursor moves only once the envelope has been dealt with, so a
+        // crash in between has the relay hand it to us again.
+        let advance = || {
+            if let Source::Relay(url) = &source {
+                let _ = self.inner.store.set_cursor(url, &mailbox, seq);
+            }
+        };
         if self.inner.store.is_seen(&env_id).unwrap_or(false) {
+            advance();
             return;
         }
         let outs = {
             let mut st = self.inner.st.lock().await;
             let Some((route, period)) = st.routes.get(&mailbox).copied() else {
                 tracing::trace!(mailbox = %mailbox_hex(&mailbox), "no route for mailbox");
+                advance();
                 return;
             };
             tracing::trace!(mailbox = %mailbox_hex(&mailbox), ?route, "envelope");
@@ -785,6 +812,7 @@ impl Core {
                 }
             }
         };
+        advance();
         self.flush(outs).await;
     }
 
@@ -1179,6 +1207,9 @@ impl Core {
         outs: &mut Vec<Out>,
     ) -> Handled {
         let conv = st.convs.get_mut(id).expect("exists");
+        let mut msg = msg;
+        msg.lamport = clamp_lamport(conv.rec.lamport, msg.lamport);
+        msg.ts = clamp_ts(msg.ts, now_ms());
         conv.rec.lamport = conv.rec.lamport.max(msg.lamport);
         let Some(state) = conv.ledger.state() else { return Handled::Defer };
         // A private channel's content only counts when it comes through that
@@ -1209,7 +1240,9 @@ impl Core {
                 if slow > 0 && !state.slowmode_exempt(&sender, &channel) {
                     let key = (*id, channel, sender);
                     let mut last = self.inner.slowmode.lock();
-                    if last.get(&key).is_some_and(|t| msg.ts < t + slow as u64 * 1000 && msg.ts + 60_000 > *t) {
+                    // A message dated before the sender's last one does not
+                    // get around the interval.
+                    if last.get(&key).is_some_and(|t| msg.ts < t + slow as u64 * 1000) {
                         return Handled::Done;
                     }
                     last.insert(key, msg.ts);
@@ -1221,7 +1254,7 @@ impl Core {
                     author: sender,
                     author_name,
                     lamport: msg.lamport,
-                    ts: msg.ts.min(now_ms() + 60_000),
+                    ts: msg.ts,
                     text: text.chars().take(8000).collect(),
                     reply_to,
                     attachments: attachments.into_iter().take(10).collect(),
@@ -1238,7 +1271,10 @@ impl Core {
             }
             AppBody::Edit { channel, target, text } => {
                 if let Some(mut sm) = self.get_message(id, &target) {
-                    if sm.author == sender && sm.channel == channel && !sm.retracted {
+                    // Only a current member edits, and an older edit never
+                    // replaces a newer one, whatever order they arrive in.
+                    let newest = sm.edited.unwrap_or(sm.ts);
+                    if known && sm.author == sender && sm.channel == channel && !sm.retracted && msg.ts >= newest {
                         sm.text = text.chars().take(8000).collect();
                         sm.edited = Some(msg.ts);
                         self.put_message(id, &sm);
@@ -1250,7 +1286,7 @@ impl Core {
             }
             AppBody::Retract { channel, target } => {
                 if let Some(mut sm) = self.get_message(id, &target) {
-                    if sm.author == sender && sm.channel == channel {
+                    if known && sm.author == sender && sm.channel == channel {
                         sm.retracted = true;
                         sm.text.clear();
                         sm.attachments.clear();
@@ -1427,7 +1463,7 @@ impl Core {
                         other => {
                             // Someone in the call whose key we never got: ask.
                             if !matches!(other, CallKind::Leave)
-                                && let Some(s) = session.as_deref_mut()
+                                && let Some(s) = session
                                 && s.should_ask(&sender, now)
                             {
                                 replies.push(CallKind::Key { kem: s.public(), reply: true });
@@ -1549,19 +1585,41 @@ impl Core {
         if st.convs.contains_key(&acc.community) {
             return Ok(());
         }
-        // Any MLS state left from an earlier membership would block the join.
-        st.mls.delete_group(&acc.community)?;
-        let group = st.mls.join(&acc.welcome)?;
-        self.save_mls(st);
         let persona = self.inner.root.community_persona(&acc.community, pj.linked);
         let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
+        // Check the ledger before touching any state: it must be rooted in
+        // the invite's genesis and must show that we were admitted.
         let mut ledger = Ledger::new(acc.community, acc.genesis);
         let mut ops = acc.ledger;
         ops.sort_by_key(|o| o.op.lamport);
+        let mut accepted = Vec::with_capacity(ops.len());
         for op in ops {
             if ledger.insert(op.clone()).is_ok() {
-                self.inner.store.put_op(&acc.community, &op.hash(), &op.encode())?;
+                accepted.push(op);
             }
+        }
+        if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
+            return Err(CoreError::Denied("join accept does not show us as a member".into()));
+        }
+        // A DM request names its sender by their contact card, which anyone
+        // can copy. The person behind that card must really be in the DM.
+        let me = persona.id();
+        if pj.is_dm
+            && !ledger.state().is_some_and(|s| s.members.keys().any(|m| *m != me && self.has_card(&acc.community, m)))
+        {
+            return Err(CoreError::Denied("the person named in this DM request is not in the DM".into()));
+        }
+        // Any MLS state left from an earlier membership would block the join.
+        // The Welcome must be for this community's group and nothing else.
+        st.mls.delete_group(&acc.community)?;
+        let group = st.mls.join_expecting(&acc.welcome, &acc.community)?;
+        if !st.mls.member_ids(&group).contains(&persona.id()) {
+            let _ = st.mls.delete_group(&acc.community);
+            return Err(CoreError::Denied("join accept is for a group we are not in".into()));
+        }
+        self.save_mls(st);
+        for op in &accepted {
+            self.inner.store.put_op(&acc.community, &op.hash(), &op.encode())?;
         }
         let now = now_ms();
         let rec = ConvRecord {
@@ -1606,7 +1664,7 @@ impl Core {
             return Err(CoreError::Denied("you are no longer a member".into()));
         }
         let private = body.channel().filter(|c| conv.ledger.state().is_some_and(|s| s.is_private(c)));
-        conv.rec.lamport += 1;
+        conv.rec.lamport = (conv.rec.lamport + 1).min(LAMPORT_CAP);
         let msg = AppMessage { id: umbra_crypto::random_bytes(), lamport: conv.rec.lamport, ts: now_ms(), body };
         if let Some(channel) = private {
             let out = self.send_chan_app(st, id, channel, &msg)?;
@@ -1837,7 +1895,12 @@ impl Core {
         if Self::profile_exists(data_dir) {
             return Err(CoreError::ProfileExists);
         }
-        let dump = backup::open(bytes, backup_passphrase)?;
+        let mut dump = backup::open(bytes, backup_passphrase)?;
+        // Ledger ops are loaded without signature checks at every unlock, so
+        // nothing unsigned or mislabelled may get into the store from a file.
+        dump.ops.retain(|(conv, hash, bytes)| {
+            SignedOp::decode(bytes).is_ok_and(|op| op.op.community == *conv && op.hash() == *hash && op.verify().is_ok())
+        });
         if !dump.kv.iter().any(|(k, _)| k == "root") || !dump.kv.iter().any(|(k, _)| k == "profile") {
             return Err(CoreError::BadInput("this backup does not contain a profile".into()));
         }
@@ -2859,3 +2922,29 @@ fn status_str(s: ConvStatus) -> &'static str {
     }
 }
 
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn lamport_cannot_be_pushed_out_of_range() {
+        // A device that has seen nothing adopts what it is shown, up to the cap.
+        assert_eq!(clamp_lamport(0, 50_000), 50_000);
+        assert_eq!(clamp_lamport(0, u64::MAX), LAMPORT_CAP);
+        // After that, one message moves the clock a bounded distance.
+        assert_eq!(clamp_lamport(10, 11), 11);
+        assert_eq!(clamp_lamport(10, u64::MAX), 10 + LAMPORT_STEP);
+        assert_eq!(clamp_lamport(LAMPORT_CAP, u64::MAX), LAMPORT_CAP);
+        // Stored as i64, so it must stay positive.
+        assert!(clamp_lamport(0, u64::MAX) < i64::MAX as u64);
+    }
+
+    #[test]
+    fn timestamps_stay_inside_the_window() {
+        let now = 100 * 86_400_000;
+        assert_eq!(clamp_ts(now, now), now);
+        assert_eq!(clamp_ts(u64::MAX, now), now + MAX_CLOCK_AHEAD_MS);
+        assert_eq!(clamp_ts(0, now), now - MAX_MESSAGE_AGE_MS);
+    }
+}

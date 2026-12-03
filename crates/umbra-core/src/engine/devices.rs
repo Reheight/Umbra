@@ -651,7 +651,7 @@ impl Core {
         if !st.convs.get(&conv).is_some_and(|c| c.rec.status == ConvStatus::Active) {
             st.convs.remove(&conv);
             st.mls.delete_group(&conv)?;
-            let group = st.mls.join(&acc.welcome)?;
+            let group = st.mls.join_expecting(&acc.welcome, &conv)?;
             self.save_mls(st);
             let persona = self.inner.root.community_persona(&conv, pd.seed.linked);
             let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
