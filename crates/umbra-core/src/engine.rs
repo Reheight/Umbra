@@ -60,6 +60,44 @@ const LAMPORT_CAP: u64 = 1 << 62;
 const MAX_MESSAGE_AGE_MS: u64 = 15 * 86_400_000;
 const MAX_CLOCK_AHEAD_MS: u64 = 60_000;
 
+/// KeyPackages published for one purpose that may still be in use, newest last.
+type PublishedKeyPackages = Vec<(u64, Vec<u8>)>;
+/// How long a published KeyPackage stays usable. Whoever lets us in uses the
+/// latest one they were shown, but may already be acting on an earlier one.
+const KEY_PACKAGE_KEEP_MS: u64 = 15 * 60_000;
+
+/// Make a KeyPackage for `purpose`, forgetting those made for it that have
+/// gone unused for [`KEY_PACKAGE_KEEP_MS`]. A device that keeps asking to be
+/// let in somewhere publishes a new KeyPackage each time, and the old ones
+/// (with their private keys) must not pile up.
+pub(crate) fn renew_key_package(mls: &Mls, store: &Store, id: &MlsIdentity, purpose: &str) -> Result<Vec<u8>> {
+    let key = format!("kp/{purpose}");
+    let now = now_ms();
+    let mut list: PublishedKeyPackages = store.get(&key).ok().flatten().unwrap_or_default();
+    list.retain(|(made, old)| {
+        let keep = now.saturating_sub(*made) < KEY_PACKAGE_KEEP_MS;
+        if !keep {
+            let _ = mls.discard_key_package(old);
+        }
+        keep
+    });
+    let kp = mls.key_package(id)?;
+    list.push((now, kp.clone()));
+    store.put(&key, &list)?;
+    Ok(kp)
+}
+
+/// Forget every unused KeyPackage published for purposes under `prefix`.
+pub(crate) fn drop_key_packages(mls: &Mls, store: &Store, prefix: &str) -> Result<()> {
+    for k in store.keys_with_prefix(&format!("kp/{prefix}"))? {
+        for (_, old) in store.get::<PublishedKeyPackages>(&k).ok().flatten().unwrap_or_default() {
+            let _ = mls.discard_key_package(&old);
+        }
+        store.delete(&k)?;
+    }
+    Ok(())
+}
+
 /// The Lamport value we accept from a message, given our own clock.
 fn clamp_lamport(local: u64, claimed: u64) -> u64 {
     // A device that has seen nothing yet takes the first value it is shown.
@@ -312,9 +350,17 @@ impl Core {
             .map_err(|_| CoreError::NotFound("root secret"))?;
         let root = RootSecret::from_bytes(root_bytes);
         let profile: Profile = store.get("profile")?.ok_or(CoreError::NoProfile)?;
+        // MLS state is one row per key. A profile from an older version, or
+        // one just restored from a backup, still has it as a single value:
+        // move it into rows once.
         let provider = match store.get_raw("mls")? {
-            Some(b) => UmbraMlsProvider::restore(&b)?,
-            None => UmbraMlsProvider::default(),
+            Some(b) => {
+                let p = UmbraMlsProvider::restore(&b)?;
+                let (rows, _) = p.take_changes();
+                store.mls_import(&rows)?;
+                p
+            }
+            None => UmbraMlsProvider::from_rows(store.mls_load()?),
         };
         let mls = Mls::new(provider);
 
@@ -387,7 +433,8 @@ impl Core {
                     dm_requests,
                     routes: HashMap::new(),
                     profile,
-                    period: period_of(now_ms()),
+                    // Zero, so that the first tick does the daily upkeep.
+                    period: 0,
                 }),
                 net: PMutex::new(None),
                 hop: PMutex::new(None),
@@ -570,7 +617,14 @@ impl Core {
             }
             if period_of(now) != st.period {
                 st.period = period_of(now);
+                self.prune_routing(st);
                 self.refresh_subscriptions(st);
+                // Cursors for mailboxes nobody watches any more.
+                let routes = &st.routes;
+                let _ = self.inner.store.prune_cursors(|m| routes.contains_key(m));
+                self.trim_file_cache();
+                self.check_stored_rows(st);
+                let _ = self.inner.store.reclaim(u32::MAX);
             }
             let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
             self.refresh_blocklists(st, now);
@@ -675,6 +729,41 @@ impl Core {
         Ok(())
     }
 
+    /// Drop routing secrets that were replaced so long ago that no relay
+    /// still holds anything sent under them.
+    fn prune_routing(&self, st: &mut St) {
+        let today = st.period;
+        for c in st.convs.values_mut() {
+            let r = &c.rec.routing;
+            let n = r.len();
+            let keep: Vec<(u64, [u8; 32])> =
+                r.iter().enumerate().filter(|(i, _)| i + 1 == n || r[i + 1].0 + 16 > today).map(|(_, e)| *e).collect();
+            if keep.len() != n {
+                c.rec.routing = keep;
+                self.save_conv(c);
+            }
+        }
+    }
+
+    /// Compare every conversation's rows with their sealed summary, off the
+    /// main loop, and say so if something was removed or replaced on disk.
+    fn check_stored_rows(&self, st: &St) {
+        let convs: Vec<(ConvId, String)> = st.convs.iter().map(|(id, c)| (*id, c.name())).collect();
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            for (id, name) in convs {
+                if let Ok(false) = inner.store.verify_rows(&id) {
+                    tracing::warn!(conv = %hx(&id), "stored rows do not match their summary");
+                    let _ = inner.events.send(CoreEvent::Notice {
+                        level: "warn",
+                        text: format!("Stored data for {name} was changed outside Umbra: messages or records may be missing."),
+                    });
+                    let _ = inner.store.accept_rows(&id);
+                }
+            }
+        });
+    }
+
     // ------------------------------------------------------------------
     // persistence helpers
 
@@ -687,8 +776,10 @@ impl Core {
     /// MLS state MUST hit disk before any ciphertext produced from it leaves
     /// the device; otherwise a crash could reuse a ratchet generation.
     fn save_mls(&self, st: &St) {
-        if let Err(e) = self.inner.store.put_raw("mls", &st.mls.provider.snapshot()) {
+        let (puts, dels) = st.mls.provider.take_changes();
+        if let Err(e) = self.inner.store.mls_apply(&puts, &dels) {
             tracing::error!(error = %e, "failed to persist MLS state");
+            st.mls.provider.put_back(puts, dels);
         }
     }
 
@@ -2368,16 +2459,27 @@ impl Core {
             let mut st = self.inner.st.lock().await;
             let active = st.convs.get(&id).is_some_and(|c| c.rec.status == ConvStatus::Active);
             let outs = if active { self.author_op(&mut st, &id, OpKind::Leave).map(|(_, o)| o).unwrap_or_default() } else { vec![] };
+            // Nothing of this conversation stays on the device: its groups,
+            // its records, its messages, ledger and cached files.
             if let Some(c) = st.convs.remove(&id) {
                 for ch in c.chans.keys() {
                     let _ = st.mls.delete_group(&chans::chan_group_id(&id, ch));
                 }
             }
-            for k in self.inner.store.keys_with_prefix(&format!("chan/{}/", hx(&id)))? {
+            let _ = st.mls.delete_group(&id);
+            let h = hx(&id);
+            for k in self.inner.store.keys_with_prefix(&format!("chan/{h}/"))? {
                 self.inner.store.delete(&k)?;
             }
-            self.inner.store.delete(&format!("conv/{}", hx(&id)))?;
+            drop_key_packages(&st.mls, &self.inner.store, &format!("chan/{h}/"))?;
+            drop_key_packages(&st.mls, &self.inner.store, &format!("dev/{h}"))?;
+            for k in [format!("conv/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
+                self.inner.store.delete(&k)?;
+            }
+            self.inner.blocklists.lock().remove(&id);
+            self.save_mls(&st);
             self.inner.store.delete_conversation(&id)?;
+            let _ = self.inner.store.reclaim(u32::MAX);
             self.forget_friend(&id);
             self.refresh_subscriptions(&mut st);
             outs
@@ -2705,11 +2807,24 @@ impl Core {
             chunks: chunks.len() as u32,
             sha3: umbra_crypto::hash(&[&data]),
         };
-        let _ = self.inner.store.put_raw(&format!("file/{}", hx(&att.sha3)), &data);
+        let _ = self.inner.store.file_put(&att.sha3, &id, &data, now_ms());
+        self.trim_file_cache();
         let caption = if caption.trim().is_empty() { String::new() } else { caption.trim().to_owned() };
         let sent = self.post_chat(conv, channel_id, caption, None, vec![att]).await?;
         self.reinvite(conv, if sent.text.is_empty() { "Sent a file" } else { &sent.text }).await;
         Ok(sent)
+    }
+
+    /// Keep cached attachments within the size this device allows.
+    fn trim_file_cache(&self) {
+        let cap = self.prefs().file_cache_mb as u64 * 1024 * 1024;
+        match self.inner.store.file_evict(cap) {
+            Ok(n) if n > 0 => {
+                let _ = self.inner.store.reclaim(u32::MAX);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not trim the attachment cache"),
+        }
     }
 
     /// Download (or read from cache) and decrypt an attachment.
@@ -2725,8 +2840,7 @@ impl Core {
             }
             (sm.attachments.get(index as usize).cloned().ok_or(CoreError::NotFound("attachment"))?, c.relays())
         };
-        let cache_key = format!("file/{}", hx(&att.sha3));
-        if let Some(b) = self.inner.store.get_raw(&cache_key)? {
+        if let Some(b) = self.inner.store.file_get(&att.sha3, &id, now_ms())? {
             self.check_blocked(&id, &b)?;
             return Ok((att.name, att.mime, b));
         }
@@ -2750,7 +2864,8 @@ impl Core {
             return Err(CoreError::Denied("attachment failed integrity check".into()));
         }
         self.check_blocked(&id, &data)?;
-        let _ = self.inner.store.put_raw(&cache_key, &data);
+        let _ = self.inner.store.file_put(&att.sha3, &id, &data, now_ms());
+        self.trim_file_cache();
         Ok((att.name, att.mime, data))
     }
 

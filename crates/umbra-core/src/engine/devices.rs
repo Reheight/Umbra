@@ -475,7 +475,7 @@ impl Core {
         let pd = st.pending_devices.get(conv)?.clone();
         let persona = self.inner.root.community_persona(&pd.seed.id, pd.seed.linked);
         let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
-        let key_package = st.mls.key_package(&mid).ok()?;
+        let key_package = renew_key_package(&st.mls, &self.inner.store, &mid, &format!("dev/{}", hx(conv))).ok()?;
         self.save_mls(st);
         let now = now_ms();
         if let Some(p) = st.pending_devices.get_mut(conv) {

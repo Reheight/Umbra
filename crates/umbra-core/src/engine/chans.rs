@@ -135,7 +135,8 @@ impl Core {
                 }
                 // Ask to be let in.
                 if now.saturating_sub(chan.rec.asked) > KP_RETRY_MS {
-                    match st.mls.key_package(&conv.mid) {
+                    let purpose = format!("chan/{}/{}", hx(id), hx(&channel));
+                    match renew_key_package(&st.mls, &self.inner.store, &conv.mid, &purpose) {
                         Ok(kp) => {
                             chan.rec.asked = now;
                             if chan.rec.first_asked == 0 {

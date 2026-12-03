@@ -112,6 +112,9 @@ pub struct Prefs {
     pub node_port: u16,
     /// Use other communities' emojis in DMs (their pictures go to the DM).
     pub share_emojis_in_dms: bool,
+    /// The most disk space cached attachments may take on this device, in
+    /// MiB. The least recently opened files are dropped first.
+    pub file_cache_mb: u32,
 }
 
 impl Prefs {
@@ -139,6 +142,7 @@ impl Default for Prefs {
             relay_for_others: true,
             node_port: 7711,
             share_emojis_in_dms: false,
+            file_cache_mb: 2048,
         }
     }
 }

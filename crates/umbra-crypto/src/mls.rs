@@ -11,17 +11,15 @@
 //! All handshake and application messages use `PURE_CIPHERTEXT` wire format,
 //! so relays can't see who joined or left.
 
-use std::collections::HashMap;
-
 use openmls::prelude::{tls_codec::Deserialize as _, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
-use openmls_memory_storage::MemoryStorage;
 use openmls_traits::{OpenMlsProvider, types::SignatureScheme};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     CryptoError,
+    mls_storage::MemoryStorage,
     identity::Persona,
     sig::{HybridSignature, HybridVerifyingKey},
 };
@@ -35,8 +33,9 @@ fn mls_err(e: impl std::fmt::Debug) -> CryptoError {
     CryptoError::Mls(format!("{e:?}"))
 }
 
-/// OpenMLS provider: libcrux crypto plus an in-memory store that we snapshot,
-/// encrypt and persist through `umbra-store`.
+/// OpenMLS provider: libcrux crypto plus an in-memory store. The caller
+/// persists it through `umbra-store`, one sealed row per storage key, writing
+/// only what [`take_changes`](Self::take_changes) reports.
 pub struct UmbraMlsProvider {
     crypto: CryptoProvider,
     storage: MemoryStorage,
@@ -63,6 +62,9 @@ impl OpenMlsProvider for UmbraMlsProvider {
     }
 }
 
+/// Stored rows to write, and keys to delete.
+pub type Changes = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
 impl UmbraMlsProvider {
     /// Serialize all MLS state (to be encrypted at rest by the caller).
     pub fn snapshot(&self) -> Vec<u8> {
@@ -72,11 +74,40 @@ impl UmbraMlsProvider {
         postcard::to_stdvec(&entries).expect("serializable")
     }
 
+    /// Rebuild from a [`snapshot`](Self::snapshot). Every key counts as
+    /// changed, so the next save writes all of it.
     pub fn restore(bytes: &[u8]) -> Result<Self, CryptoError> {
         let entries: Vec<(Vec<u8>, Vec<u8>)> = postcard::from_bytes(bytes)?;
         let p = Self::default();
-        *p.storage.values.write().expect("lock") = entries.into_iter().collect::<HashMap<_, _>>();
+        {
+            let mut values = p.storage.values.write().expect("lock");
+            for (k, v) in entries {
+                values.insert(k, v);
+            }
+        }
         Ok(p)
+    }
+
+    /// Rebuild from the rows as they are on disk: nothing counts as changed.
+    pub fn from_rows(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        let p = Self::default();
+        p.storage.values.write().expect("lock").load(rows);
+        p
+    }
+
+    /// The rows to write and the keys to delete since the last call.
+    pub fn take_changes(&self) -> Changes {
+        self.storage.values.write().expect("lock").take_changes()
+    }
+
+    /// Put back changes whose save failed, so the next save retries them.
+    pub fn put_back(&self, puts: Vec<(Vec<u8>, Vec<u8>)>, dels: Vec<Vec<u8>>) {
+        self.storage.values.write().expect("lock").mark(puts.into_iter().map(|(k, _)| k).chain(dels));
+    }
+
+    /// Total size of the stored state, in bytes.
+    pub fn size(&self) -> usize {
+        self.storage.values.read().expect("lock").iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 }
 
@@ -210,6 +241,24 @@ impl Mls {
             .build(CIPHERSUITE, &self.provider, &id.signer, id.credential.clone())
             .map_err(mls_err)?;
         MlsMessageOut::from(kp.key_package().clone()).to_bytes().map_err(mls_err)
+    }
+
+    /// Forget a KeyPackage we published that will not be used after all,
+    /// with its private keys. A KeyPackage that a Welcome consumed is already
+    /// gone, and this does nothing.
+    pub fn discard_key_package(&self, bytes: &[u8]) -> Result<(), CryptoError> {
+        use openmls_traits::storage::StorageProvider as _;
+        let (kp, _) = self.parse_key_package(bytes)?;
+        let r = kp.hash_ref(self.provider.crypto()).map_err(mls_err)?;
+        // If a Welcome consumed it, its leaf key is the one we now use in
+        // that group: there is nothing left to forget, and that key must stay.
+        let unused: Option<KeyPackageBundle> = self.provider.storage().key_package(&r).map_err(mls_err)?;
+        if unused.is_none() {
+            return Ok(());
+        }
+        self.provider.storage().delete_key_package(&r).map_err(mls_err)?;
+        self.provider.storage().delete_encryption_key_pair(kp.leaf_node().encryption_key()).map_err(mls_err)?;
+        Ok(())
     }
 
     pub fn create_group(&self, id: &MlsIdentity, group_id: &[u8]) -> Result<MlsGroup, CryptoError> {
@@ -603,6 +652,69 @@ mod tests {
         // And b, now alone on its own epoch, cannot post as a.
         let fake = b.mls.encrypt(&mut gb, &b.id, b"i am a").unwrap();
         assert!(c.mls.process(&mut gc, &fake).is_err());
+    }
+
+    #[test]
+    fn only_changed_keys_are_saved() {
+        let a = client();
+        let mut g1 = a.mls.create_group(&a.id, b"g1").unwrap();
+        let _g2 = a.mls.create_group(&a.id, b"g2").unwrap();
+        let (first, _) = a.mls.provider.take_changes();
+        assert!(!first.is_empty());
+        assert!(a.mls.provider.take_changes().0.is_empty(), "nothing changed since");
+
+        // A message in one group touches a few of that group's keys only.
+        let _ = a.mls.encrypt(&mut g1, &a.id, b"x").unwrap();
+        let (puts, dels) = a.mls.provider.take_changes();
+        assert!(!puts.is_empty() && puts.len() < first.len());
+        assert!(dels.is_empty());
+
+        // Rows loaded from disk rebuild the same state, with nothing to save.
+        let mut rows = first;
+        for (k, v) in puts {
+            rows.retain(|(rk, _)| *rk != k);
+            rows.push((k, v));
+        }
+        let again = Mls::new(UmbraMlsProvider::from_rows(rows));
+        assert!(again.provider.take_changes().0.is_empty());
+        assert_eq!(again.load_group(b"g1").unwrap().unwrap().epoch(), g1.epoch());
+
+        // Deleting a group reports its keys as deletions.
+        a.mls.delete_group(b"g2").unwrap();
+        let (_, dels) = a.mls.provider.take_changes();
+        assert!(!dels.is_empty());
+
+        // A failed save is retried.
+        let _ = a.mls.encrypt(&mut g1, &a.id, b"y").unwrap();
+        let (puts, dels) = a.mls.provider.take_changes();
+        let n = puts.len();
+        a.mls.provider.put_back(puts, dels);
+        assert_eq!(a.mls.provider.take_changes().0.len(), n);
+    }
+
+    #[test]
+    fn unused_key_packages_can_be_discarded() {
+        let a = client();
+        let base = a.mls.provider.size();
+        let kp = a.mls.key_package(&a.id).unwrap();
+        assert!(a.mls.provider.size() > base);
+        a.mls.discard_key_package(&kp).unwrap();
+        assert_eq!(a.mls.provider.size(), base);
+        // Discarding again is harmless.
+        a.mls.discard_key_package(&kp).unwrap();
+
+        // A KeyPackage that was used to join is left alone: its leaf key is
+        // the one the device now holds in that group.
+        let b = client();
+        let used = b.mls.key_package(&b.id).unwrap();
+        let mut ga = a.mls.create_group(&a.id, b"g").unwrap();
+        let out = a.mls.add_members(&mut ga, &a.id, &[a.mls.parse_key_package(&used).unwrap().0]).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        let mut gb = b.mls.join(out.welcome.as_ref().unwrap()).unwrap();
+        b.mls.discard_key_package(&used).unwrap();
+        let up = a.mls.self_update(&mut ga, &a.id).unwrap();
+        a.mls.merge_pending(&mut ga).unwrap();
+        assert!(matches!(b.mls.process(&mut gb, &up.commit).unwrap(), Incoming::Commit { .. }));
     }
 
     #[test]
