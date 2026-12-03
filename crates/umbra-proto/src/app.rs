@@ -103,4 +103,13 @@ pub enum CallKind {
     /// community's relays and `secret` (hex) names the room and labels each
     /// member's streams there.
     Sfu { relay: String, secret: String },
+    /// Joining a call. `kem` is a public key made for this call only; signals
+    /// meant for the sender alone are sealed to it.
+    Hello { video: bool, kem: umbra_crypto::kem::XWingPublicKey },
+    /// The sender's key for this call, for someone who does not have it yet.
+    /// `reply` asks for theirs in return.
+    Key { kem: umbra_crypto::kem::XWingPublicKey, reply: bool },
+    /// A signal for one member (an offer, answer or ICE candidate), sealed to
+    /// their call key so the rest of the group cannot read it.
+    Sealed(umbra_crypto::kem::SealedBox),
 }

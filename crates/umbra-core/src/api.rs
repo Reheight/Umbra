@@ -692,6 +692,10 @@ impl From<umbra_proto::CallKind> for CallSignalDto {
             K::State { muted, video, screen } => Self::State { muted, video, screen },
             K::Heartbeat => Self::Heartbeat,
             K::Sfu { relay, secret } => Self::Sfu { relay, secret },
+            K::Hello { video, .. } => Self::Join { video },
+            // Key exchange and sealed signals are handled inside the engine
+            // and never reach the UI in this form.
+            K::Key { .. } | K::Sealed(_) => Self::Heartbeat,
         }
     }
 }

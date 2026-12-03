@@ -534,7 +534,7 @@ impl Core {
         let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::ChanApp { channel, data: ct });
         let relays = conv.relays();
         self.save_mls(st);
-        Ok(Out { relays, env, gossip: true })
+        Ok(Out { relays, env, gossip: false })
     }
 
     /// Flag private channels whose keys this device does not hold yet.

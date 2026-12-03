@@ -24,12 +24,38 @@ pub enum RelayError {
     Decode(#[from] postcard::Error),
     #[error("bad url: {0}")]
     Url(String),
+    #[error("networking is off: {0}")]
+    Blocked(String),
 }
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Build an HTTP client, optionally routed through SOCKS5 (`socks5h://` makes
-/// the proxy resolve DNS, which is needed for Tor and .onion relays).
+/// A SOCKS5 proxy address as the clients here need it: `socks5h://host:port`,
+/// where the `h` makes the proxy look names up (so no DNS query leaves this
+/// machine, and `.onion` relays work). A bare `host:port` and `socks5://` are
+/// accepted and mean the same. Anything else is refused rather than guessed
+/// at: a proxy setting that is quietly ignored would expose the address it
+/// was set to hide.
+pub fn normalize_proxy(proxy: &str) -> Result<url::Url, RelayError> {
+    let p = proxy.trim();
+    let bad = |why: &str| RelayError::Proxy(format!("{why} (expected socks5h://host:port)"));
+    let rest = match p.split_once("://") {
+        None => p,
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") => rest,
+        Some(_) => return Err(bad("only SOCKS5 proxies are supported")),
+    };
+    let u = url::Url::parse(&format!("socks5h://{rest}")).map_err(|_| bad("not a proxy address"))?;
+    if u.host_str().is_none_or(str::is_empty) || u.port().is_none() {
+        return Err(bad("the proxy needs a host and a port"));
+    }
+    if u.path().len() > 1 || u.query().is_some() || u.fragment().is_some() {
+        return Err(bad("not a proxy address"));
+    }
+    Ok(u)
+}
+
+/// Build an HTTP client, optionally routed through SOCKS5 (see
+/// [`normalize_proxy`]).
 pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> {
     crate::init_tls();
     let mut b = reqwest::Client::builder()
@@ -38,7 +64,7 @@ pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> 
         .user_agent("umbra")
         .pool_max_idle_per_host(4);
     if let Some(p) = socks5 {
-        b = b.proxy(reqwest::Proxy::all(p).map_err(RelayError::Http)?);
+        b = b.proxy(reqwest::Proxy::all(normalize_proxy(p)?.as_str()).map_err(RelayError::Http)?);
     }
     Ok(b.build()?)
 }
@@ -149,8 +175,8 @@ impl RelayClient {
         match &self.socks5 {
             None => Ok(tokio_tungstenite::connect_async(url.as_str()).await?.0),
             Some(proxy) => {
-                let p = url::Url::parse(proxy).map_err(|e| RelayError::Proxy(e.to_string()))?;
-                let paddr = format!("{}:{}", p.host_str().unwrap_or("127.0.0.1"), p.port().unwrap_or(9050));
+                let p = normalize_proxy(proxy)?;
+                let paddr = format!("{}:{}", p.host_str().unwrap_or_default(), p.port().unwrap_or_default());
                 let host = url.host_str().ok_or_else(|| RelayError::Url("no host".into()))?.to_owned();
                 let port = url.port_or_known_default().unwrap_or(443);
                 let s = tokio_socks::tcp::Socks5Stream::connect(paddr.as_str(), (host.as_str(), port))
@@ -199,4 +225,24 @@ pub async fn fetch_text(socks5: Option<&str>, url: &str, max: usize) -> Result<S
         body.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_addresses_are_normalised_or_refused() {
+        for ok in ["127.0.0.1:9050", " 127.0.0.1:9050 ", "socks5://127.0.0.1:9050", "socks5h://127.0.0.1:9050", "SOCKS5://127.0.0.1:9050"] {
+            assert_eq!(normalize_proxy(ok).unwrap().as_str(), "socks5h://127.0.0.1:9050", "{ok}");
+        }
+        assert_eq!(normalize_proxy("user:pw@localhost:1080").unwrap().as_str(), "socks5h://user:pw@localhost:1080");
+        assert_eq!(normalize_proxy("[::1]:9050").unwrap().port(), Some(9050));
+        for bad in ["", "127.0.0.1", "http://127.0.0.1:8080", "https://proxy:443", "socks4://127.0.0.1:9050", "socks5h://:9050", "127.0.0.1:9050/path", "not a proxy"] {
+            assert!(normalize_proxy(bad).is_err(), "{bad}");
+        }
+        // The clients refuse a bad address instead of connecting without it.
+        assert!(http_client(Some("http://127.0.0.1:8080")).is_err());
+        assert!(http_client(Some("127.0.0.1:9050")).is_ok());
+    }
 }

@@ -17,8 +17,8 @@ async fn spawn_relay() -> String {
 async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
     let settings = Settings {
         relays: vec![relay.to_owned()],
-        // Relay-only for deterministic tests (no mDNS/gossip between test clients).
-        anonymity: Anonymity::High,
+        // Relays only: direct peer-to-peer never starts on its own.
+        anonymity: Anonymity::Standard,
         ..Default::default()
     };
     let (core, mnemonic) =

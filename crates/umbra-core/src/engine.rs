@@ -20,7 +20,7 @@ use umbra_ledger::{
 };
 use umbra_net::{NetConfig, NetEvent, NetHub, Source, hub::CursorFn};
 use umbra_proto::{
-    AppBody, AppMessage, Attachment, CallSignal, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
+    AppBody, AppMessage, Attachment, CallKind, CallSignal, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
 };
 use umbra_store::{SlotInfo, SlotParams, Store, Unlock};
@@ -149,6 +149,8 @@ struct Inner {
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
     /// Last accepted message time per (conversation, channel, sender), for slowmode.
     slowmode: PMutex<HashMap<(ConvId, ChannelId, MemberId), u64>>,
+    /// Calls this device is in, by (conversation, voice channel).
+    calls: PMutex<HashMap<(ConvId, ChannelId), calls::CallSession>>,
     /// This device, as created (its ID and leaf kind never change).
     device: DeviceEntry,
     /// Every device linked to this identity, this one included.
@@ -345,6 +347,7 @@ impl Core {
                 muted: PMutex::new(muted),
                 blocklists: PMutex::new(blocklists),
                 slowmode: PMutex::new(HashMap::new()),
+                calls: PMutex::new(HashMap::new()),
                 device,
                 devices: PMutex::new(registry),
                 pairing: PMutex::new(None),
@@ -376,19 +379,14 @@ impl Core {
         if let Some(old) = self.inner.net.lock().take() {
             old.shutdown();
         }
-        let high = settings.anonymity == Anonymity::High;
-        let cfg = NetConfig {
-            socks5: settings.socks5.clone().filter(|s| !s.trim().is_empty()),
-            p2p: !high,
-            p2p_bootstrap: settings.p2p_bootstrap.clone(),
-        };
-        if high && cfg.socks5.is_none() {
-            self.emit(CoreEvent::Notice {
-                level: "warn",
-                text: "High anonymity is on but no SOCKS5 proxy is set: relays can see your IP. Set the Tor proxy in Settings."
-                    .into(),
-            });
+        let socks5 = settings.socks5.clone().filter(|s| !s.trim().is_empty());
+        let blocked = net_blocked(&settings);
+        if let Some(why) = &blocked {
+            self.emit(CoreEvent::Notice { level: "error", text: format!("Umbra is offline: {why}") });
         }
+        // Direct peer-to-peer (gossip, LAN discovery) shows this device's
+        // address to other members, so it never starts on its own.
+        let cfg = NetConfig { socks5, p2p: false, p2p_bootstrap: vec![], blocked };
         let weak = Arc::downgrade(&self.inner);
         let cursors: CursorFn = Arc::new(move |relay: &str, mb: &MailboxId| {
             weak.upgrade().and_then(|i| i.store.cursor(relay, mb).ok()).unwrap_or(0)
@@ -476,6 +474,9 @@ impl Core {
     /// Start a background fetch for every community whose blocklist policy
     /// changed or whose copy is stale. Fetches go through the configured proxy.
     fn refresh_blocklists(&self, st: &St, now: u64) {
+        if net_blocked(&st.profile.settings).is_some() {
+            return;
+        }
         let socks5 = st.profile.settings.socks5.clone().filter(|s| !s.trim().is_empty());
         let mut bl = self.inner.blocklists.lock();
         for (id, conv) in &st.convs {
@@ -511,6 +512,11 @@ impl Core {
                 let mut hashes = HashSet::new();
                 let mut ok = true;
                 for url in &lists {
+                    if !blocklist_url_ok(url) {
+                        tracing::warn!("blocklist skipped: its address must be https");
+                        ok = false;
+                        continue;
+                    }
                     match umbra_net::relay::fetch_text(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
                         Ok(text) => hashes.extend(parse_blocklist(&text)),
                         Err(e) => {
@@ -1236,17 +1242,62 @@ impl Core {
                     return Handled::Done;
                 }
                 let me = conv.my_id();
-                if sender != me
-                    && (sig.to.is_none() || sig.to == Some(me))
-                    && state.can_connect(&sender, &sig.channel, now_ms())
-                {
+                if sender == me || !(sig.to.is_none() || sig.to == Some(me)) || !state.can_connect(&sender, &sig.channel, now_ms()) {
+                    return Handled::Done;
+                }
+                let from_name = state.members[&sender].shown_name().to_owned();
+                let (channel, call_id, now) = (sig.channel, sig.call_id, now_ms());
+                // Replies to send to the sender alone, and what the UI gets.
+                let mut replies = Vec::new();
+                let shown = {
+                    let mut calls = self.inner.calls.lock();
+                    let mut session = calls.get_mut(&(*id, channel));
+                    match sig.kind {
+                        CallKind::Hello { video, kem } => {
+                            if let Some(s) = session.as_deref_mut() {
+                                replies.push(CallKind::Key { kem: s.public(), reply: false });
+                                replies.extend(s.learn(id, &channel, &me, sender, kem, now));
+                            }
+                            Some(CallKind::Join { video })
+                        }
+                        CallKind::Key { kem, reply } => {
+                            if let Some(s) = session.as_deref_mut() {
+                                if reply {
+                                    replies.push(CallKind::Key { kem: s.public(), reply: false });
+                                }
+                                replies.extend(s.learn(id, &channel, &me, sender, kem, now));
+                            }
+                            None
+                        }
+                        CallKind::Sealed(sealed) if sig.to == Some(me) => session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)),
+                        // Connection details arrive sealed or not at all.
+                        CallKind::Sealed(_) | CallKind::Offer { .. } | CallKind::Answer { .. } | CallKind::Ice { .. } => None,
+                        other => {
+                            // Someone in the call whose key we never got: ask.
+                            if !matches!(other, CallKind::Leave)
+                                && let Some(s) = session.as_deref_mut()
+                                && s.should_ask(&sender, now)
+                            {
+                                replies.push(CallKind::Key { kem: s.public(), reply: true });
+                            }
+                            Some(other)
+                        }
+                    }
+                };
+                for kind in replies {
+                    match self.send_app(st, id, AppBody::Call(CallSignal { channel, call_id, to: Some(sender), kind })) {
+                        Ok(o) => outs.push(o),
+                        Err(e) => tracing::debug!(error = %e, "call key reply"),
+                    }
+                }
+                if let Some(kind) = shown {
                     self.emit(CoreEvent::Call {
                         conv: hx(id),
-                        channel: hx(&sig.channel),
-                        call_id: hx(&sig.call_id),
+                        channel: hx(&channel),
+                        call_id: hx(&call_id),
                         from: hx(&sender),
-                        from_name: state.members[&sender].shown_name().to_owned(),
-                        signal: sig.kind.into(),
+                        from_name,
+                        signal: kind.into(),
                     });
                 }
             }
@@ -1414,7 +1465,7 @@ impl Core {
         let env = conv.rec.current_routing().seal(period_of(now_ms()), &Wire::MlsApp(ct));
         let relays = conv.relays();
         self.save_mls(st);
-        Ok((Out { relays, env, gossip: true }, msg.id))
+        Ok((Out { relays, env, gossip: false }, msg.id))
     }
 
     fn put_message(&self, conv: &ConvId, m: &StoredMessage) {
@@ -1660,6 +1711,9 @@ impl Core {
     }
 
     pub async fn update_settings(&self, s: Settings) -> Result<()> {
+        if let Some(p) = s.socks5.as_deref().filter(|p| !p.trim().is_empty()) {
+            umbra_net::relay::normalize_proxy(p).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        }
         {
             let mut st = self.inner.st.lock().await;
             st.profile.settings = s;
@@ -2191,8 +2245,7 @@ impl Core {
     pub async fn typing(&self, conv: &str, channel: &str) -> Result<()> {
         let channel: ChannelId = unhex(channel)?;
         self.with_conv_out(conv, |core, st, id| {
-            let mut out = core.send_app(st, id, AppBody::Typing { channel })?;
-            out.gossip = true;
+            let out = core.send_app(st, id, AppBody::Typing { channel })?;
             Ok(((), vec![out]))
         })
         .await
@@ -2444,7 +2497,34 @@ impl Core {
             if !s.perms(&c.my_id()).allows(Perms::CONNECT_VOICE) {
                 return Err(CoreError::Denied("you can't join voice here".into()));
             }
-            let out = core.send_app(st, id, AppBody::Call(CallSignal { channel, call_id, to, kind: signal.into() }))?;
+            let me = c.my_id();
+            // Nothing but relayed addresses leaves this device.
+            let Some(kind) = calls::sanitize(signal.into()) else { return Ok(((), vec![])) };
+            let key = (*id, channel);
+            let kind = {
+                let mut calls = core.inner.calls.lock();
+                match (kind, to) {
+                    (CallKind::Join { video }, None) => {
+                        let session = calls::CallSession::new();
+                        let kem = session.public();
+                        calls.insert(key, session);
+                        Some(CallKind::Hello { video, kem })
+                    }
+                    (CallKind::Leave, _) => {
+                        calls.remove(&key);
+                        Some(CallKind::Leave)
+                    }
+                    (kind, None) => Some(kind),
+                    // For one member: sealed to their key for this call, or
+                    // held until that key arrives.
+                    (kind, Some(to)) => {
+                        let session = calls.get_mut(&key).ok_or_else(|| CoreError::Denied("you are not in this call".into()))?;
+                        session.seal_or_hold(id, &channel, &me, &to, kind, now_ms())?
+                    }
+                }
+            };
+            let Some(kind) = kind else { return Ok(((), vec![])) };
+            let out = core.send_app(st, id, AppBody::Call(CallSignal { channel, call_id, to, kind }))?;
             Ok(((), vec![out]))
         })
         .await
@@ -2455,6 +2535,33 @@ impl Core {
         if let Some(n) = self.inner.net.lock().take() {
             n.shutdown();
         }
+    }
+}
+
+/// Why these settings allow no connections at all, if they do not: a proxy
+/// that is required but missing, or one whose address cannot be used. Going
+/// ahead without it would show relays the address it is there to hide.
+fn net_blocked(s: &Settings) -> Option<String> {
+    match s.socks5.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => umbra_net::relay::normalize_proxy(p).err().map(|e| format!("the proxy setting cannot be used ({e}). Fix it in Settings.")),
+        None if s.anonymity == Anonymity::High => {
+            Some("High anonymity needs a SOCKS5 proxy (Tor) and none is set. Set one in Settings.".into())
+        }
+        None => None,
+    }
+}
+
+/// Shared blocklists are fetched by every member, so the address must not be
+/// readable or changeable on the way: `https`, or an onion service. Plain
+/// `http` is left for this machine only (development).
+fn blocklist_url_ok(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    match (u.scheme(), u.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d.ends_with(".onion") || d == "localhost",
+        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
+        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        _ => false,
     }
 }
 

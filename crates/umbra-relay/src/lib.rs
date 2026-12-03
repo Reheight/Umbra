@@ -601,3 +601,12 @@ async fn ws_session(r: Shared, sock: WebSocket) {
     }
     r.metrics.ws_clients.fetch_sub(1, Ordering::Relaxed);
 }
+
+/// Cap the media libraries' logging at warnings, whatever `RUST_LOG` asks
+/// for. Their debug output names the socket address of every caller, and a
+/// relay must not be one environment variable away from keeping that.
+pub fn quiet_media_logs(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    ["turn", "stun", "str0m", "str0m_proto", "webrtc_util", "webrtc"]
+        .into_iter()
+        .fold(filter, |f, target| f.add_directive(format!("{target}=warn").parse().expect("valid directive")))
+}

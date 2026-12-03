@@ -61,7 +61,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+    tracing_subscriber::fmt().with_env_filter(umbra_relay::quiet_media_logs(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))).init();
     let a = Args::parse();
     let need_ip = || a.public_ip.ok_or_else(|| anyhow::anyhow!("--public-ip is required with --turn-listen and --sfu-listen"));
     let turn = match a.turn_listen {

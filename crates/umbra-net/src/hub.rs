@@ -24,6 +24,10 @@ pub struct NetConfig {
     pub p2p: bool,
     /// libp2p multiaddrs to dial at startup.
     pub p2p_bootstrap: Vec<String>,
+    /// When set, nothing may connect anywhere, and this says why (for
+    /// example: a proxy is required and none is configured). Better no
+    /// network than one that shows the address the user meant to hide.
+    pub blocked: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +72,17 @@ pub struct NetHub {
 impl NetHub {
     pub fn new(cfg: NetConfig, cursors: CursorFn) -> Result<(Self, mpsc::Receiver<NetEvent>), RelayError> {
         let (events, rx) = mpsc::channel(8192);
-        let http = http_client(cfg.socks5.as_deref())?;
+        let mut cfg = cfg;
+        let http = match http_client(cfg.socks5.as_deref()) {
+            Ok(h) => h,
+            // A proxy address that cannot be used: stay offline.
+            Err(e @ RelayError::Proxy(_)) => {
+                cfg.blocked.get_or_insert(e.to_string());
+                cfg.socks5 = None;
+                http_client(None)?
+            }
+            Err(e) => return Err(e),
+        };
         let (mailboxes, _) = watch::channel(Arc::new(HashSet::new()));
         let hub = Self {
             inner: Arc::new(Inner {
@@ -84,7 +98,7 @@ impl NetHub {
             }),
         };
         #[cfg(feature = "p2p")]
-        if hub.inner.cfg.p2p {
+        if hub.inner.cfg.p2p && hub.inner.cfg.blocked.is_none() {
             match crate::p2p::spawn(hub.inner.cfg.p2p_bootstrap.clone(), hub.inner.events.clone()) {
                 Ok(h) => *hub.inner.p2p.lock() = Some(h),
                 Err(e) => tracing::warn!(error = %e, "p2p disabled: failed to start"),
@@ -98,7 +112,20 @@ impl NetHub {
     }
 
     /// Reconcile the set of relays we maintain live connections to.
+    /// Why nothing may connect, if so.
+    pub fn blocked(&self) -> Option<&str> {
+        self.inner.cfg.blocked.as_deref()
+    }
+
+    fn check_open(&self) -> Result<(), RelayError> {
+        match self.blocked() {
+            Some(why) => Err(RelayError::Blocked(why.to_owned())),
+            None => Ok(()),
+        }
+    }
+
     pub fn set_relays(&self, urls: &[String]) {
+        let urls = if self.blocked().is_some() { &[] } else { urls };
         let wanted: HashSet<String> = urls.iter().map(|u| u.trim_end_matches('/').to_owned()).collect();
         let mut relays = self.inner.relays.lock();
         relays.retain(|url, h| {
@@ -155,6 +182,7 @@ impl NetHub {
     /// TURN/STUN entries and forwarder availability for one relay:
     /// `(host, turn credentials, forwards media)`.
     pub async fn media_offer(&self, relay: &str) -> Result<(String, Option<umbra_proto::relay_api::TurnCreds>, bool), RelayError> {
+        self.check_open()?;
         let (client, cache) = self.client(relay);
         let host = client.media_host().ok_or_else(|| RelayError::Url("not reachable for media".into()))?;
         let info = client.info().await?;
@@ -165,6 +193,7 @@ impl NetHub {
 
     /// Join a relay's forwarding room. Returns the SDP answer.
     pub async fn sfu_join(&self, relay: &str, room: &[u8; 32], sid: &str, offer: &str) -> Result<String, RelayError> {
+        self.check_open()?;
         let (client, cache) = self.client(relay);
         let bits = Self::pow_bits(&client, &cache).await?;
         client.sfu_join(room, sid, offer, bits).await
@@ -172,6 +201,7 @@ impl NetHub {
 
     /// Write to one relay. Returns the relay-assigned sequence number.
     pub async fn post(&self, relay: &str, mailbox: MailboxId, blob: Vec<u8>) -> Result<u64, RelayError> {
+        self.check_open()?;
         let (client, cache) = self.client(relay);
         let bits = Self::pow_bits(&client, &cache).await?;
         client.post(mailbox, blob, bits).await
@@ -204,6 +234,7 @@ impl NetHub {
 
     /// One-off fetch from a specific relay (used for attachment chunks).
     pub async fn fetch(&self, relay: &str, req: &FetchRequest) -> Result<umbra_proto::relay_api::FetchResponse, RelayError> {
+        self.check_open()?;
         self.client(relay).0.fetch(req).await
     }
 

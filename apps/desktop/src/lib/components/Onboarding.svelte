@@ -12,7 +12,7 @@
 	let pass2 = $state('');
 	let phrase = $state('');
 	let anonymity = $state<Anonymity>('standard');
-	let socks = $state('127.0.0.1:9050');
+	let socks = $state('socks5h://127.0.0.1:9050');
 	let relays = $state('http://127.0.0.1:7700');
 	let mnemonic = $state('');
 	let saved = $state(false);
@@ -233,7 +233,7 @@
 				<fieldset>
 					<legend class="label">Network anonymity</legend>
 					<div class="grid grid-cols-2 gap-2">
-						{#each [['standard', 'Standard', 'Relays + direct P2P. Fast.'], ['high', 'High', 'Tor only, no P2P, relay-only calls.']] as [v, t, d] (v)}
+						{#each [['standard', 'Standard', 'Through relays. Members never see your IP; relays do.'], ['high', 'High', 'Also through Tor. Offline unless the proxy works.']] as [v, t, d] (v)}
 							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
 								<input type="radio" class="sr-only" bind:group={anonymity} value={v} />
 								<div class="font-semibold">{t}</div>

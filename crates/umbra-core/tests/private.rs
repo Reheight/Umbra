@@ -18,7 +18,7 @@ async fn spawn_relay() -> String {
 }
 
 async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
-    let settings = Settings { relays: vec![relay.to_owned()], anonymity: Anonymity::High, ..Default::default() };
+    let settings = Settings { relays: vec![relay.to_owned()], anonymity: Anonymity::Standard, ..Default::default() };
     Core::create(&dir.path().join(name), "test-pass", name, settings, PassphraseParams::TEST).await.unwrap().0
 }
 

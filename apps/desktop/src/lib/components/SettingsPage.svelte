@@ -61,7 +61,6 @@
 	let s = $state<Settings>(structuredClone($state.snapshot(app.profile!.settings)));
 	let relays = $state(s.relays.join('\n'));
 	let ice = $state(s.iceServers.join('\n'));
-	let boot = $state(s.p2pBootstrap.join('\n'));
 
 	const lines = (t: string) =>
 		t
@@ -75,7 +74,7 @@
 	}
 
 	async function saveNetwork() {
-		const settings: Settings = { ...s, relays: lines(relays), iceServers: lines(ice), p2pBootstrap: lines(boot), socks5: s.anonymity === 'high' ? s.socks5 || '127.0.0.1:9050' : s.socks5 || null };
+		const settings: Settings = { ...s, relays: lines(relays), iceServers: lines(ice), p2pBootstrap: [], socks5: s.socks5?.trim() || (s.anonymity === 'high' ? 'socks5h://127.0.0.1:9050' : null) };
 		const ok = await app.try(async () => {
 			await app.call('update_settings', { settings });
 			return true;
@@ -164,7 +163,7 @@
 					</div>
 					<span class="label">Anonymity level</span>
 					<div class="mb-4 grid grid-cols-2 gap-2">
-						{#each [['standard', 'Standard', 'Relays and direct P2P (mDNS, DHT, hole punching). Peers can see your IP.'], ['high', 'High', 'All relay traffic through Tor. P2P off. Calls only through TURN relays.']] as [v, t, d] (v)}
+						{#each [['standard', 'Standard', 'Everything goes through relays. Other members never see your IP address; the relays you use do.'], ['high', 'High', 'As Standard, and all relay traffic goes through your proxy (Tor). Without a working proxy Umbra stays offline.']] as [v, t, d] (v)}
 							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {s.anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
 								<input type="radio" class="sr-only" bind:group={s.anonymity} value={v} />
 								<div class="font-semibold">{t}</div>
@@ -172,22 +171,19 @@
 							</label>
 						{/each}
 					</div>
-					<label class="label" for="socks">SOCKS5 proxy (Tor)</label>
-					<input id="socks" class="input mb-4 font-mono text-sm" bind:value={s.socks5} placeholder="127.0.0.1:9050" />
+					<label class="label" for="socks">SOCKS5 proxy (Tor or your own)</label>
+					<input id="socks" class="input font-mono text-sm" bind:value={s.socks5} placeholder="socks5h://127.0.0.1:9050" />
+					<p class="mt-1 mb-4 text-xs text-muted">Optional in Standard, required in High. If it is set and cannot be reached, Umbra does not connect at all. A system-wide VPN needs no setting here. Call media does not pass through a proxy: the relay carrying a call sees your IP address, other callers do not.</p>
 					<div class="grid grid-cols-2 gap-3">
 						<label class="block"
 							><span class="label">Default relays</span>
 							<textarea class="input h-24 resize-none font-mono text-xs" bind:value={relays}></textarea>
 						</label>
 						<label class="block"
-							><span class="label">ICE / TURN servers</span>
+							><span class="label">Extra TURN servers</span>
 							<textarea class="input h-24 resize-none font-mono text-xs" bind:value={ice} placeholder="turn:user:pass@host:3478"></textarea>
 						</label>
 					</div>
-					<label class="mt-3 block"
-						><span class="label">P2P bootstrap peers</span>
-						<textarea class="input h-14 resize-none font-mono text-xs" bind:value={boot} placeholder="/ip4/…/tcp/…/p2p/…"></textarea>
-					</label>
 					<div class="mt-4 rounded-lg bg-bg-0 p-3 text-xs">
 						<div class="label">Live status</div>
 						{#each app.status.relays as [url, ok] (url)}
@@ -199,7 +195,6 @@
 						{:else}
 							<div class="text-faint">No relays connected</div>
 						{/each}
-						<div class="mt-1 text-muted">{app.status.peers} P2P peer{app.status.peers === 1 ? '' : 's'}</div>
 					</div>
 					<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={saveNetwork}>Apply</button></div>
 				{:else if tab === 'security'}

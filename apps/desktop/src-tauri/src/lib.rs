@@ -339,9 +339,9 @@ async fn call_signal(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
-        .with_env_filter(
+        .with_env_filter(umbra_relay::quiet_media_logs(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,umbra_core=info".into()),
-        )
+        ))
         .init();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())

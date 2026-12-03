@@ -9,6 +9,10 @@
 // carrying a random secret; the room and each member's stream label derive
 // from it, so the relay cannot tell which community or member a stream is.
 //
+// Nobody in a call learns another member's IP address. Member-to-member
+// connections only use relayed (TURN) addresses, and the offers, answers and
+// candidates that set them up are sealed to the one member they are for.
+//
 // To avoid offer glare, for each pair the member with the smaller id offers.
 // Newcomers broadcast `join`; everyone already in the call answers with a
 // directed `heartbeat` so the newcomer learns who is there.
@@ -67,6 +71,8 @@ function mediaError(e: unknown, what: string): string {
 	if (name === 'NotReadableError' || name === 'AbortError') return `The ${what} is in use by another app or could not be started.`;
 	return `The ${what} is unavailable: ${e instanceof Error ? e.message : e}`;
 }
+
+const isTurn = (u: string) => /^turns?:/i.test(u.trim());
 
 const supportsScript = typeof window !== 'undefined' && 'RTCRtpScriptTransform' in window;
 const supportsStreams = typeof window !== 'undefined' && 'createEncodedStreams' in (globalThis.RTCRtpSender?.prototype ?? {});
@@ -194,6 +200,14 @@ class CallController {
 			app.toast('warn', `This call already has ${MESH_LIMIT} people, and none of this community's relays forwards media for larger calls.`);
 			return;
 		}
+		// Calls never connect member to member directly: that would show each
+		// person's IP address to the others. Without a relay to carry the
+		// media there is no call.
+		const hasTurn = !!servers?.ice.some((i) => i.urls.some(isTurn)) || !!app.profile?.settings.iceServers.some(isTurn);
+		if (!hasTurn && !servers?.sfu.length) {
+			app.toast('error', 'Calls are unavailable here: none of this community\'s relays carries call media (TURN or forwarding). Umbra does not connect callers directly, because that would show them each other\'s IP address.');
+			return;
+		}
 		if (!(await this.ensure(withVideo ? ['mic', 'cam'] : ['mic']))) return;
 		this.connecting = true;
 		try {
@@ -237,15 +251,9 @@ class CallController {
 		await this.signal(null, { type: 'join', video: withVideo });
 		this.timers.push(setInterval(() => this.tick(), HEARTBEAT_MS));
 		this.connecting = false;
-		// One person too many for a mesh: move the call to a forwarder.
-		if (occupants >= MESH_LIMIT && this.mode === 'mesh') await this.startSfu();
-		const s = app.profile?.settings;
-		const hasTurn = this.servers.ice.some((i) => i.urls.some((u) => u.startsWith('turn'))) || !!s?.iceServers.some((u) => u.startsWith('turn'));
-		if (s?.anonymity === 'high' && !hasTurn) {
-			app.toast('warn', 'High anonymity only connects calls through a TURN server, and none of this community\'s relays runs one. Add one in Settings or peers cannot connect.');
-		} else if (s && !hasTurn && s.iceServers.length === 0) {
-			app.toast('info', 'No relay here offers TURN: calls only connect between peers that can reach each other directly (for example on the same network).');
-		}
+		// One person too many for a mesh, or no TURN relay to build a mesh
+		// through: use a forwarder.
+		if ((occupants >= MESH_LIMIT || !hasTurn) && this.mode === 'mesh') await this.startSfu();
 	}
 
 	async leave() {
@@ -545,16 +553,27 @@ class CallController {
 		this.receivers.delete(id);
 	}
 
-	private rtcConfig(): RTCConfiguration & { encodedInsertableStreams?: boolean } {
+	/**
+	 * Member-to-member connections are relay-only, always: no local or public
+	 * address of this device is gathered for them, let alone sent. (The core
+	 * checks again and drops anything that is not a relayed candidate.)
+	 *
+	 * The connection to a forwarder is to the relay itself, which sees this
+	 * device's address on the packets whatever is done here. It uses no ICE
+	 * servers, and the core removes the local candidates from the offer.
+	 */
+	private rtcConfig(forwarder = false): RTCConfiguration & { encodedInsertableStreams?: boolean } {
 		const s = app.profile?.settings;
-		const mine = (s?.iceServers ?? []).map((u) => {
+		// STUN entries are left out: they only reveal this device's address.
+		const mine = (s?.iceServers ?? []).filter(isTurn).map((u) => {
 			// turn:user:pass@host:port
 			const m = /^(turns?):([^:@]+):([^@]+)@(.+)$/.exec(u);
 			return m ? { urls: `${m[1]}:${m[4]}`, username: m[2], credential: m[3] } : { urls: u };
 		});
+		const relayed = this.servers.ice.map((i) => ({ ...i, urls: i.urls.filter(isTurn) })).filter((i) => i.urls.length);
 		const cfg: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
-			iceServers: [...mine, ...this.servers.ice],
-			iceTransportPolicy: s?.anonymity === 'high' ? 'relay' : 'all',
+			iceServers: forwarder ? [] : [...mine, ...relayed],
+			iceTransportPolicy: forwarder ? 'all' : 'relay',
 			bundlePolicy: 'max-bundle'
 		};
 		if (!supportsScript) cfg.encodedInsertableStreams = true;
@@ -604,7 +623,7 @@ class CallController {
 		try {
 			await this.loadLabels();
 			if (gen !== this.sfuGen) return;
-			const pc = new RTCPeerConnection(this.rtcConfig());
+			const pc = new RTCPeerConnection(this.rtcConfig(true));
 			this.sfuPc = pc;
 			// The forwarder offers other people's tracks over this channel.
 			const dc = pc.createDataChannel('umbra');
@@ -684,7 +703,9 @@ class CallController {
 	private makePc(p: Peer): RTCPeerConnection {
 		const pc = new RTCPeerConnection(this.rtcConfig());
 		pc.onicecandidate = (ev) => {
-			if (ev.candidate) this.signal(p.id, { type: 'ice', candidate: JSON.stringify(ev.candidate.toJSON()) }).catch(() => {});
+			// Relayed candidates only (and the empty end-of-candidates mark).
+			const c = ev.candidate;
+			if (c && (c.candidate === '' || c.type === 'relay' || / typ relay( |$)/.test(c.candidate))) this.signal(p.id, { type: 'ice', candidate: JSON.stringify(c.toJSON()) }).catch(() => {});
 		};
 		pc.onconnectionstatechange = () => {
 			p.state = pc.connectionState;
