@@ -47,6 +47,8 @@ pub struct HostConfig {
     pub ttl_days: u64,
     /// Storage cap in MB; 0 = none.
     pub max_mb: u64,
+    /// Carry attachments. Off saves most of the storage a relay uses.
+    pub files: bool,
     pub pow_bits: u32,
     pub policy_url: String,
     pub turn: bool,
@@ -71,6 +73,7 @@ impl Default for HostConfig {
             name: "umbra-relay".into(),
             ttl_days: 14,
             max_mb: 2048,
+            files: true,
             pow_bits: 14,
             policy_url: String::new(),
             turn: false,
@@ -321,6 +324,7 @@ impl RelayHost {
             turn,
             sfu,
             max_total_bytes: cfg.max_mb * 1024 * 1024,
+            files: cfg.files,
             ..Default::default()
         })
         .map_err(e)?;

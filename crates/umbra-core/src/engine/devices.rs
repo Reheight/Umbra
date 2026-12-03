@@ -539,23 +539,9 @@ impl Core {
         history: bool,
         outs: &mut Vec<Out>,
     ) {
-        let now = now_ms();
         let Some(conv) = st.convs.get(id) else { return };
         let relays = conv.relays();
-        let accept = JoinAccept {
-            welcome: welcome.unwrap_or_default(),
-            community: *id,
-            genesis: conv.rec.genesis,
-            routing: conv.rec.current_routing(),
-            relays: relays.clone(),
-            ledger: conv.ledger.ops().cloned().collect(),
-            is_dm: conv.rec.is_dm,
-        };
-        outs.push(Out {
-            relays: relays.clone(),
-            env: reply_routing(&reply_secret).seal(period_of(now), &Wire::JoinAccept(Box::new(accept))),
-            gossip: false,
-        });
+        outs.extend(self.join_accept_outs(st, id, welcome.unwrap_or_default(), &reply_secret));
         if history {
             outs.extend(self.history_outs(st, id, relays));
         }
@@ -595,26 +581,7 @@ impl Core {
     }
 
     async fn import_history(&self, conv: ConvId, key: [u8; 32], chunks: u32, sha3: [u8; 32], relays: Vec<String>) -> Result<()> {
-        let net = self.net().ok_or(CoreError::Net("offline".into()))?;
-        let rs = file_routing(&key);
-        let mut data = Vec::new();
-        for i in 0..chunks as u64 {
-            let mb = rs.mailbox(i);
-            let mut got = None;
-            for r in &relays {
-                if let Ok(resp) = net.fetch(r, &FetchRequest { wants: vec![(mb, 0)], limit: 1 }).await
-                    && let Some(b) = resp.blobs.into_iter().next()
-                    && let Ok(Wire::Chunk(c)) = rs.open(i, &Envelope { mailbox: mb, blob: b.blob })
-                {
-                    got = Some(c);
-                    break;
-                }
-            }
-            data.extend(got.ok_or(CoreError::Net("history is no longer on the relay".into()))?);
-        }
-        if umbra_crypto::hash(&[&data]) != sha3 {
-            return Err(CoreError::Denied("history failed its integrity check".into()));
-        }
+        let data = self.fetch_chunks(&key, chunks, &relays, &sha3).await?;
         let rows: Vec<Vec<u8>> = postcard::from_bytes(&data).map_err(|e| CoreError::BadInput(e.to_string()))?;
         let mut st = self.inner.st.lock().await;
         let mut added = 0usize;
@@ -643,31 +610,34 @@ impl Core {
     /// A sibling added this device to a conversation.
     pub(super) fn on_device_reply(&self, st: &mut St, conv: ConvId, period: u64, env: &Envelope) -> Result<()> {
         let Some(pd) = st.pending_devices.get(&conv).cloned() else { return Ok(()) };
-        let Wire::JoinAccept(acc) = reply_routing(&pd.reply_secret).open(period, env)? else { return Ok(()) };
-        let acc = *acc;
+        match reply_routing(&pd.reply_secret).open(period, env)? {
+            Wire::JoinAccept(acc) => self.finish_device_join(st, conv, (*acc).into()),
+            Wire::JoinAcceptV4(head) => {
+                self.spawn_admission(*head, move |core, st, adm| core.finish_device_join(st, conv, adm));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn finish_device_join(&self, st: &mut St, conv: ConvId, mut acc: Admission) -> Result<()> {
+        let Some(pd) = st.pending_devices.get(&conv).cloned() else { return Ok(()) };
         if acc.community != pd.seed.id || acc.genesis != pd.seed.genesis {
             return Err(CoreError::Denied("device welcome for a different conversation".into()));
         }
         if !st.convs.get(&conv).is_some_and(|c| c.rec.status == ConvStatus::Active) {
-            st.convs.remove(&conv);
-            st.mls.delete_group(&conv)?;
-            let group = st.mls.join_expecting(&acc.welcome, &conv)?;
-            self.save_mls(st);
             let persona = self.inner.root.community_persona(&conv, pd.seed.linked);
             let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
-            let mut ledger = Ledger::new(conv, acc.genesis);
-            let mut ops = acc.ledger;
-            ops.sort_by_key(|o| o.op.lamport);
-            for op in ops {
-                if ledger.insert(op.clone()).is_ok() {
-                    self.inner.store.put_op(&conv, &op.hash(), &op.encode())?;
-                }
-            }
+            // The ledger first: a join that fails uses up the key package.
+            let ledger = acc.ledger()?;
             if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
-                st.mls.delete_group(&conv)?;
-                self.save_mls(st);
                 return Err(CoreError::Denied("device welcome for a conversation we are not a member of".into()));
             }
+            st.convs.remove(&conv);
+            st.mls.delete_group(&conv)?;
+            let group = acc.join(&st.mls)?;
+            self.save_mls(st);
+            self.save_ledger(&conv, &ledger)?;
             let now = now_ms();
             let rec = ConvRecord {
                 id: conv,

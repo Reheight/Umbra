@@ -179,6 +179,15 @@ impl NetHub {
         Ok(b)
     }
 
+    /// What a relay says about itself: limits, retention, what it carries.
+    pub async fn info(&self, relay: &str) -> Result<umbra_proto::relay_api::RelayInfo, RelayError> {
+        self.check_open()?;
+        let (client, cache) = self.client(relay);
+        let info = client.info().await?;
+        *cache.lock() = Some(info.pow_bits.min(28));
+        Ok(info)
+    }
+
     /// TURN/STUN entries and forwarder availability for one relay:
     /// `(host, turn credentials, forwards media)`.
     pub async fn media_offer(&self, relay: &str) -> Result<(String, Option<umbra_proto::relay_api::TurnCreds>, bool), RelayError> {

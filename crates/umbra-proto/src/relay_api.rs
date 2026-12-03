@@ -34,7 +34,24 @@ pub struct RelayInfo {
     /// The relay keeps a directory of hop-network nodes.
     #[serde(default)]
     pub nodes: bool,
+    /// The relay carries attachment chunks. When false it refuses blobs
+    /// over [`SMALL_BLOB`], which still leaves room for every message.
+    #[serde(default = "yes")]
+    pub files: bool,
+    /// Most blobs kept per mailbox before the oldest are dropped. 0 = not stated.
+    #[serde(default)]
+    pub max_per_mailbox: u64,
+    /// Total storage before the oldest blobs are dropped. 0 = no cap, or not stated.
+    #[serde(default)]
+    pub max_total_bytes: u64,
 }
+
+fn yes() -> bool {
+    true
+}
+
+/// The largest blob a relay that carries no files still accepts.
+pub const SMALL_BLOB: usize = 256 * 1024 + 4096;
 
 /// Mailbox value that proof of work for the node directory is bound to.
 pub const NODES_POW_TAG: MailboxId = *b"umbra-relay-node-directory-pow\0\0";

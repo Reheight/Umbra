@@ -57,6 +57,9 @@ struct Args {
     /// Storage cap in megabytes; the oldest blobs are dropped to make room. 0 = none.
     #[arg(long, env = "UMBRA_RELAY_MAX_MB", default_value_t = 0)]
     max_mb: u64,
+    /// Refuse attachment chunks. Messages, joins and calls still work.
+    #[arg(long, env = "UMBRA_RELAY_NO_FILES")]
+    no_files: bool,
 }
 
 #[tokio::main]
@@ -82,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
         turn,
         sfu,
         max_total_bytes: a.max_mb * 1024 * 1024,
+        files: !a.no_files,
         ..Default::default()
     })?;
     relay.start_media().await?;

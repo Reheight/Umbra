@@ -66,6 +66,17 @@ pub struct RelayConfig {
     pub max_total_bytes: u64,
     /// Keep a directory of hop-network nodes (in memory only).
     pub nodes: bool,
+    /// Carry attachment chunks. When false, blobs over
+    /// [`umbra_proto::relay_api::SMALL_BLOB`] are refused: messages, joins
+    /// and calls still work, files do not.
+    pub files: bool,
+}
+
+impl RelayConfig {
+    /// The largest blob this relay accepts.
+    pub fn blob_cap(&self) -> usize {
+        if self.files { self.max_blob } else { self.max_blob.min(umbra_proto::relay_api::SMALL_BLOB) }
+    }
 }
 
 impl Default for RelayConfig {
@@ -83,6 +94,7 @@ impl Default for RelayConfig {
             sfu: None,
             max_total_bytes: 0,
             nodes: true,
+            files: true,
         }
     }
 }
@@ -354,7 +366,7 @@ impl Relay {
 }
 
 pub fn router(relay: Shared) -> Router {
-    let max = relay.cfg.max_blob;
+    let max = relay.cfg.blob_cap();
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/ip", get(caller_ip))
@@ -407,12 +419,15 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
         name: r.cfg.name.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         pow_bits: r.cfg.pow_bits,
-        max_blob: r.cfg.max_blob,
+        max_blob: r.cfg.blob_cap(),
         ttl_secs: r.cfg.ttl_secs,
         policy_url: r.cfg.policy_url.clone(),
         turn: r.turn.get().is_some(),
         sfu: r.sfu.get().is_some(),
         nodes: r.cfg.nodes,
+        files: r.cfg.files,
+        max_per_mailbox: r.cfg.max_per_mailbox as u64,
+        max_total_bytes: r.cfg.max_total_bytes,
     })
 }
 
@@ -428,7 +443,7 @@ async fn caller_ip(req: Request) -> Response {
 
 async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(mailbox) = parse32(&mb) else { return (StatusCode::BAD_REQUEST, "bad mailbox").into_response() };
-    if body.len() > r.cfg.max_blob {
+    if body.len() > r.cfg.blob_cap() {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let nonce = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());

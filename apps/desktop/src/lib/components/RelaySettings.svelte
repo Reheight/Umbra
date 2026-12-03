@@ -226,7 +226,14 @@
 				<label class="text-xs text-muted">Proof of work (bits)<input class="input mt-1" type="number" min="8" max="24" bind:value={cfg.powBits} /></label>
 				<label class="text-xs text-muted">Policy page (optional)<input class="input mt-1" placeholder="https://…" bind:value={cfg.policyUrl} /></label>
 			</div>
-			<p class="mt-2 text-xs text-faint">When storage is full the oldest envelopes are dropped. Higher proof of work slows spam and every sender a little.</p>
+			<label class="mt-3 flex items-center gap-2 text-sm">
+				<input type="checkbox" bind:checked={cfg.files} />
+				Carry attachments
+			</label>
+			<p class="mt-2 text-xs text-faint">
+				When storage is full the oldest envelopes are dropped. Higher proof of work slows spam and every sender a little. Without attachments a relay
+				needs far less space: messages, joins and calls still work, and communities that use it are told files will not send through it.
+			</p>
 		</section>
 
 		<!-- Calls -->

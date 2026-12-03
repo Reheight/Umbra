@@ -11,7 +11,10 @@
 //! All handshake and application messages use `PURE_CIPHERTEXT` wire format,
 //! so relays can't see who joined or left.
 
-use openmls::prelude::{tls_codec::Deserialize as _, *};
+use openmls::prelude::{
+    tls_codec::{Deserialize as _, Serialize as _},
+    *,
+};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{OpenMlsProvider, types::SignatureScheme};
@@ -313,6 +316,38 @@ impl Mls {
         })
     }
 
+    /// Like [`Mls::add_members`], but the Welcome does not carry the tree of
+    /// members. In a large group the tree is far bigger than one envelope:
+    /// send [`Mls::export_tree`] (taken after the commit is merged) to the
+    /// new member another way, for [`Mls::join_with_tree`].
+    pub fn add_members_lean(
+        &self,
+        group: &mut MlsGroup,
+        id: &MlsIdentity,
+        key_packages: &[KeyPackage],
+    ) -> Result<CommitOut, CryptoError> {
+        let bundle = group
+            .commit_builder()
+            .propose_adds(key_packages.iter().cloned())
+            .load_psks(self.provider.storage())
+            .map_err(mls_err)?
+            .use_ratchet_tree_extension(false)
+            .build(self.provider.rand(), self.provider.crypto(), &id.signer, |_| true)
+            .map_err(mls_err)?
+            .stage_commit(&self.provider)
+            .map_err(mls_err)?;
+        let welcome = bundle.to_welcome_msg().ok_or_else(|| CryptoError::Mls("no welcome".into()))?;
+        Ok(CommitOut {
+            commit: bundle.into_commit().to_bytes().map_err(mls_err)?,
+            welcome: Some(welcome.to_bytes().map_err(mls_err)?),
+        })
+    }
+
+    /// The group's tree of members, for a Welcome made without it.
+    pub fn export_tree(&self, group: &MlsGroup) -> Result<Vec<u8>, CryptoError> {
+        group.export_ratchet_tree().tls_serialize_detached().map_err(mls_err)
+    }
+
     pub fn remove_members(
         &self,
         group: &mut MlsGroup,
@@ -404,13 +439,24 @@ impl Mls {
         self.join_inner(welcome, Some(group_id))
     }
 
+    /// Join from a Welcome that came without the tree. The tree is checked
+    /// against the hash the Welcome signs, so it can come from anywhere.
+    pub fn join_with_tree(&self, welcome: &[u8], group_id: &[u8], tree: &[u8]) -> Result<MlsGroup, CryptoError> {
+        let tree = RatchetTreeIn::tls_deserialize_exact(tree).map_err(mls_err)?;
+        self.join_tree(welcome, Some(group_id), Some(tree))
+    }
+
     fn join_inner(&self, welcome: &[u8], expect: Option<&[u8]>) -> Result<MlsGroup, CryptoError> {
+        self.join_tree(welcome, expect, None)
+    }
+
+    fn join_tree(&self, welcome: &[u8], expect: Option<&[u8]>, tree: Option<RatchetTreeIn>) -> Result<MlsGroup, CryptoError> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(mls_err)?;
         let w = match msg.extract() {
             MlsMessageBodyIn::Welcome(w) => w,
             _ => return Err(CryptoError::Mls("not a welcome".into())),
         };
-        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None).map_err(mls_err)?;
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, tree).map_err(mls_err)?;
         if let Some(id) = expect
             && staged.group_context().group_id().as_slice() != id
         {
@@ -690,6 +736,28 @@ mod tests {
         let n = puts.len();
         a.mls.provider.put_back(puts, dels);
         assert_eq!(a.mls.provider.take_changes().0.len(), n);
+    }
+
+    #[test]
+    fn a_welcome_can_leave_the_tree_out() {
+        let (a, b, c) = (client(), client(), client());
+        let mut g = a.mls.create_group(&a.id, &[9; 32]).unwrap();
+        let kps = [
+            a.mls.parse_key_package(&b.mls.key_package(&b.id).unwrap()).unwrap().0,
+            a.mls.parse_key_package(&c.mls.key_package(&c.id).unwrap()).unwrap().0,
+        ];
+        let full = a.mls.add_members(&mut g, &a.id, &kps).unwrap().welcome.unwrap();
+        a.mls.clear_pending(&mut g).unwrap();
+        let lean = a.mls.add_members_lean(&mut g, &a.id, &kps).unwrap().welcome.unwrap();
+        a.mls.merge_pending(&mut g).unwrap();
+        assert!(lean.len() + 5000 < full.len(), "{} vs {}", lean.len(), full.len());
+        let tree = a.mls.export_tree(&g).unwrap();
+        let gb = b.mls.join_with_tree(&lean, &[9; 32], &tree).unwrap();
+        assert_eq!(b.mls.member_ids(&gb).len(), 3);
+        assert_eq!(b.mls.epoch(&gb), a.mls.epoch(&g));
+        // Another group's tree does not pass for this one.
+        let other = a.mls.create_group(&a.id, &[8; 32]).unwrap();
+        assert!(c.mls.join_with_tree(&lean, &[9; 32], &a.mls.export_tree(&other).unwrap()).is_err());
     }
 
     #[test]

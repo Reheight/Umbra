@@ -116,6 +116,11 @@ pub enum Wire {
     /// Sealed (X-Wing) to a contact's inbox: a [`crate::DirectBody`], sent
     /// from someone's contact card.
     FriendInvite(SealedBox),
+    // ---- v4. Append only. ----
+    /// Like [`Wire::JoinAccept`] for an upgraded community: the ledger and
+    /// the group's tree of members come separately, in chunks, so a join
+    /// does not have to fit one envelope.
+    JoinAcceptV4(Box<JoinAcceptV4>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -140,6 +145,33 @@ pub struct JoinAccept {
     pub relays: Vec<String>,
     pub ledger: Vec<SignedOp>,
     pub is_dm: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinAcceptV4 {
+    /// A Welcome without the tree of members.
+    #[serde(with = "serde_bytes")]
+    pub welcome: Vec<u8>,
+    pub community: [u8; 32],
+    pub genesis: OpHash,
+    pub routing: RoutingSecret,
+    pub relays: Vec<String>,
+    pub is_dm: bool,
+    /// A [`JoinBundle`], sealed in chunks like an attachment under this key.
+    pub bundle_key: [u8; 32],
+    pub chunks: u32,
+    pub sha3: [u8; 32],
+}
+
+/// The bulky part of a v4 join.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinBundle {
+    /// Where the ledger starts, if old ops were dropped.
+    pub snapshot: Option<umbra_ledger::Snapshot>,
+    pub ops: Vec<SignedOp>,
+    /// The MLS tree of members the Welcome refers to.
+    #[serde(with = "serde_bytes")]
+    pub tree: Vec<u8>,
 }
 
 #[cfg(test)]

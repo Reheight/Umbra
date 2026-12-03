@@ -16,7 +16,7 @@ mod ledger;
 mod ops;
 mod state;
 
-pub use ledger::{Founding, InsertOutcome, Ledger, LedgerError};
+pub use ledger::{Founding, InsertOutcome, Ledger, LedgerError, Snapshot};
 pub use ops::*;
 pub use state::*;
 

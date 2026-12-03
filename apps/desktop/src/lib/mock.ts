@@ -223,6 +223,7 @@ const relayHost = {
 		name: 'umbra-relay',
 		ttlDays: 14,
 		maxMb: 2048,
+		files: true,
 		powBits: 14,
 		policyUrl: '',
 		turn: false,

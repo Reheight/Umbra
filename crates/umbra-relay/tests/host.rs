@@ -89,3 +89,45 @@ async fn reports_caller_ip_and_stops_cleanly() {
     // The port is free again.
     tokio::net::TcpListener::bind(addr).await.expect("port released");
 }
+
+#[tokio::test]
+async fn a_relay_without_files_says_so_and_refuses_large_blobs() {
+    use umbra_proto::relay_api::{RelayInfo, SMALL_BLOB};
+    let relay = Relay::new(RelayConfig { files: false, pow_bits: 0, ..Default::default() }).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r2 = relay.clone();
+    tokio::spawn(async move { umbra_relay::serve(listener, r2).await.unwrap() });
+
+    let body = get(addr, "/v1/info").await;
+    let info: RelayInfo = serde_json::from_str(&body[body.find('{').unwrap()..=body.rfind('}').unwrap()]).unwrap();
+    assert!(!info.files);
+    assert_eq!(info.max_blob, SMALL_BLOB);
+    assert!(info.max_per_mailbox > 0);
+    // An older relay's answer has none of the new fields: files are assumed.
+    let old: RelayInfo =
+        serde_json::from_str(r#"{"name":"r","version":"0.3.0","pow_bits":14,"max_blob":2101248,"ttl_secs":1209600,"policy_url":""}"#).unwrap();
+    assert!(old.files && old.max_per_mailbox == 0);
+
+    let post = |len: usize| async move {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/mbox/{} HTTP/1.1
+Host: x
+x-umbra-pow: 0
+Content-Length: {len}
+Connection: close
+
+",
+            "07".repeat(32)
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        let _ = s.write_all(&vec![7u8; len]).await;
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out).await;
+        out
+    };
+    assert!(post(SMALL_BLOB).await.starts_with("HTTP/1.1 200"));
+    assert!(post(SMALL_BLOB + 1).await.starts_with("HTTP/1.1 413"));
+    relay.shutdown().await;
+}

@@ -611,6 +611,8 @@ export interface RelayHostConfig {
 	ttlDays: number;
 	/** Storage cap in MB; 0 = none. */
 	maxMb: number;
+	/** Carry attachments. */
+	files: boolean;
 	powBits: number;
 	policyUrl: string;
 	turn: boolean;

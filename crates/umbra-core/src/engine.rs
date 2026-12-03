@@ -12,11 +12,11 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use umbra_crypto::{
     identity::{ContactCard, Persona, RootSecret},
     kdf::PassphraseParams,
-    mls::{Incoming, Mls, MlsIdentity, UmbraMlsProvider},
+    mls::{Incoming, Mls, MlsGroup, MlsIdentity, UmbraMlsProvider},
     sig::fingerprint,
 };
 use umbra_ledger::{
-    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, Perms, SignedOp,
+    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, PROTO_V4, Perms, SignedOp, Snapshot,
 };
 use umbra_net::{
     NetConfig, NetEvent, NetHub, Source,
@@ -24,7 +24,8 @@ use umbra_net::{
     hub::CursorFn,
 };
 use umbra_proto::{
-    AppBody, AppMessage, Attachment, CallKind, CallSignal, DirectBody, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
+    AppBody, AppMessage, Attachment, CallKind, CallSignal, DirectBody, DmInvitePayload, Envelope, Invite, JoinAccept, JoinAcceptV4, JoinBundle,
+    JoinRequest, MailboxId,
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
 };
 use umbra_store::{SlotInfo, SlotParams, Store, Unlock};
@@ -49,6 +50,10 @@ const MAX_RETRY: usize = 2000;
 const COMMIT_TIMEOUT_MS: u64 = 45_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
 const CHUNK: usize = 1024 * 1024 - 64;
+/// Chunk size for what every relay must carry, whether or not it takes files.
+const SMALL_CHUNK: usize = 256 * 1024 - 64;
+/// Most chunks a join bundle may have (about 128 MiB).
+const MAX_BUNDLE_CHUNKS: u32 = 512;
 pub const MAX_FILE: usize = 25 * 1024 * 1024;
 /// A received message may raise our Lamport clock by at most this much, and
 /// the clock never passes [`LAMPORT_CAP`], so one sender cannot wrap it or
@@ -189,6 +194,88 @@ struct Out {
     relays: Vec<String>,
     env: Envelope,
     gossip: bool,
+}
+
+/// What a join accept delivers, in the old format or the chunked one.
+struct Admission {
+    welcome: Vec<u8>,
+    community: ConvId,
+    genesis: OpHash,
+    routing: RoutingSecret,
+    relays: Vec<String>,
+    is_dm: bool,
+    snapshot: Option<Snapshot>,
+    ops: Vec<SignedOp>,
+    /// The MLS tree, when the Welcome came without it.
+    tree: Option<Vec<u8>>,
+}
+
+impl From<JoinAccept> for Admission {
+    fn from(a: JoinAccept) -> Self {
+        Self {
+            welcome: a.welcome,
+            community: a.community,
+            genesis: a.genesis,
+            routing: a.routing,
+            relays: a.relays,
+            is_dm: a.is_dm,
+            snapshot: None,
+            ops: a.ledger,
+            tree: None,
+        }
+    }
+}
+
+impl Admission {
+    fn v4(head: JoinAcceptV4, bundle: JoinBundle) -> Self {
+        Self {
+            welcome: head.welcome,
+            community: head.community,
+            genesis: head.genesis,
+            routing: head.routing,
+            relays: head.relays,
+            is_dm: head.is_dm,
+            snapshot: bundle.snapshot,
+            ops: bundle.ops,
+            tree: Some(bundle.tree),
+        }
+    }
+
+    /// The ledger this accept delivers, with everything checked that can
+    /// be: rooted in the expected genesis, every op signed, and a snapshot
+    /// signed along its spine by the owners of the time.
+    fn ledger(&mut self) -> Result<Ledger> {
+        let mut ledger = match self.snapshot.take() {
+            Some(snap) => Ledger::from_snapshot(self.community, self.genesis, snap, true)
+                .map_err(|e| CoreError::Denied(format!("join accept: {e}")))?,
+            None => Ledger::new(self.community, self.genesis),
+        };
+        let mut ops = std::mem::take(&mut self.ops);
+        ops.sort_by_key(|o| o.op.lamport);
+        for op in ops {
+            let _ = ledger.insert(op);
+        }
+        Ok(ledger)
+    }
+
+    /// Join the MLS group, which must be this community's.
+    fn join(&self, mls: &Mls) -> Result<MlsGroup> {
+        Ok(match &self.tree {
+            Some(tree) => mls.join_with_tree(&self.welcome, &self.community, tree)?,
+            None => mls.join_expecting(&self.welcome, &self.community)?,
+        })
+    }
+}
+
+/// Seal `data` in chunks under `key`, one relay blob each.
+fn seal_chunks(key: &[u8; 32], data: &[u8], size: usize) -> Vec<Envelope> {
+    let rs = file_routing(key);
+    data.chunks(size).enumerate().map(|(i, c)| rs.seal(i as u64, &Wire::Chunk(c.to_vec()))).collect()
+}
+
+/// Whether an attachment's numbers agree with each other and the limits.
+fn attachment_ok(a: &Attachment) -> bool {
+    a.size > 0 && a.size <= MAX_FILE as u64 && a.chunks as u64 == a.size.div_ceil(CHUNK as u64)
 }
 
 struct St {
@@ -381,7 +468,12 @@ impl Core {
                 && mls.has_pending_commit(g) {
                     let _ = mls.clear_pending(g);
                 }
-            let mut ledger = Ledger::new(rec.id, rec.genesis);
+            // Old ops are dropped after checkpoints: then the ledger starts
+            // from the snapshot stored at the time.
+            let snapshot = store.get::<Snapshot>(&format!("snap/{}", hx(&rec.id))).ok().flatten();
+            let mut ledger = snapshot
+                .and_then(|s| Ledger::from_snapshot(rec.id, rec.genesis, s, false).ok())
+                .unwrap_or_else(|| Ledger::new(rec.id, rec.genesis));
             // These ops were verified when they were first received, and the
             // store authenticates every row, so signatures aren't re-checked.
             ledger.load_trusted(store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect());
@@ -964,8 +1056,16 @@ impl Core {
             }
             Route::JoinReply { pending } => {
                 let Some(pj) = st.pending_joins.get(&pending).cloned() else { return Ok(outs) };
-                if let Wire::JoinAccept(acc) = reply_routing(&pj.reply_secret).open(period, env)? {
-                    self.on_join_accept(st, pj, *acc)?;
+                match reply_routing(&pj.reply_secret).open(period, env)? {
+                    Wire::JoinAccept(acc) => self.on_join_accept(st, pj, (*acc).into())?,
+                    Wire::JoinAcceptV4(head) => {
+                        let pending = pj.id;
+                        self.spawn_admission(*head, move |core, st, adm| match st.pending_joins.get(&pending).cloned() {
+                            Some(pj) => core.on_join_accept(st, pj, adm),
+                            None => Ok(()),
+                        });
+                    }
+                    _ => {}
                 }
                 self.inner.store.mark_seen(&env_id, now_ms())?;
             }
@@ -1138,22 +1238,7 @@ impl Core {
                     }
                 };
                 self.save_op(id, &op);
-                let all_ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
-                let accept = JoinAccept {
-                    welcome: p.welcome.unwrap_or_default(),
-                    community: *id,
-                    genesis: conv.rec.genesis,
-                    routing: conv.rec.current_routing(),
-                    relays: conv.relays(),
-                    ledger: all_ops,
-                    is_dm: conv.ledger.state().is_some_and(|s| s.is_dm),
-                };
-                let relays = conv.relays();
-                outs.push(Out {
-                    relays,
-                    env: reply_routing(&reply_secret).seal(period_of(now), &Wire::JoinAccept(Box::new(accept))),
-                    gossip: false,
-                });
+                outs.extend(self.join_accept_outs(st, id, p.welcome.unwrap_or_default(), &reply_secret));
                 if let Ok(o) = self.send_app(st, id, AppBody::Ledger(vec![op])) {
                     outs.push(o);
                 }
@@ -1221,7 +1306,11 @@ impl Core {
             let result = match &intent {
                 Intent::Add { key_package, .. } => match mls.parse_key_package(key_package) {
                     Ok((kp, binding)) if !mls.member_ids(group).contains(&binding.member_id()) => {
-                        mls.add_members(group, &conv.mid, &[kp])
+                        if conv.ledger.state().is_some_and(|s| s.proto >= PROTO_V4) {
+                            mls.add_members_lean(group, &conv.mid, &[kp])
+                        } else {
+                            mls.add_members(group, &conv.mid, &[kp])
+                        }
                     }
                     _ => {
                         self.save_conv(conv);
@@ -1244,7 +1333,11 @@ impl Core {
                         if binding.member_id() == conv.mid.member_id
                             && !mls.leaf_keys(group).contains(&binding.mls_sig_pk) =>
                     {
-                        mls.add_members(group, &conv.mid, &[kp])
+                        if conv.ledger.state().is_some_and(|s| s.proto >= PROTO_V4) {
+                            mls.add_members_lean(group, &conv.mid, &[kp])
+                        } else {
+                            mls.add_members(group, &conv.mid, &[kp])
+                        }
                     }
                     _ => {
                         self.save_conv(conv);
@@ -1348,7 +1441,7 @@ impl Core {
                     ts: msg.ts,
                     text: text.chars().take(8000).collect(),
                     reply_to,
-                    attachments: attachments.into_iter().take(10).collect(),
+                    attachments: attachments.into_iter().filter(attachment_ok).take(10).collect(),
                     edited: None,
                     reactions: BTreeMap::new(),
                     retracted: false,
@@ -1669,7 +1762,120 @@ impl Core {
         Ok(())
     }
 
-    fn on_join_accept(&self, st: &mut St, pj: PendingJoin, acc: JoinAccept) -> Result<()> {
+    /// The envelopes that let a newly added member (or device) in: the old
+    /// single accept, or for an upgraded community the bundle in chunks
+    /// followed by a small accept that points at it.
+    fn join_accept_outs(&self, st: &St, id: &ConvId, welcome: Vec<u8>, reply_secret: &[u8; 32]) -> Vec<Out> {
+        let Some(conv) = st.convs.get(id) else { return vec![] };
+        let period = period_of(now_ms());
+        let relays = conv.relays();
+        let reply = reply_routing(reply_secret);
+        let is_dm = conv.rec.is_dm || conv.ledger.state().is_some_and(|s| s.is_dm);
+        let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
+        let upgraded = conv.ledger.state().is_some_and(|s| s.proto >= PROTO_V4);
+        let tree = conv.group.as_ref().filter(|_| upgraded).and_then(|g| st.mls.export_tree(g).ok());
+        let Some(tree) = tree else {
+            let accept = JoinAccept {
+                welcome,
+                community: *id,
+                genesis: conv.rec.genesis,
+                routing: conv.rec.current_routing(),
+                relays: relays.clone(),
+                ledger: ops,
+                is_dm,
+            };
+            return vec![Out { relays, env: reply.seal(period, &Wire::JoinAccept(Box::new(accept))), gossip: false }];
+        };
+        let bundle = postcard::to_stdvec(&JoinBundle { snapshot: conv.ledger.snapshot(), ops, tree }).expect("serializable");
+        let bundle_key: [u8; 32] = umbra_crypto::random_bytes();
+        let mut outs: Vec<Out> = seal_chunks(&bundle_key, &bundle, SMALL_CHUNK)
+            .into_iter()
+            .map(|env| Out { relays: relays.clone(), env, gossip: false })
+            .collect();
+        let head = JoinAcceptV4 {
+            welcome,
+            community: *id,
+            genesis: conv.rec.genesis,
+            routing: conv.rec.current_routing(),
+            relays: relays.clone(),
+            is_dm,
+            bundle_key,
+            chunks: outs.len() as u32,
+            sha3: umbra_crypto::hash(&[&bundle]),
+        };
+        outs.push(Out { relays, env: reply.seal(period, &Wire::JoinAcceptV4(Box::new(head))), gossip: false });
+        outs
+    }
+
+    /// Fetch the bundle a chunked join accept points at, then finish the
+    /// join with `then`. The chunks are uploaded just before the accept, so
+    /// a relay may not have them all yet: try for a while.
+    fn spawn_admission(&self, head: JoinAcceptV4, then: impl FnOnce(&Core, &mut St, Admission) -> Result<()> + Send + 'static) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut bundle = Err(CoreError::Denied("join accept is too large".into()));
+            if head.chunks <= MAX_BUNDLE_CHUNKS {
+                for attempt in 0..8u64 {
+                    tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
+                    bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &head.relays, &head.sha3).await;
+                    if bundle.is_ok() {
+                        break;
+                    }
+                }
+            }
+            let done = match bundle.and_then(|b| postcard::from_bytes::<JoinBundle>(&b).map_err(|e| CoreError::BadInput(e.to_string()))) {
+                Ok(b) => {
+                    let mut st = core.inner.st.lock().await;
+                    then(&core, &mut st, Admission::v4(head, b))
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = done {
+                tracing::warn!(error = %e, "could not finish joining");
+                core.emit(CoreEvent::Notice { level: "warn", text: format!("Could not finish joining: {e}. Ask for a new invite.") });
+            }
+        });
+    }
+
+    /// Download and open `chunks` chunks sealed under `key`, and check the
+    /// whole against `sha3`. A mailbox may hold blobs that do not open
+    /// (anyone who learns its name can post there): the first that does counts.
+    pub(crate) async fn fetch_chunks(&self, key: &[u8; 32], chunks: u32, relays: &[String], sha3: &[u8; 32]) -> Result<Vec<u8>> {
+        let net = self.net().ok_or(CoreError::Net("offline".into()))?;
+        let rs = file_routing(key);
+        let mut data = Vec::new();
+        for i in 0..chunks as u64 {
+            let mb = rs.mailbox(i);
+            let mut got = None;
+            'relays: for r in relays {
+                let Ok(resp) = net.fetch(r, &FetchRequest { wants: vec![(mb, 0)], limit: 8 }).await else { continue };
+                for b in resp.blobs {
+                    if let Ok(Wire::Chunk(c)) = rs.open(i, &Envelope { mailbox: mb, blob: b.blob }) {
+                        got = Some(c);
+                        break 'relays;
+                    }
+                }
+            }
+            data.extend(got.ok_or(CoreError::Net("no longer on the relay".into()))?);
+        }
+        if umbra_crypto::hash(&[&data]) != *sha3 {
+            return Err(CoreError::Denied("failed its integrity check".into()));
+        }
+        Ok(data)
+    }
+
+    /// Store a freshly received ledger: its ops, and its snapshot if it has one.
+    pub(crate) fn save_ledger(&self, conv: &ConvId, ledger: &Ledger) -> Result<()> {
+        for op in ledger.ops() {
+            self.inner.store.put_op(conv, &op.hash(), &op.encode())?;
+        }
+        if let Some(snap) = ledger.snapshot() {
+            self.inner.store.put(&format!("snap/{}", hx(conv)), &snap)?;
+        }
+        Ok(())
+    }
+
+    fn on_join_accept(&self, st: &mut St, pj: PendingJoin, mut acc: Admission) -> Result<()> {
         if acc.community != pj.invite.community || acc.genesis != pj.invite.genesis {
             return Err(CoreError::Denied("join accept for a different community".into()));
         }
@@ -1680,15 +1886,7 @@ impl Core {
         let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
         // Check the ledger before touching any state: it must be rooted in
         // the invite's genesis and must show that we were admitted.
-        let mut ledger = Ledger::new(acc.community, acc.genesis);
-        let mut ops = acc.ledger;
-        ops.sort_by_key(|o| o.op.lamport);
-        let mut accepted = Vec::with_capacity(ops.len());
-        for op in ops {
-            if ledger.insert(op.clone()).is_ok() {
-                accepted.push(op);
-            }
-        }
+        let ledger = acc.ledger()?;
         if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
             return Err(CoreError::Denied("join accept does not show us as a member".into()));
         }
@@ -1703,15 +1901,13 @@ impl Core {
         // Any MLS state left from an earlier membership would block the join.
         // The Welcome must be for this community's group and nothing else.
         st.mls.delete_group(&acc.community)?;
-        let group = st.mls.join_expecting(&acc.welcome, &acc.community)?;
+        let group = acc.join(&st.mls)?;
         if !st.mls.member_ids(&group).contains(&persona.id()) {
             let _ = st.mls.delete_group(&acc.community);
             return Err(CoreError::Denied("join accept is for a group we are not in".into()));
         }
         self.save_mls(st);
-        for op in &accepted {
-            self.inner.store.put_op(&acc.community, &op.hash(), &op.encode())?;
-        }
+        self.save_ledger(&acc.community, &ledger)?;
         let now = now_ms();
         let rec = ConvRecord {
             id: acc.community,
@@ -2473,7 +2669,7 @@ impl Core {
             }
             drop_key_packages(&st.mls, &self.inner.store, &format!("chan/{h}/"))?;
             drop_key_packages(&st.mls, &self.inner.store, &format!("dev/{h}"))?;
-            for k in [format!("conv/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
+            for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
                 self.inner.store.delete(&k)?;
             }
             self.inner.blocklists.lock().remove(&id);
@@ -2790,12 +2986,23 @@ impl Core {
         };
         self.check_blocked(&id, &data)?;
         let key: [u8; 32] = umbra_crypto::random_bytes();
-        let rs = file_routing(&key);
         let net = self.net().ok_or(CoreError::Net("offline".into()))?;
-        let chunks: Vec<&[u8]> = data.chunks(CHUNK).collect();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let env = rs.seal(i as u64, &Wire::Chunk(chunk.to_vec()));
-            if net.publish(&relays, env.mailbox, env.blob, false).await == 0 {
+        // Relays say whether they carry files. One that cannot be asked is
+        // still tried.
+        let mut carriers = Vec::new();
+        for r in &relays {
+            match net.info(r).await {
+                Ok(info) if !info.files || info.max_blob < CHUNK + 1024 => {}
+                _ => carriers.push(r.clone()),
+            }
+        }
+        if carriers.is_empty() {
+            return Err(CoreError::Denied("none of this community's relays carry files".into()));
+        }
+        let chunks = seal_chunks(&key, &data, CHUNK);
+        let count = chunks.len() as u32;
+        for env in chunks {
+            if net.publish(&carriers, env.mailbox, env.blob, false).await == 0 {
                 return Err(CoreError::Net("upload failed".into()));
             }
         }
@@ -2804,7 +3011,7 @@ impl Core {
             mime: mime.chars().take(100).collect(),
             size: data.len() as u64,
             key,
-            chunks: chunks.len() as u32,
+            chunks: count,
             sha3: umbra_crypto::hash(&[&data]),
         };
         let _ = self.inner.store.file_put(&att.sha3, &id, &data, now_ms());
@@ -2844,25 +3051,14 @@ impl Core {
             self.check_blocked(&id, &b)?;
             return Ok((att.name, att.mime, b));
         }
-        let net = self.net().ok_or(CoreError::Net("offline".into()))?;
-        let rs = file_routing(&att.key);
-        let mut data = Vec::with_capacity(att.size as usize);
-        for i in 0..att.chunks as u64 {
-            let mb = rs.mailbox(i);
-            let mut got = None;
-            for r in &relays {
-                if let Ok(resp) = net.fetch(r, &FetchRequest { wants: vec![(mb, 0)], limit: 1 }).await
-                    && let Some(b) = resp.blobs.into_iter().next()
-                        && let Ok(Wire::Chunk(c)) = rs.open(i, &Envelope { mailbox: mb, blob: b.blob }) {
-                            got = Some(c);
-                            break;
-                        }
-            }
-            data.extend(got.ok_or(CoreError::Net("attachment expired or unavailable".into()))?);
+        if !attachment_ok(&att) {
+            return Err(CoreError::Denied("attachment is malformed".into()));
         }
-        if umbra_crypto::hash(&[&data]) != att.sha3 {
-            return Err(CoreError::Denied("attachment failed integrity check".into()));
-        }
+        let data = self.fetch_chunks(&att.key, att.chunks, &relays, &att.sha3).await.map_err(|e| match e {
+            CoreError::Net(_) => CoreError::Net("attachment expired or unavailable".into()),
+            CoreError::Denied(_) => CoreError::Denied("attachment failed integrity check".into()),
+            e => e,
+        })?;
         self.check_blocked(&id, &data)?;
         let _ = self.inner.store.file_put(&att.sha3, &id, &data, now_ms());
         self.trim_file_cache();
