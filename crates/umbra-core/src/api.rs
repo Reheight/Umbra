@@ -688,6 +688,9 @@ pub enum CallSignalDto {
     State { muted: bool, video: bool, screen: bool },
     Heartbeat,
     Sfu { relay: String, secret: String },
+    /// A moderator moved you to channel `to`, or disconnected you (`None`).
+    /// Arrives only; moves are sent with `Core::move_member`.
+    Move { to: Option<String> },
 }
 
 impl From<CallSignalDto> for umbra_proto::CallKind {
@@ -702,6 +705,8 @@ impl From<CallSignalDto> for umbra_proto::CallKind {
             CallSignalDto::State { muted, video, screen } => K::State { muted, video, screen },
             CallSignalDto::Heartbeat => K::Heartbeat,
             CallSignalDto::Sfu { relay, secret } => K::Sfu { relay, secret },
+            // Never sent this way (it needs a permission check): harmless.
+            CallSignalDto::Move { .. } => K::Heartbeat,
         }
     }
 }
@@ -719,6 +724,7 @@ impl From<umbra_proto::CallKind> for CallSignalDto {
             K::Heartbeat => Self::Heartbeat,
             K::Sfu { relay, secret } => Self::Sfu { relay, secret },
             K::Hello { video, .. } => Self::Join { video },
+            K::Move { to } => Self::Move { to: to.map(|c| hx(&c)) },
             // Key exchange and sealed signals are handled inside the engine
             // and never reach the UI in this form.
             K::Key { .. } | K::Sealed(_) => Self::Heartbeat,

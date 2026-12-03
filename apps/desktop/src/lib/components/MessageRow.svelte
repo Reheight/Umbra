@@ -84,6 +84,16 @@
 		menu.show(e.clientX, e.clientY, memberMenu(id));
 	}
 
+	/**
+	 * Right-click on an @mention: a native listener, so it runs before the
+	 * row's message menu (Svelte's delegated `oncontextmenu` would run after
+	 * the row had already handled the event).
+	 */
+	function mentionMenus(node: HTMLElement) {
+		node.addEventListener('contextmenu', mentionMenu);
+		return { destroy: () => node.removeEventListener('contextmenu', mentionMenu) };
+	}
+
 	function bodyClick(e: MouseEvent) {
 		const who = mentioned(e);
 		if (who) {
@@ -184,7 +194,7 @@
 			>
 				<Icon name="reply" size={13} class="shrink-0 -scale-x-100" />
 				{#if parent}
-					<span class="font-semibold" style:color={inkColor(parent.authorColor)}>{parent.authorName}</span>
+					<span class="font-semibold" style:color={inkColor(parent.authorColor)} use:contextmenu={() => memberMenu(parent.author)}>{parent.authorName}</span>
 					<span class="truncate">{parent.retracted ? 'deleted message' : parent.text}</span>
 				{:else}
 					<span class="italic">Original message not loaded</span>
@@ -213,7 +223,7 @@
 			<p class="mt-1 text-[0.7rem] text-faint">escape to <button class="text-accent-2 hover:underline" onclick={() => (app.editing = null)}>cancel</button> · enter to <button class="text-accent-2 hover:underline" onclick={saveEdit}>save</button></p>
 		{:else}
 			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}" onclick={bodyClick} oncontextmenu={mentionMenu}>
+			<div class="md text-[0.95rem] {msg.removedByMods ? 'opacity-50' : ''}" onclick={bodyClick} use:mentionMenus>
 				<!-- Sanitized by ammonia in umbra-core. -->
 				<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 				{@html msg.html}

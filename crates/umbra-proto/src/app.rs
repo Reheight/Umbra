@@ -128,4 +128,7 @@ pub enum CallKind {
     /// A signal for one member (an offer, answer or ICE candidate), sealed to
     /// their call key so the rest of the group cannot read it.
     Sealed(umbra_crypto::kem::SealedBox),
+    /// For one member in `CallSignal::channel`: someone with MOVE_MEMBERS
+    /// moves them to voice channel `to`, or disconnects them (`None`).
+    Move { to: Option<umbra_ledger::ChannelId> },
 }

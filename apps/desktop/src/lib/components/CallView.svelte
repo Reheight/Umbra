@@ -6,6 +6,7 @@
 	import Modal from './Modal.svelte';
 	import { contextmenu } from '#lib/menu.svelte.ts';
 	import { memberMenu } from '#lib/menus.ts';
+	import { media as prefs, setSink } from '#lib/media.svelte.ts';
 
 	function media(node: HTMLMediaElement, src: MediaStream | null) {
 		node.srcObject = src;
@@ -16,9 +17,14 @@
 		};
 	}
 
-	function volume(node: HTMLAudioElement, v: number) {
-		node.volume = v;
-		return { update: (x: number) => (node.volume = x) };
+	/** Each person's own volume times the output volume from Settings, on the chosen output device. */
+	function volume(node: HTMLAudioElement, o: { v: number; out: number; sink: string }) {
+		const apply = (x: typeof o) => {
+			node.volume = Math.max(0, Math.min(1, x.v * x.out));
+			setSink(node, x.sink);
+		};
+		apply(o);
+		return { update: apply };
 	}
 
 	const myId = $derived(app.community?.myId ?? '');
@@ -58,7 +64,7 @@
 
 <!-- Remote audio always plays while in a call, expanded or not. -->
 {#each call.peers as p (p.id)}
-	<audio data-peer={p.id} autoplay use:media={p.stream} use:volume={p.volume} muted={call.deafened}></audio>
+	<audio data-peer={p.id} autoplay use:media={p.stream} use:volume={{ v: p.volume, out: prefs.outVolume, sink: prefs.sink }} muted={call.deafened}></audio>
 {/each}
 
 {#if call.active && call.expanded}

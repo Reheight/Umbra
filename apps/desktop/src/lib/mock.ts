@@ -1023,6 +1023,7 @@ export function mockBackend(): Backend {
 		},
 		call_key: () => ({ epoch: 42, key: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) }),
 		call_signal: () => undefined,
+		move_member: () => undefined,
 		call_servers: () => ({ ice: [], sfu: [], hops: false }),
 		sfu_labels: () => ({ mine: '00', labels: [] }),
 		sfu_join: () => {

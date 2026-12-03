@@ -360,6 +360,11 @@ async fn call_signal(
     core(&s).await?.call_signal(&conv, &channel, &call_id, to.as_deref(), signal).await.map_err(e)
 }
 
+#[tauri::command]
+async fn move_member(s: State<'_, AppState>, conv: String, member: String, from: String, to: Option<String>) -> R<()> {
+    core(&s).await?.move_member(&conv, &member, &from, to.as_deref()).await.map_err(e)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -437,6 +442,7 @@ pub fn run() {
             decline_dm,
             call_key,
             call_signal,
+            move_member,
             system::touch,
             system::set_busy,
             system::update_prefs,

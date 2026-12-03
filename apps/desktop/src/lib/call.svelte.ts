@@ -18,7 +18,8 @@
 // directed `heartbeat` so the newcomer learns who is there.
 
 import { app } from './state.svelte';
-import type { CallKey, CallServers, CallSignal, CoreEvent } from './types';
+import { capture, media } from './media.svelte';
+import { P, hasPerm, type CallKey, type CallServers, type CallSignal, type Channel, type Community, type CoreEvent } from './types';
 
 /** People in a mesh call before it moves to a relay's forwarder. */
 export const MESH_LIMIT = (() => {
@@ -103,6 +104,7 @@ class CallController {
 
 	private worker: Worker | null = null;
 	private timers: ReturnType<typeof setInterval>[] = [];
+	private localMeter: ReturnType<typeof setInterval> | null = null;
 	private screenTrack: MediaStreamTrack | null = null;
 	private attached = new WeakSet<object>();
 	private audioCtx: AudioContext | null = null;
@@ -133,6 +135,83 @@ class CallController {
 		app.onEpoch = (conv) => {
 			if (conv === this.conv) this.refreshKey();
 		};
+	}
+
+	/** The voice channel `member` is in, as far as this device has seen. */
+	whereIs(conv: string, member: string): string | null {
+		if (this.conv === conv && member === this.me) return this.channel;
+		const now = Date.now();
+		for (const [k, list] of Object.entries(this.roster)) {
+			const [c, ch] = k.split(':');
+			if (c === conv && list.some((p) => p.id === member && now - p.seen < PEER_TIMEOUT_MS)) return ch;
+		}
+		return null;
+	}
+
+	/**
+	 * Move someone to another voice channel (or disconnect them, `to` = null).
+	 * If they can't connect to it, offer to give them access first: their own
+	 * permission to view and join it, which for a hidden channel also hands
+	 * them its keys.
+	 */
+	async moveMember(conv: string, member: string, name: string, from: string, to: Channel | null) {
+		const go = () => app.call('move_member', { conv, member, from, to: to?.id ?? null });
+		try {
+			await go();
+			app.toast('info', to ? `Moved ${name} to ${to.name}` : `Disconnected ${name}`);
+		} catch (e) {
+			if (!to || !/can't connect/.test(String(e))) return app.toast('error', String(e));
+			if (to.synced && to.category) return app.toast('warn', `${name} can't join ${to.name}. It uses its category's permissions: give them access there, or unsync it, then move them.`);
+			app.confirm(
+				`Give ${name} access to ${to.name}?`,
+				`${name} can't ${to.private ? 'see or ' : ''}join ${to.name}. This lets them view and connect to it from now on (you can take it back in the channel's permissions), then moves them.`,
+				async () => {
+					const o = to.overwrites.find((x) => x.kind === 'member' && x.id === member) ?? { allow: 0, deny: 0 };
+					const bits = P.VIEW_CHANNEL | P.CONNECT_VOICE;
+					const ok = await app.act({ type: 'setOverwrite', scope: 'channel', scopeId: to.id, target: 'member', targetId: member, allow: o.allow | bits, deny: o.deny & ~bits });
+					if (!ok) return;
+					try {
+						await go();
+						app.toast('info', `Moved ${name} to ${to.name}`);
+					} catch (err) {
+						app.toast('error', String(err));
+					}
+				},
+				false
+			);
+		}
+	}
+
+	/** Someone moved this device's user, already checked by the core. */
+	private async onMove(e: CallEv, to: string | null) {
+		if (e.conv !== this.conv || e.channel !== this.channel) return;
+		const was = this.channelName;
+		if (!to) {
+			await this.leave();
+			app.toast('info', `${e.fromName} disconnected you from ${was}`);
+			return;
+		}
+		if (to === this.channel) return;
+		// A channel just opened to us may need a moment: the permission has to
+		// arrive, and for a hidden channel its keys too.
+		let ch: Channel | undefined;
+		for (let i = 0; i < 12 && !ch; i++) {
+			if (i) await new Promise((r) => setTimeout(r, 1500));
+			if (this.conv !== e.conv || this.channel !== e.channel) return;
+			try {
+				const c = await app.call<Community>('community', { conv: e.conv });
+				ch = c.channels.find((x) => x.id === to && x.keys && hasPerm(x.myPerms, P.CONNECT_VOICE));
+			} catch {
+				/* try again */
+			}
+		}
+		if (!ch) return app.toast('warn', `${e.fromName} tried to move you to a channel you can't join yet.`);
+		const { muted, deafened, video } = this;
+		await this.join(e.conv, ch.id, ch.name, video);
+		if (!this.active) return;
+		if (muted && !this.muted) this.toggleMute();
+		if (deafened && !this.deafened) this.toggleDeafen();
+		app.toast('info', `${e.fromName} moved you to ${ch.name}`);
 	}
 
 	inChannel(conv: string, channel: string) {
@@ -222,10 +301,8 @@ class CallController {
 		if (!(await this.ensure(withVideo ? ['mic', 'cam'] : ['mic']))) return;
 		this.connecting = true;
 		try {
-			this.local = await navigator.mediaDevices.getUserMedia({
-				audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-				video: withVideo ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } : false
-			});
+			this.local = await capture({ audio: media.audio(), video: withVideo ? media.video() : false });
+			media.refresh();
 		} catch (e) {
 			this.connecting = false;
 			app.toast('error', mediaError(e, 'microphone'));
@@ -246,6 +323,7 @@ class CallController {
 		this.channel = channel;
 		this.channelName = name;
 		this.video = withVideo;
+		if (withVideo) this.expanded = true;
 		this.muted = false;
 		this.screen = false;
 		this.mode = 'mesh';
@@ -258,7 +336,7 @@ class CallController {
 		this.e2ee = { encrypted: 0, decrypted: 0, failed: 0, noKey: 0 };
 		this.timers.push(setInterval(() => this.pollStats(), 2000));
 		await this.refreshKey();
-		this.watchSpeaking(this.local, () => this.me);
+		this.localMeter = this.watchSpeaking(this.local, () => this.me);
 		await this.signal(null, { type: 'join', video: withVideo });
 		this.timers.push(setInterval(() => this.tick(), HEARTBEAT_MS));
 		this.connecting = false;
@@ -407,10 +485,12 @@ class CallController {
 		} else {
 			if (!(await this.ensure(['cam']))) return;
 			try {
-				const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
+				const s = await capture({ video: media.video() });
 				const t = s.getVideoTracks()[0];
 				this.local.addTrack(t);
 				this.video = true;
+				// Video shows in the call view: open it, or the camera looks dead.
+				this.expanded = true;
 				if (!this.screen) await this.setVideoTrack(t);
 			} catch (e) {
 				app.toast('error', mediaError(e, 'camera'));
@@ -427,15 +507,24 @@ class CallController {
 			this.screen = false;
 			await this.setVideoTrack(this.local?.getVideoTracks()[0] ?? null);
 		} else {
+			if (!this.local) return;
+			if (!navigator.mediaDevices?.getDisplayMedia) {
+				app.toast('error', 'This WebView cannot capture the screen.');
+				return;
+			}
 			try {
-				const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15 } }, audio: false });
+				const s = await navigator.mediaDevices.getDisplayMedia({ video: media.screen(), audio: false });
 				const t = s.getVideoTracks()[0];
 				t.contentHint = 'detail';
 				t.onended = () => this.screen && this.toggleScreen();
 				this.screenTrack = t;
 				this.screen = true;
+				this.expanded = true;
 				await this.setVideoTrack(t);
-			} catch {
+			} catch (e) {
+				// Closing the picker is not an error.
+				const name = e instanceof DOMException ? e.name : '';
+				if (name !== 'NotAllowedError' && name !== 'AbortError') app.toast('error', `Could not share the screen: ${e instanceof Error ? e.message : e}`);
 				return;
 			}
 		}
@@ -451,13 +540,60 @@ class CallController {
 		if (p) p.volume = v;
 	}
 
-	private async setVideoTrack(t: MediaStreamTrack | null) {
-		const own = this.sfuPc?.getTransceivers().find((x) => x.direction === 'sendonly' && x.receiver.track.kind === 'video');
+	/** Capture again from the microphone chosen in Settings (or with new processing), mid-call. */
+	async switchInput() {
+		if (!this.local) return;
+		let t: MediaStreamTrack;
+		try {
+			t = (await capture({ audio: media.audio() })).getAudioTracks()[0];
+		} catch (e) {
+			app.toast('error', mediaError(e, 'microphone'));
+			return;
+		}
+		if (!this.local) return t.stop();
+		t.enabled = !this.muted;
+		this.local.getAudioTracks().forEach((o) => {
+			o.stop();
+			this.local!.removeTrack(o);
+		});
+		this.local.addTrack(t);
+		this.local = new MediaStream(this.local.getTracks());
+		await this.setTrack('audio', t);
+		if (this.localMeter) clearInterval(this.localMeter);
+		this.localMeter = this.watchSpeaking(this.local, () => this.me);
+	}
+
+	/** Switch to the camera chosen in Settings, if the camera is on. */
+	async switchCamera() {
+		if (!this.local || !this.video) return;
+		let t: MediaStreamTrack;
+		try {
+			t = (await capture({ video: media.video() })).getVideoTracks()[0];
+		} catch (e) {
+			app.toast('error', mediaError(e, 'camera'));
+			return;
+		}
+		if (!this.local || !this.video) return t.stop();
+		this.local.getVideoTracks().forEach((o) => {
+			o.stop();
+			this.local!.removeTrack(o);
+		});
+		this.local.addTrack(t);
+		this.local = new MediaStream(this.local.getTracks());
+		if (!this.screen) await this.setVideoTrack(t);
+	}
+
+	private async setTrack(kind: 'audio' | 'video', t: MediaStreamTrack | null) {
+		const own = this.sfuPc?.getTransceivers().find((x) => x.direction === 'sendonly' && x.receiver.track.kind === kind);
 		await own?.sender.replaceTrack(t);
 		for (const p of this.peers) {
-			const tr = p.pc?.getTransceivers().find((x) => x.receiver.track.kind === 'video');
+			const tr = p.pc?.getTransceivers().find((x) => x.receiver.track.kind === kind);
 			await tr?.sender.replaceTrack(t);
 		}
+	}
+
+	private async setVideoTrack(t: MediaStreamTrack | null) {
+		return this.setTrack('video', t);
 	}
 
 	private broadcastState() {
@@ -469,6 +605,8 @@ class CallController {
 
 	private onSignal(e: CallEv) {
 		const s = e.signal;
+		// Not a presence signal: the mover need not be in the call.
+		if (s.type === 'move') return void this.onMove(e, s.to);
 		if (s.type === 'leave') this.see(e.conv, e.channel, e.from, e.fromName, true);
 		else this.see(e.conv, e.channel, e.from, e.fromName);
 		if (e.conv !== this.conv || e.channel !== this.channel) return;
@@ -802,8 +940,8 @@ class CallController {
 
 	// ---- voice activity ----------------------------------------------
 
-	private watchSpeaking(stream: MediaStream, who: () => string) {
-		if (!stream.getAudioTracks().length) return;
+	private watchSpeaking(stream: MediaStream, who: () => string): ReturnType<typeof setInterval> | null {
+		if (!stream.getAudioTracks().length) return null;
 		this.audioCtx ??= new AudioContext();
 		const ctx = this.audioCtx;
 		const src = ctx.createMediaStreamSource(stream);
@@ -826,6 +964,7 @@ class CallController {
 			}
 		}, 120);
 		this.timers.push(loop);
+		return loop;
 	}
 }
 

@@ -55,8 +55,34 @@
 		over = target;
 	}
 
+	// ---- drag people between voice channels (Move members) ----
+	let moving = $state<{ id: string; name: string; from: string } | null>(null);
+	const canMoveFrom = (ch: Channel) => hasPerm(ch.myPerms, P.MOVE_MEMBERS);
+
+	function memberDragStart(e: DragEvent, ch: Channel, p: { id: string; name: string }) {
+		if (!canMoveFrom(ch)) return;
+		e.stopPropagation();
+		moving = { id: p.id, name: p.name, from: ch.id };
+		e.dataTransfer?.setData('text/plain', p.id);
+		if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+	}
+
+	function memberDragOver(e: DragEvent, ch: Channel) {
+		if (!moving || ch.kind !== 'voice' || ch.id === moving.from || !canMoveFrom(ch)) return;
+		e.preventDefault();
+		over = ch.id;
+	}
+
+	function memberDrop(ch: Channel) {
+		const m = moving;
+		moving = null;
+		over = null;
+		if (m && c && ch.kind === 'voice' && ch.id !== m.from) call.moveMember(c.id, m.id, m.name, m.from, ch);
+	}
+
 	function dragEnd() {
 		drag = null;
+		moving = null;
 		over = null;
 	}
 
@@ -246,11 +272,12 @@
 							title={ch.topic || ch.name}
 							draggable={manage}
 							ondragstart={(e) => dragStart(e, 'channel', ch.id)}
-							ondragover={(e) => drag?.kind === 'channel' && dragOver(e, ch.id)}
+							ondragover={(e) => (moving ? memberDragOver(e, ch) : drag?.kind === 'channel' && dragOver(e, ch.id))}
 							ondragleave={() => (over = null)}
 							ondrop={(e) => {
 								e.preventDefault();
-								dropChannel(ch, ch.category);
+								if (moving) memberDrop(ch);
+								else dropChannel(ch, ch.category);
 							}}
 							ondragend={dragEnd}
 							use:contextmenu={() => channelMenu(ch)}
@@ -284,7 +311,14 @@
 							<div class="mb-1 ml-7 flex flex-col gap-0.5">
 								{#each inCall as p (p.id)}
 									{@const peer = call.peers.find((x) => x.id === p.id)}
-									<div class="flex items-center gap-2 rounded py-0.5 text-sm text-muted hover:bg-bg-3/60" role="listitem" use:contextmenu={() => memberMenu(p.id)}>
+									<div
+										class="flex items-center gap-2 rounded py-0.5 text-sm text-muted hover:bg-bg-3/60 {canMoveFrom(ch) ? 'cursor-grab' : ''}"
+										role="listitem"
+										draggable={canMoveFrom(ch)}
+										ondragstart={(e) => memberDragStart(e, ch, p)}
+										ondragend={dragEnd}
+										use:contextmenu={() => memberMenu(p.id)}
+									>
 										<Avatar id={p.id} name={p.name} size={22} ring={peer?.speaking || (p.id === c.myId && call.speaking)} />
 										<span class="truncate">{p.name}</span>
 										{#if peer?.muted || (p.id === c.myId && call.muted)}<Icon name="micoff" size={13} class="text-danger" />{/if}
@@ -308,7 +342,8 @@
 					</div>
 					<button class="truncate text-xs text-muted hover:underline" onclick={() => (call.expanded = true)}>{call.channelName} · SFrame epoch {call.epoch}</button>
 				</div>
-				<button class="icon-btn" title="Video" onclick={() => call.toggleVideo()}><Icon name={call.video ? 'video' : 'videooff'} size={17} /></button>
+				<button class="icon-btn {call.video ? 'text-accent' : ''}" title={call.video ? 'Turn off camera' : 'Turn on camera'} onclick={() => call.toggleVideo()}><Icon name={call.video ? 'video' : 'videooff'} size={17} /></button>
+				<button class="icon-btn {call.screen ? 'text-secure' : ''}" title={call.screen ? 'Stop sharing' : 'Share your screen'} onclick={() => call.toggleScreen()}><Icon name="monitor" size={17} /></button>
 				<button class="icon-btn hover:text-danger" title="Disconnect" onclick={() => call.leave()}><Icon name="phoneoff" size={17} /></button>
 			</div>
 		</div>

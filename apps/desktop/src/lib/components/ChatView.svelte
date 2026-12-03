@@ -8,7 +8,7 @@
 	import Avatar from './Avatar.svelte';
 	import { P, hasPerm } from '#lib/types.ts';
 	import { contextmenu } from '#lib/menu.svelte.ts';
-	import { channelMenu, dmMenu } from '#lib/menus.ts';
+	import { channelMenu, dmMenu, memberMenu } from '#lib/menus.ts';
 
 	let query = $state('');
 	let timer: ReturnType<typeof setTimeout>;
@@ -85,7 +85,7 @@
 							{#each app.pins as m (m.id)}
 								<div class="group mb-1.5 rounded-lg bg-bg-2 p-2.5">
 									<div class="flex items-baseline gap-2 text-xs">
-										<span class="font-semibold">{m.authorName}</span>
+										<span class="font-semibold" use:contextmenu={() => memberMenu(m.author)}>{m.authorName}</span>
 										<span class="flex-1 text-faint">{fmtStamp(m.ts)}</span>
 										<button
 											class="text-accent-2 opacity-0 group-hover:opacity-100 hover:underline"
@@ -198,7 +198,7 @@
 					{#each app.searchResults as m (m.id)}
 						<button class="mb-1.5 w-full rounded-lg bg-bg-2 p-2.5 text-left hover:bg-bg-3" onclick={() => app.jumpTo(m)}>
 							<div class="flex items-baseline gap-2 text-xs">
-								<span class="font-semibold">{m.authorName}</span>
+								<span class="font-semibold" use:contextmenu={() => memberMenu(m.author)}>{m.authorName}</span>
 								<span class="text-faint">#{app.community?.channels.find((c) => c.id === m.channel)?.name} · {fmtStamp(m.ts)}</span>
 							</div>
 							<p class="mt-0.5 line-clamp-3 text-sm text-muted">{m.text}</p>

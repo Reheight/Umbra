@@ -218,7 +218,7 @@ impl CallSession {
     pub(crate) fn open(&self, conv: &ConvId, channel: &ChannelId, from: &MemberId, me: &MemberId, sealed: &SealedBox) -> Option<CallKind> {
         let plain = self.kem.open(&seal_aad(conv, channel, from, me), sealed).ok()?;
         match postcard::from_bytes(&plain).ok()? {
-            CallKind::Sealed(_) | CallKind::Hello { .. } | CallKind::Key { .. } => None,
+            CallKind::Sealed(_) | CallKind::Hello { .. } | CallKind::Key { .. } | CallKind::Move { .. } => None,
             k => Some(k),
         }
     }

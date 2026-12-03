@@ -1399,6 +1399,12 @@ impl Core {
                             None
                         }
                         CallKind::Sealed(sealed) if sig.to == Some(me) => session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)),
+                        // Only someone allowed to move members, in both channels.
+                        CallKind::Move { to } => {
+                            let may = |c: &ChannelId| state.channel_perms(&sender, c).contains(Perms::MOVE_MEMBERS);
+                            (sig.to == Some(me) && may(&channel) && to.is_none_or(|t| state.channels.contains_key(&t) && may(&t)))
+                                .then_some(CallKind::Move { to })
+                        }
                         // Connection details arrive sealed or not at all.
                         CallKind::Sealed(_) | CallKind::Offer { .. } | CallKind::Answer { .. } | CallKind::Ice { .. } => None,
                         other => {
@@ -2703,6 +2709,38 @@ impl Core {
             };
             let Some(kind) = kind else { return Ok(((), vec![])) };
             let out = core.send_app(st, id, AppBody::Call(CallSignal { channel, call_id, to, kind }))?;
+            Ok(((), vec![out]))
+        })
+        .await
+    }
+
+    /// Move `member` from voice channel `from` to `to`, or disconnect them
+    /// (`to` = None). Needs MOVE_MEMBERS in both channels, and the member must
+    /// be able to connect to `to`: give them access to a hidden channel first.
+    pub async fn move_member(&self, conv: &str, member: &str, from: &str, to: Option<&str>) -> Result<()> {
+        let member: MemberId = unhex(member)?;
+        let from: ChannelId = unhex(from)?;
+        let to: Option<ChannelId> = to.map(unhex).transpose()?;
+        self.with_conv_out(conv, |core, st, id| {
+            let c = &st.convs[id];
+            let s = c.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
+            let me = c.my_id();
+            let may = |ch: &ChannelId| s.channel_perms(&me, ch).contains(Perms::MOVE_MEMBERS);
+            if !may(&from) || to.is_some_and(|t| !may(&t)) {
+                return Err(CoreError::Denied("you can't move members here".into()));
+            }
+            if !s.members.contains_key(&member) {
+                return Err(CoreError::NotFound("member"));
+            }
+            if let Some(t) = to {
+                if !s.channels.get(&t).is_some_and(|ch| matches!(ch.kind, umbra_ledger::ChannelKind::Voice)) {
+                    return Err(CoreError::BadInput("not a voice channel".into()));
+                }
+                if !s.can_connect(&member, &t, now_ms()) {
+                    return Err(CoreError::Denied("they can't connect to that channel".into()));
+                }
+            }
+            let out = core.send_app(st, id, AppBody::Call(CallSignal { channel: from, call_id: from, to: Some(member), kind: CallKind::Move { to } }))?;
             Ok(((), vec![out]))
         })
         .await
