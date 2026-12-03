@@ -5,7 +5,7 @@ use thiserror::Error;
 use umbra_crypto::sig::HybridVerifyingKey;
 
 use crate::{
-    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MAX_ICON, MemberId, MessageId, OpHash, OpKind, Perms,
+    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MAX_ICON, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, Perms,
     RoleId, Scope, SignedOp, Target,
 };
 
@@ -146,6 +146,10 @@ pub enum Reject {
     Genesis,
     #[error("invalid: {0}")]
     Invalid(&'static str),
+    /// Set aside because a checkpoint, an upgrade or a change of owner was
+    /// accepted beside it. Its author should write it again.
+    #[error("overtaken by a checkpoint")]
+    Void,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,7 +177,16 @@ pub struct State {
     pub emojis_private: bool,
     pub mod_log: Vec<ModLogEntry>,
     pub op_count: u64,
+    // Checkpoints sign a hash of this struct's encoding ([`State::digest`]).
+    // Any change to it, or to a type inside it, changes that hash for
+    // everyone: it needs a new protocol version, and the golden test in
+    // `ledger.rs` will say so.
+    /// 0 until the owner upgrades the community; then [`PROTO_V4`] or later.
+    pub proto: u16,
 }
+
+/// Entries of the moderation log a checkpoint keeps.
+pub const MOD_LOG_KEEP: usize = 200;
 
 /// Deterministic ID derivation for default channels created at genesis.
 pub fn derived_id(community: &[u8; 32], label: &str) -> [u8; 16] {
@@ -274,7 +287,69 @@ impl State {
             emojis_private: false,
             mod_log: Vec::new(),
             op_count: 1,
+            proto: 0,
         })
+    }
+
+    /// The hash a checkpoint signs.
+    pub fn digest(&self) -> [u8; 32] {
+        umbra_crypto::hash(&[b"umbra-state", &postcard::to_stdvec(self).expect("serializable")])
+    }
+
+    /// Drop what no longer matters at a checkpoint taken at `ts`: old
+    /// moderation log entries, invites that are spent or expired, and
+    /// overwrites for people who are gone. Every member compacts the same
+    /// way at the same point, so the result is still one shared state.
+    pub fn compact(&mut self, ts: u64) {
+        if self.mod_log.len() > MOD_LOG_KEEP {
+            let extra = self.mod_log.len() - MOD_LOG_KEEP;
+            self.mod_log.drain(..extra);
+        }
+        self.invites.retain(|_, i| i.uses < i.max_uses && i.expires_ts > ts);
+        let members = &self.members;
+        let live = |t: &Target, _: &mut Overwrite| match t {
+            Target::Member(m) => members.contains_key(m),
+            Target::Role(_) => true,
+        };
+        for c in self.channels.values_mut() {
+            c.overwrites.retain(live);
+        }
+        for c in self.categories.values_mut() {
+            c.overwrites.retain(live);
+        }
+    }
+
+    /// Apply an op that the ledger has accepted onto the spine.
+    pub fn apply_spine(&mut self, sop: &SignedOp, hash: OpHash) -> Result<Vec<Effect>, Reject> {
+        let author = sop.author_id();
+        match &sop.op.kind {
+            OpKind::Upgrade { proto } => {
+                if !self.is_owner(&author) {
+                    return Err(Reject::NotOwner);
+                }
+                if *proto <= self.proto || *proto < PROTO_V4 {
+                    return Err(Reject::Duplicate);
+                }
+                if *proto > PROTO_MAX {
+                    return Err(Reject::Invalid("this community needs a newer version of the app"));
+                }
+                self.proto = *proto;
+                self.op_count += 1;
+                Ok(vec![Effect::AccessChanged])
+            }
+            OpKind::Checkpoint { .. } => {
+                if !self.is_owner(&author) {
+                    return Err(Reject::NotOwner);
+                }
+                if self.proto < PROTO_V4 {
+                    return Err(Reject::Invalid("checkpoints need an upgraded community"));
+                }
+                // Changes nothing: the state a checkpoint signs is the
+                // state that follows it.
+                Ok(vec![])
+            }
+            _ => self.apply(sop, hash),
+        }
     }
 
     /// Members whose MLS leaves must be removed: banned or departed, and not
@@ -592,6 +667,10 @@ impl State {
             }
             OpKind::Propose { .. } | OpKind::Vote { .. } | OpKind::Enact { .. } | OpKind::Delegate { .. } => {
                 return Err(Reject::VotingRemoved);
+            }
+            // These only ever take effect through `apply_spine`.
+            OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } => {
+                return Err(Reject::Invalid("not accepted onto the spine"));
             }
         }
         self.op_count += 1;

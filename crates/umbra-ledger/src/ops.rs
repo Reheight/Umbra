@@ -307,6 +307,87 @@ pub enum OpKind {
     /// Execute a proposal that has passed. Anyone may submit this.
     Enact { proposal: OpHash },
     Delegate { to: Option<MemberId> },
+    // ---- v4. Append only: postcard encodes the variant index. ----
+    /// Switch the community to protocol `proto`. Owner only. From here on
+    /// the ledger has a **spine**: this op, then every checkpoint and every
+    /// transfer of ownership, each descending from the one before. An op
+    /// that neither leads up to the latest spine op nor descends from it
+    /// does not count.
+    Upgrade { proto: u16 },
+    /// The owner's signed summary of the ledger up to this point:
+    /// `state_hash` is [`State::digest`] of the state folded from this op's
+    /// ancestors and compacted. Every member recomputes it. Once a later
+    /// checkpoint follows, the ops before this one can be dropped, and a new
+    /// member starts from the state instead of replaying them.
+    Checkpoint { prev: OpHash, state_hash: [u8; 32] },
+}
+
+/// The protocol version that introduced the spine, checkpoints and
+/// restriction-first ordering.
+pub const PROTO_V4: u16 = 4;
+/// The newest protocol version this code understands.
+pub const PROTO_MAX: u16 = PROTO_V4;
+
+impl OpKind {
+    /// Whether this op belongs on the spine once the community is on v4.
+    pub fn is_spine(&self, v4: bool) -> bool {
+        match self {
+            OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } => true,
+            OpKind::Act(Action::TransferOwnership { .. }) => v4,
+            _ => false,
+        }
+    }
+
+    /// Whether this kind of op takes authority away from anyone.
+    pub fn is_restriction(&self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            OpKind::RevokeInvite { .. }
+                | OpKind::Act(
+                    Kick { .. }
+                        | Ban { .. }
+                        | Timeout { .. }
+                        | UnassignRole { .. }
+                        | SetOverwrite { .. }
+                        | ClearOverwrite { .. }
+                        | EditRole { .. }
+                        | DeleteRole { .. }
+                        | ReorderRoles { .. }
+                )
+        )
+    }
+
+    /// Whether this op takes authority away in a way that must be judged
+    /// before `other` when the two are concurrent. Someone who is being
+    /// kicked, banned, timed out or stripped of a role cannot get an op in
+    /// "first" by building it on older history: it is ordered after the
+    /// restriction and judged by the permissions they have left.
+    ///
+    /// `Some(true)` when the restriction is aimed at the author of `other`
+    /// (or at the invite it uses), `Some(false)` when it changes what whole
+    /// groups may do.
+    pub fn restricts(&self, other: &SignedOp) -> Option<bool> {
+        use Action::*;
+        let aimed = |hit: bool| hit.then_some(true);
+        match self {
+            OpKind::Act(Kick { member, .. } | Ban { member, .. } | Timeout { member, .. } | UnassignRole { member, .. }) => {
+                aimed(other.author_id() == *member)
+            }
+            OpKind::Act(SetOverwrite { target: Target::Member(m), .. } | ClearOverwrite { target: Target::Member(m), .. }) => {
+                aimed(other.author_id() == *m)
+            }
+            OpKind::Act(
+                EditRole { .. }
+                | DeleteRole { .. }
+                | ReorderRoles { .. }
+                | SetOverwrite { target: Target::Role(_), .. }
+                | ClearOverwrite { target: Target::Role(_), .. },
+            ) => Some(false),
+            OpKind::RevokeInvite { id } => aimed(matches!(&other.op.kind, OpKind::Join { invite, .. } if invite == id)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
