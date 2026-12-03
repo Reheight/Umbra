@@ -67,7 +67,8 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            autostart: false,
+            // On by default: new profiles point at http://127.0.0.1:7700, this relay.
+            autostart: true,
             scope: Scope::Computer,
             port: 7700,
             name: "umbra-relay".into(),
@@ -598,6 +599,9 @@ mod tests {
         let c: HostConfig = serde_json::from_str(r#"{"port": 8800, "future": true}"#).unwrap();
         assert_eq!(c.port, 8800);
         assert_eq!(c.ttl_days, 14);
+        // A missing field takes the default, so the relay starts with Umbra.
+        assert!(c.autostart);
+        assert_eq!(c.scope, Scope::Computer);
     }
 
     #[tokio::test]

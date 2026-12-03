@@ -221,7 +221,7 @@ const relayHost = {
 	publicIp: null as string | null,
 	log: [] as { ts: number; level: 'info' | 'error'; text: string }[],
 	config: {
-		autostart: false,
+		autostart: true,
 		scope: 'computer' as 'computer' | 'lan' | 'internet',
 		port: 7700,
 		name: 'umbra-relay',
