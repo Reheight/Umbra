@@ -64,6 +64,8 @@ export interface Prefs {
 	shareEmojisInDms: boolean;
 	/** Most disk space cached attachments may take, in MiB. */
 	fileCacheMb: number;
+	/** Download new versions in the background and install them at restart. */
+	autoUpdate: boolean;
 }
 
 export type NotifyLevel = 'all' | 'mentions' | 'none';
@@ -258,6 +260,18 @@ export interface Community {
 	/** 0 until the owner upgrades the community, then 4 or later. */
 	proto: number;
 	policy: Policy;
+}
+
+/** Where automatic updates stand. */
+export interface UpdateStatus {
+	state: 'unconfigured' | 'locked' | 'off' | 'idle' | 'checking' | 'downloading' | 'ready' | 'current' | 'error';
+	current: string;
+	available: string | null;
+	notes: string | null;
+	progress: number | null;
+	checkedAt: number | null;
+	error: string | null;
+	route: 'proxy' | 'direct' | null;
 }
 
 /** Disk use of this profile. */

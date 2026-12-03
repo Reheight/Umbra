@@ -305,7 +305,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, fileCacheMb: 2048 }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, fileCacheMb: 2048, autoUpdate: true }
 	};
 	const muted = new Set<string>();
 
@@ -949,6 +949,13 @@ export function mockBackend(): Backend {
 		},
 		cancel_join: () => undefined,
 		request_history: () => false,
+		update_status: () => ({ state: 'unconfigured', current: '0.3.0', available: null, notes: null, progress: null, checkedAt: null, error: null, route: null }),
+		update_check: () => {
+			throw 'this build has no update address yet';
+		},
+		update_install: () => {
+			throw 'no update is ready to install';
+		},
 		storage: () => ({
 			totalBytes: 96_468_992,
 			freeBytes: 2_097_152,

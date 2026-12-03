@@ -29,3 +29,4 @@ tracing-subscriber.workspace = true
 igd-next = { version = "0.18.0", features = ["aio_tokio"] }
 umbra-relay = { path = "../../../crates/umbra-relay" }
 umbra-net = { path = "../../../crates/umbra-net" }
+tauri-plugin-updater = "2"

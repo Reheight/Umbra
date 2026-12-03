@@ -656,6 +656,20 @@ impl Core {
 
     /// The proxy relay traffic goes through right now: the user's, or the
     /// hop network's.
+    /// How a request to an address outside the communities (an update
+    /// check) may travel: refused while the privacy settings cut the
+    /// network, otherwise through the SOCKS5 proxy when one is set.
+    pub async fn web_route(&self) -> Result<Option<String>> {
+        if let Some(why) = net_blocked(&self.inner.st.lock().await.profile.settings) {
+            return Err(CoreError::Net(why));
+        }
+        // No network running means no settled route either.
+        if self.net().is_none() {
+            return Err(CoreError::Net("the network is off".into()));
+        }
+        Ok(self.proxy())
+    }
+
     fn proxy(&self) -> Option<String> {
         self.net().and_then(|n| n.config().socks5.clone())
     }

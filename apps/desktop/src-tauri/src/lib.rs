@@ -6,6 +6,7 @@ mod devices;
 mod relay_host;
 mod system;
 mod tray;
+mod update;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -414,6 +415,7 @@ pub fn run() {
         .init();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // UMBRA_DATA_DIR lets you run several profiles side by side.
             let data_dir = match std::env::var_os("UMBRA_DATA_DIR") {
@@ -425,6 +427,8 @@ pub fn run() {
             app.manage(AppState { core: RwLock::new(None), data_dir, activity: Default::default() });
             system::spawn_watchdog(app.handle().clone());
             tray::setup(app.handle())?;
+            app.manage(update::Updates::default());
+            update::spawn(app.handle().clone());
             relay_host::autostart(app.handle());
             Ok(())
         })
@@ -461,6 +465,9 @@ pub fn run() {
             create_invite,
             upgrade_community,
             request_history,
+            update::update_status,
+            update::update_check,
+            update::update_install,
             storage,
             clear_file_cache,
             footprint,
@@ -523,11 +530,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Umbra")
         .run(|app, ev| {
-            if let tauri::RunEvent::Exit = ev
-                && let Some(state) = app.try_state::<AppState>()
+            if let tauri::RunEvent::Exit = ev {
+                if let Some(state) = app.try_state::<AppState>()
                     && let Ok(guard) = state.core.try_read()
-                        && let Some(c) = guard.as_ref() {
-                            c.shutdown();
-                        }
+                    && let Some(c) = guard.as_ref()
+                {
+                    c.shutdown();
+                }
+                update::on_exit(app);
+            }
         });
 }

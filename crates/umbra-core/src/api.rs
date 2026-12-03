@@ -115,6 +115,9 @@ pub struct Prefs {
     /// The most disk space cached attachments may take on this device, in
     /// MiB. The least recently opened files are dropped first.
     pub file_cache_mb: u32,
+    /// Look for new versions now and then, download them in the background
+    /// and install them at the next restart.
+    pub auto_update: bool,
 }
 
 impl Prefs {
@@ -143,6 +146,7 @@ impl Default for Prefs {
             node_port: 7711,
             share_emojis_in_dms: false,
             file_cache_mb: 2048,
+            auto_update: true,
         }
     }
 }
