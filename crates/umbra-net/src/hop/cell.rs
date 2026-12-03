@@ -131,6 +131,7 @@ impl Deframer {
 
     /// The next whole datagram. `Err` when the stream is not made of
     /// frames: the caller should end it.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Vec<u8>>, HopError> {
         if self.buf.len() < 2 {
             return Ok(None);

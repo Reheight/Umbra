@@ -200,7 +200,7 @@ async fn too_few_members_means_no_connection() {
     assert!(hub.post(&relay, [1; 32], b"x".to_vec()).await.is_err());
     let problem = me.status().problem.expect("the reason is kept");
     assert!(problem.contains('3') && problem.contains('2'), "{problem}");
-    assert_eq!(hub.relay_status().get(&relay).copied().unwrap_or(false), false);
+    assert!(!hub.relay_status().get(&relay).copied().unwrap_or(false));
 
     // Two hops is within reach of two members.
     let two = member(2, false, &relay);

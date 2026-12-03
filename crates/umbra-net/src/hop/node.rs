@@ -504,11 +504,10 @@ async fn exit_datagrams(stream: u16, host: String, port: u16, ev: mpsc::Sender<E
                 Ok(n) => {
                     // Media is live: when the circuit is backed up, a late
                     // datagram is worth less than none.
-                    if let Some(f) = frame(&buf[..n]) {
-                        match ev.try_send(ExitEvent::Data { stream, bytes: f }) {
-                            Err(mpsc::error::TrySendError::Closed(_)) => return,
-                            _ => {}
-                        }
+                    if let Some(f) = frame(&buf[..n])
+                        && let Err(mpsc::error::TrySendError::Closed(_)) = ev.try_send(ExitEvent::Data { stream, bytes: f })
+                    {
+                        return;
                     }
                 }
                 // Windows reports an unreachable port on the next read: not
