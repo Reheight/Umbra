@@ -98,8 +98,10 @@ async fn lock(s: State<'_, AppState>) -> R<()> {
 /// Stream core events to the UI, batched per animation frame (~16 ms) to keep
 /// IPC overhead low during bursts such as initial sync.
 #[tauri::command]
-async fn subscribe(s: State<'_, AppState>, on_event: Channel<Vec<CoreEvent>>) -> R<()> {
+async fn subscribe(app: tauri::AppHandle, s: State<'_, AppState>, on_event: Channel<Vec<CoreEvent>>) -> R<()> {
     let c = core(&s).await?;
+    // Now unlocked: let it know where others reach a relay this computer hosts.
+    tauri::async_runtime::spawn(async move { relay_host::share_with_core(&app).await });
     let mut rx = c.subscribe();
     tokio::spawn(async move {
         loop {

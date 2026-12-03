@@ -14,7 +14,7 @@ umbra-crypto.workspace = true
 umbra-proto.workspace = true
 umbra-ledger.workspace = true
 umbra-store.workspace = true
-umbra-net = { workspace = true, default-features = false }
+umbra-net = { workspace = true, default-features = false, features = ["upnp"] }
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true

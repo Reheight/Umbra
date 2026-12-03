@@ -220,6 +220,15 @@
 					{#if st.publicIp}<span class="text-muted">Detected: <span class="font-mono text-text">{st.publicIp}</span></span>{/if}
 				</div>
 				<p class="text-xs text-faint">Asking a relay connects to it directly, not through Tor, so it sees your address (that is the point). Leave the box empty to use the detected address.</p>
+				{#if !cfg.publicHost.trim() || /^[0-9.:[\]]+$/.test(cfg.publicHost.trim())}
+					<p class="flex items-start gap-1.5 text-xs text-warn" data-testid="relay-ip-warning">
+						<Icon name="alert" size={13} class="mt-px shrink-0" />
+						<span>
+							Communities will list this relay by its IP address. Most home connections get a new one from time to time, and members who are offline when it changes lose the way back in. A
+							host name from a dynamic DNS service (DuckDNS, No-IP, or your router's own) follows the change: enter it here.
+						</span>
+					</p>
+				{/if}
 				<label class="mt-1 flex items-center gap-3 rounded-lg bg-bg-0 p-3">
 					<span class="min-w-0 flex-1">
 						<span class="block font-semibold">Open ports with UPnP</span>

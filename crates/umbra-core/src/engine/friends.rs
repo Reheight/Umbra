@@ -331,7 +331,7 @@ impl Core {
         for (id, is_dm) in post {
             let (linked, name) = (st.convs[&id].rec.linked, st.profile.display_name.clone());
             // A DM partner gets our relays too, to find us if we close it.
-            let relays = if is_dm { st.profile.settings.relays.clone() } else { Vec::new() };
+            let relays = if is_dm { self.shared_relays(&st.profile.settings.relays) } else { Vec::new() };
             let card = self.inner.root.community_persona(&id, linked).card(&name, relays);
             match self.send_app(st, &id, AppBody::Card(Box::new(card))) {
                 Ok(o) => {
@@ -467,12 +467,12 @@ impl Core {
         };
         let (env, relays) = {
             let st = self.inner.st.lock().await;
-            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let payload = DmInvitePayload { from: me, invite, greeting: text.trim().chars().take(500).collect() };
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();
-            for r in &st.profile.settings.relays {
+            for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
                 }
@@ -534,7 +534,7 @@ impl Core {
         let link = self.create_invite(&hx(&dm), 1, 24 * 30).await?;
         let invite = Invite::decode(&link)?;
         let mut st = self.inner.st.lock().await;
-        let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+        let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
         let payload = DmInvitePayload { from: me, invite, greeting: greeting.trim().chars().take(500).collect() };
         let rec = FriendRec { me: friend, them: false, sent: !friend, name: name.clone() };
         self.save_friend(&dm, &rec);
@@ -625,12 +625,12 @@ impl Core {
         let invite = Invite::decode(&link)?;
         let (env, relays) = {
             let st = self.inner.st.lock().await;
-            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let body = DirectBody::Friend(DmInvitePayload { from: me, invite, greeting: String::new() });
             let sealed = card.body.kem.seal(FRIEND_INVITE_AAD, &postcard::to_stdvec(&body).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();
-            for r in &st.profile.settings.relays {
+            for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
                 }

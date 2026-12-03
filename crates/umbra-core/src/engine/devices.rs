@@ -828,7 +828,7 @@ impl Core {
     /// into it, valid for ten minutes.
     pub async fn link_start(&self) -> Result<String> {
         let mut st = self.inner.st.lock().await;
-        let relays = st.profile.settings.relays.clone();
+        let relays = self.shared_relays(&st.profile.settings.relays);
         if relays.is_empty() {
             return Err(CoreError::BadInput("add at least one relay in Settings first".into()));
         }

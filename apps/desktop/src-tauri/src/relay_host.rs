@@ -517,6 +517,26 @@ pub(crate) struct HostState(pub RelayHost);
 pub fn notify_changed(app: &AppHandle) {
     let _ = app.emit("relay-changed", ());
     crate::tray::refresh(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { share_with_core(&app).await });
+}
+
+/// Tell the unlocked profile where others reach the relay this computer
+/// hosts, so invites and communities name that address and not 127.0.0.1,
+/// which on anyone else's computer is their own machine.
+pub async fn share_with_core(app: &AppHandle) {
+    let s = app.state::<HostState>().0.status().await;
+    let public = if s.running && s.config.scope != Scope::Computer { s.url.clone() } else { None };
+    let Some(core) = app.state::<crate::AppState>().core.read().await.clone() else { return };
+    match core.set_public_relay(&s.local_url, public.clone()).await {
+        Ok(0) => {}
+        Ok(n) => {
+            let text = format!("{n} conversation{} now use{} {}", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }, public.unwrap_or_default());
+            app.state::<HostState>().0.inner.lock().await.log("info", text);
+            let _ = app.emit("relay-changed", ());
+        }
+        Err(err) => tracing::warn!(target: "relay_host", "could not share the relay address: {err}"),
+    }
 }
 
 fn changed(app: &AppHandle) {

@@ -48,6 +48,7 @@ mod backfill;
 mod debug;
 pub use debug::DebugGroup;
 mod footprint;
+mod hosting;
 mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -318,6 +319,9 @@ struct Inner {
     devices: PMutex<Vec<DeviceEntry>>,
     pairing: PMutex<Option<Pairing>>,
     last_announce: PMutex<u64>,
+    /// A relay this computer hosts, as `(address here, address others use)`:
+    /// what goes to other people names the second.
+    public_relay: PMutex<Option<(String, String)>>,
     events: broadcast::Sender<CoreEvent>,
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -553,6 +557,7 @@ impl Core {
                 devices: PMutex::new(registry),
                 pairing: PMutex::new(None),
                 last_announce: PMutex::new(0),
+                public_relay: PMutex::new(None),
                 events,
                 data_dir: data_dir.to_owned(),
             }),
@@ -1926,7 +1931,9 @@ impl Core {
     fn join_accept_outs(&self, st: &St, id: &ConvId, welcome: Vec<u8>, reply_secret: &[u8; 32]) -> Vec<Out> {
         let Some(conv) = st.convs.get(id) else { return vec![] };
         let period = period_of(now_ms());
-        let relays = conv.relays();
+        // The community's relays, and every other one this device can reach:
+        // the newcomer may know only some of them (an invite names them all).
+        let relays = self.reach_relays(st, &conv.relays());
         let reply = reply_routing(reply_secret);
         let is_dm = conv.rec.is_dm || conv.ledger.state().is_some_and(|s| s.is_dm);
         let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
@@ -2248,11 +2255,20 @@ impl Core {
     /// Author a ledger op, broadcast it, and apply local effects.
     fn author_op(&self, st: &mut St, id: &ConvId, kind: OpKind) -> Result<(SignedOp, Vec<Out>)> {
         let conv = st.convs.get_mut(id).ok_or(CoreError::NotFound("conversation"))?;
+        let before = conv.relays();
         let now = now_ms();
         let (op, out) =
             conv.ledger.author_checked(&conv.persona.sig, kind, now).map_err(|r| CoreError::Denied(r.to_string()))?;
         self.save_op(id, &op);
-        let mut outs = vec![self.send_app(st, id, AppBody::Ledger(vec![op.clone()]))?];
+        let mut first = self.send_app(st, id, AppBody::Ledger(vec![op.clone()]))?;
+        // A change of relays goes out on the old ones as well: members still
+        // listening there learn of it from them.
+        for r in before {
+            if !first.relays.contains(&r) {
+                first.relays.push(r);
+            }
+        }
+        let mut outs = vec![first];
         self.ledger_settled(st, id, v4::Settled::of(&out), &mut outs);
         self.apply_effects(st, id, &out.effects, out.replayed);
         self.reconcile(st, id);
@@ -2269,7 +2285,7 @@ impl Core {
 
     pub async fn profile(&self) -> ProfileDto {
         let st = self.inner.st.lock().await;
-        let card = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+        let card = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
         ProfileDto {
             display_name: st.profile.display_name.clone(),
             home_id: hx(&self.inner.home.id()),
@@ -2622,7 +2638,7 @@ impl Core {
                 max_uses: i.max_uses,
                 expires: i.expires_ts,
                 mine: i.creator == me,
-                link: (i.creator == me).then(|| self.invite_link(c, i.id, i.secret)),
+                link: (i.creator == me).then(|| self.invite_link(&st, c, i.id, i.secret)),
             })
             .collect();
         Ok(CommunityDto {
@@ -2655,13 +2671,13 @@ impl Core {
         })
     }
 
-    fn invite_link(&self, c: &Conv, invite_id: [u8; 16], secret: [u8; 32]) -> String {
+    fn invite_link(&self, st: &St, c: &Conv, invite_id: [u8; 16], secret: [u8; 32]) -> String {
         Invite {
             community: c.rec.id,
             genesis: c.rec.genesis,
             invite_id,
             secret,
-            relays: c.relays(),
+            relays: self.reach_relays(st, &c.relays()),
             name_hint: c.ledger.state().map(|s| s.name.clone()).unwrap_or_default(),
         }
         .encode_with_hint(Self::invite_hint(c).as_ref())
@@ -2684,7 +2700,7 @@ impl Core {
         let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
         let group = st.mls.create_group(&mid, &id)?;
         self.save_mls(&st);
-        let relays = st.profile.settings.relays.clone();
+        let relays = self.shared_relays(&st.profile.settings.relays);
         if relays.is_empty() {
             return Err(CoreError::BadInput("add at least one relay in Settings first".into()));
         }
@@ -2731,7 +2747,7 @@ impl Core {
                 id,
                 OpKind::CreateInvite { id: inv_id, secret, max_uses: max_uses.clamp(1, 1000), expires_ts },
             )?;
-            let link = core.invite_link(&st.convs[id], inv_id, secret);
+            let link = core.invite_link(st, &st.convs[id], inv_id, secret);
             Ok((link, outs))
         })
         .await
@@ -3100,12 +3116,12 @@ impl Core {
         let invite = Invite::decode(&link)?;
         let (env, relays) = {
             let st = self.inner.st.lock().await;
-            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let payload = DmInvitePayload { from: me, invite, greeting: greeting.chars().take(500).collect() };
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();
-            for r in &st.profile.settings.relays {
+            for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
                 }

@@ -269,3 +269,48 @@ async fn kicked_member_can_rejoin() {
     assert!(t.contains(&"before kick".to_owned()), "old history kept: {t:?}");
     assert!(!t.contains(&"while away".to_owned()), "no access to messages sent while removed: {t:?}");
 }
+
+/// The relay a member hosts is at 127.0.0.1 for them and at a public address
+/// for everyone else: what they share must name the public one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hosted_relay_is_shared_at_its_public_address() {
+    let relay = spawn_relay().await;
+    let public = relay.replace("127.0.0.1", "203.0.113.5");
+    let dir = tempfile::tempdir().unwrap();
+    let host = client(&dir, "host", &relay).await;
+    let old = host.create_community("Den").await.unwrap();
+    assert_eq!(host.community(&old).await.unwrap().relays, vec![relay.clone()]);
+
+    // The relay opens to the internet: the community moves to its public
+    // address, and invites and new communities name it from then on.
+    assert_eq!(host.set_public_relay(&relay, Some(public.clone())).await.unwrap(), 1);
+    assert_eq!(host.community(&old).await.unwrap().relays, vec![public.clone()]);
+    let invite = umbra_proto::Invite::decode(&host.create_invite(&old, 1, 24).await.unwrap()).unwrap();
+    assert_eq!(invite.relays, vec![public.clone()]);
+    let new = host.create_community("Annex").await.unwrap();
+    assert_eq!(host.community(&new).await.unwrap().relays, vec![public.clone()]);
+
+    // The provider hands out a new IP: communities follow it.
+    let moved = relay.replace("127.0.0.1", "198.51.100.7");
+    assert_eq!(host.set_public_relay(&relay, Some(moved.clone())).await.unwrap(), 2);
+    assert_eq!(host.community(&old).await.unwrap().relays, vec![moved.clone()]);
+
+    // Back to this computer only: nothing changes back, and a loopback
+    // address is never taken as one others can use.
+    assert_eq!(host.set_public_relay(&relay, None).await.unwrap(), 0);
+    assert_eq!(host.set_public_relay(&relay, Some("http://127.0.0.1:1".into())).await.unwrap(), 0);
+}
+
+/// Members still on the old relay hear that the community moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_to_another_relay_reaches_members_on_the_old_one() {
+    let (old, new) = (spawn_relay().await, spawn_relay().await);
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &old).await;
+    let bob = client(&dir, "bob", &old).await;
+    let conv = alice.create_community("Movers").await.unwrap();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob joined", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    alice.act(&conv, ActionInput::SetRelays { relays: vec![new.clone()] }).await.unwrap();
+    eventually("bob moved too", || async { bob.community(&conv).await.is_ok_and(|c| c.relays == vec![new.clone()]) }).await;
+}
