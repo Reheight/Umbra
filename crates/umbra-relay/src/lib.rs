@@ -159,6 +159,15 @@ fn node_ip(addr: &str) -> Option<IpAddr> {
     (sock.port() != 0).then(|| sock.ip().to_canonical())
 }
 
+/// Loopback, private and link-local addresses: callers that did not come in
+/// through the router.
+fn on_own_network(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local() || (v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])),
+        IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
 pub type Shared = Arc<Relay>;
 
 impl Relay {
@@ -501,8 +510,12 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     if !fresh(a.ts) {
         return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
     }
+    // A caller on the relay's own network (the computer hosting it, or one
+    // beside it) reaches it without passing the router, so its own address
+    // says nothing about the public one others will dial: take its word.
+    let local = caller.is_some_and(on_own_network);
     if let Some(c) = caller
-        && !c.is_loopback()
+        && !local
         && c != ip
     {
         return (StatusCode::FORBIDDEN, "a node can only list its own address").into_response();
@@ -518,7 +531,8 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     // A node nobody can reach (behind a router that does not forward the
     // port) would break every circuit that picks it: check before listing.
     if !a.leave
-        && caller.is_some_and(|c| !c.is_loopback())
+        && caller.is_some()
+        && !local
         && let Some(Ok(sock)) = a.node.addr.strip_prefix("tcp://").map(str::parse::<SocketAddr>)
         && !matches!(tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(sock)).await, Ok(Ok(_)))
     {

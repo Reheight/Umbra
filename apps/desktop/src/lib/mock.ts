@@ -924,7 +924,7 @@ export function mockBackend(): Backend {
 				peers: 3,
 				anonymity: settings.anonymity,
 				path: proxied ? 'proxy' : p.hops > 0 ? 'hops' : 'direct',
-				hops: on ? { hops: p.hops, nodes, circuits: p.hops > 0 ? 1 : 0, relaying: p.relayForOthers, listedAs: p.relayForOthers ? `tcp://203.0.113.24:${p.nodePort}` : null, carried: p.relayForOthers ? 17 : 0, problem: null } : null
+				hops: on ? { hops: p.hops, nodes, circuits: p.hops > 0 ? 1 : 0, relaying: p.relayForOthers, listedAs: p.relayForOthers ? `tcp://203.0.113.24:${p.nodePort}` : null, listingProblem: null, upnp: p.relayForOthers ? `Router forwards TCP ${p.nodePort} here` : null, carried: p.relayForOthers ? 17 : 0, problem: null } : null
 			};
 		},
 		conversations: list,

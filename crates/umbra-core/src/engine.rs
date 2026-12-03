@@ -2479,6 +2479,8 @@ impl Core {
             circuits: h.circuits,
             relaying: h.relaying,
             listed_as: h.listed_as,
+            listing_problem: h.listing_problem,
+            upnp: h.upnp,
             carried: h.carried.circuits,
             problem: h.problem,
         });

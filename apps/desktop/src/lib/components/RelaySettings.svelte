@@ -16,6 +16,7 @@
 
 	const dirty = $derived(!!st && !!cfg && JSON.stringify(st.config) !== JSON.stringify(cfg));
 	const relays = $derived(app.status.relays.map(([u]) => u));
+	const hop = $derived(app.status.hops);
 	const community = $derived(app.community && !app.conv?.isDm ? app.community : null);
 	const canAdd = $derived(!!community && hasPerm(community.myPerms, P.MANAGE_COMMUNITY));
 	const added = $derived(!!st?.url && !!community?.relays.includes(st.url));
@@ -151,6 +152,21 @@
 							<button class="btn py-1 text-xs" disabled={busy} onclick={check}><Icon name="check" size={13} /> Check reachability</button>
 						{/if}
 					</div>
+					{#if st.config.scope !== 'computer' && hop}
+						<!-- Members connect through each other on the hop port, which the relay check does not cover. -->
+						<p class="mt-2 flex items-start gap-1.5 text-xs {hop.listedAs && !hop.listingProblem ? 'text-muted' : 'text-warn'}" data-testid="relay-hop-port">
+							<Icon name={hop.listedAs && !hop.listingProblem ? 'check' : 'alert'} size={13} class="mt-px shrink-0" />
+							{#if hop.listingProblem}
+								Hop port: {hop.listingProblem}
+							{:else if hop.listedAs}
+								Hop port reachable: other members can connect through this device at <span class="font-mono">{hop.listedAs}</span>.
+							{:else if hop.relaying}
+								Hop port: not listed yet. Members connect to each other on a separate port, which is checked on its own.
+							{:else}
+								Relaying for others is off, so members using hops cannot connect through this device.
+							{/if}
+						</p>
+					{/if}
 				{/if}
 			{/if}
 		</section>

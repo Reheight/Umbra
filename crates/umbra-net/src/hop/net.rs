@@ -64,6 +64,8 @@ pub struct HopConfig {
     pub max_circuits: usize,
     /// Allow nodes on loopback and private addresses. For tests.
     pub allow_internal: bool,
+    /// Ask the router (UPnP) to forward the node's port while it runs.
+    pub upnp: bool,
 }
 
 impl Default for HopConfig {
@@ -76,6 +78,7 @@ impl Default for HopConfig {
             public_addr: None,
             max_circuits: 256,
             allow_internal: false,
+            upnp: true,
         }
     }
 }
@@ -91,6 +94,10 @@ pub struct HopStatus {
     /// Whether this device's node is running, and where it is listed.
     pub relaying: bool,
     pub listed_as: Option<String>,
+    /// Why the relays would not list this device's node, if they would not.
+    pub listing_problem: Option<String>,
+    /// What the router said when asked to forward the node's port.
+    pub upnp: Option<String>,
     pub carried: NodeStats,
     /// Why the last circuit could not be built, if it could not.
     pub problem: Option<String>,
@@ -114,6 +121,12 @@ struct Inner {
     socks: SocketAddr,
     direct: reqwest::Client,
     listed_as: Mutex<Option<String>>,
+    listing_problem: Mutex<Option<String>>,
+    upnp: Mutex<Option<String>>,
+    /// The router's public address, learnt while forwarding the node's port.
+    external_ip: Mutex<Option<IpAddr>>,
+    /// The port forwarded on the router, to take back on shutdown.
+    mapped_port: Mutex<Option<u16>>,
     problem: Mutex<Option<String>>,
     /// Counts circuits lost while in use.
     lost: watch::Sender<u64>,
@@ -200,6 +213,10 @@ impl HopNet {
             socks,
             direct,
             listed_as: Mutex::new(None),
+            listing_problem: Mutex::new(None),
+            upnp: Mutex::new(None),
+            external_ip: Mutex::new(None),
+            mapped_port: Mutex::new(None),
             problem: Mutex::new(None),
             lost: watch::channel(0).0,
             poke: watch::channel(0).0,
@@ -209,6 +226,10 @@ impl HopNet {
         tasks.push(tokio::spawn(socks_loop(inner.clone(), socks_listener)));
         tasks.push(tokio::spawn(directory_loop(inner.clone())));
         if inner.node.is_some() {
+            #[cfg(feature = "upnp")]
+            if inner.cfg.upnp && !inner.cfg.allow_internal && !inner.cfg.listen.ip().is_loopback() {
+                tasks.push(tokio::spawn(upnp::keep_mapped(inner.clone(), listen_port)));
+            }
             tasks.push(tokio::spawn(announce_loop(inner.clone(), listen_port)));
         }
         *inner.tasks.lock() = tasks;
@@ -243,6 +264,8 @@ impl HopNet {
             circuits: i.pool.try_lock().map(|p| p.iter().filter(|((_, _, n), c)| *n == i.cfg.hops && !c.is_closed()).count()).unwrap_or(0),
             relaying: i.node.is_some() && !i.stopped.load(Ordering::Relaxed),
             listed_as: i.listed_as.lock().clone(),
+            listing_problem: i.listing_problem.lock().clone(),
+            upnp: i.upnp.lock().clone(),
             carried: i.node.as_ref().map(|n| n.stats()).unwrap_or_default(),
             problem: i.problem.lock().clone(),
         }
@@ -299,6 +322,10 @@ impl HopNet {
         }
         if let Ok(mut pool) = i.pool.try_lock() {
             pool.clear();
+        }
+        #[cfg(feature = "upnp")]
+        if let Some(port) = i.mapped_port.lock().take() {
+            tokio::spawn(upnp::unmap(port));
         }
         if let (Some(node), Some(addr)) = (i.node.clone(), i.listed_as.lock().take()) {
             let (relays, http) = (i.relays.lock().clone(), i.direct.clone());
@@ -497,6 +524,8 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
         let relays = inner.relays.lock().clone();
         for relay in &relays {
             let client = RelayClient::new(relay, inner.direct.clone(), None);
+            // The address tried, if it got that far, and what went wrong.
+            let mut tried: Option<String> = None;
             let result: Result<String, RelayError> = async {
                 let info = client.info().await?;
                 if !info.nodes {
@@ -504,18 +533,51 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
                 }
                 let addr = match &inner.cfg.public_addr {
                     Some(a) => a.clone(),
-                    None => format!("tcp://{}", SocketAddr::new(public_ip(&inner.direct, relay).await?, port)),
+                    None => {
+                        let mut ip = public_ip(&inner.direct, relay).await?;
+                        // A relay on this device's own network (one this
+                        // computer hosts, say) sees a local address. Others
+                        // reach the node at the router's public one.
+                        if super::node::is_internal(ip)
+                            && let Some(ext) = *inner.external_ip.lock()
+                        {
+                            ip = ext;
+                        }
+                        format!("tcp://{}", SocketAddr::new(ip, port))
+                    }
                 };
+                tried = Some(addr.clone());
                 client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits.min(28)).await?;
                 Ok(addr)
             }
             .await;
             match result {
-                Ok(addr) => *inner.listed_as.lock() = Some(addr),
-                Err(e) => tracing::debug!(relay, error = %e, "could not list this node"),
+                Ok(addr) => {
+                    *inner.listed_as.lock() = Some(addr);
+                    *inner.listing_problem.lock() = None;
+                }
+                Err(e) => {
+                    tracing::warn!(relay, error = %e, "could not list this node");
+                    *inner.listing_problem.lock() = Some(listing_problem(tried.as_deref(), port, &e));
+                }
             }
         }
-        pause(&mut poke, ANNOUNCE_EVERY).await;
+        // Try again soon while no relay lists this node.
+        let listed = inner.listing_problem.lock().is_none() && inner.listed_as.lock().is_some();
+        pause(&mut poke, if listed || relays.is_empty() { ANNOUNCE_EVERY } else { Duration::from_secs(30) }).await;
+    }
+}
+
+/// Why a relay would not list this node, in words for the settings page.
+fn listing_problem(addr: Option<&str>, port: u16, e: &RelayError) -> String {
+    let at = addr.unwrap_or("this device");
+    match e {
+        RelayError::Status(422) => format!(
+            "The relay could not reach {at}. Other members connect to TCP port {port} on this device: turn on UPnP on your router, or forward the port by hand."
+        ),
+        RelayError::Status(403) => format!("The relay refused {at}: it is not the address this device connects from (a VPN or a second connection can cause this)."),
+        RelayError::Status(404) => "The relay does not keep a list of relaying members.".into(),
+        other => format!("Could not reach the relay to list this device ({other})."),
     }
 }
 
@@ -693,6 +755,77 @@ async fn socks_conn(inner: Arc<Inner>, mut s: TcpStream) -> std::io::Result<()> 
             };
             s.write_all(&reply(code)).await?;
             Err(std::io::Error::other(e.to_string()))
+        }
+    }
+}
+
+/// Forwarding the node's port on the router, so other members can reach it
+/// without anyone setting up the router by hand.
+#[cfg(feature = "upnp")]
+mod upnp {
+    use std::{
+        net::{IpAddr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use igd_next::{PortMappingProtocol::TCP, SearchOptions, aio::tokio::search_gateway};
+
+    use super::Inner;
+
+    /// Each mapping lasts an hour and is renewed well before then.
+    const LEASE_SECS: u32 = 3600;
+    const RENEW_EVERY: Duration = Duration::from_secs(20 * 60);
+    const RETRY_EVERY: Duration = Duration::from_secs(2 * 60);
+
+    fn opts() -> SearchOptions {
+        let mut o = SearchOptions::default();
+        o.timeout = Some(Duration::from_secs(4));
+        o
+    }
+
+    /// This computer's address on the local network: the source address the
+    /// OS would use to reach the internet. Nothing is sent.
+    fn lan_ip() -> Option<IpAddr> {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("192.0.2.1:9").ok()?;
+        let ip = s.local_addr().ok()?.ip();
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    }
+
+    async fn map_once(port: u16) -> Result<IpAddr, String> {
+        let local = lan_ip().ok_or("this computer has no local network address")?;
+        let gw = search_gateway(opts()).await.map_err(|e| format!("no UPnP router answered ({e})"))?;
+        gw.add_port(TCP, port, SocketAddr::new(local, port), LEASE_SECS, "Umbra hops").await.map_err(|e| format!("the router refused TCP {port} ({e})"))?;
+        gw.get_external_ip().await.map_err(|e| format!("the router gave no public address ({e})"))
+    }
+
+    pub(super) async fn keep_mapped(inner: Arc<Inner>, port: u16) {
+        loop {
+            let wait = match map_once(port).await {
+                Ok(ext) => {
+                    let first = inner.mapped_port.lock().replace(port).is_none();
+                    let moved = inner.external_ip.lock().replace(ext) != Some(ext);
+                    *inner.upnp.lock() = Some(format!("Router forwards TCP {port} here"));
+                    if first || moved {
+                        // List the node now, at the right address.
+                        inner.poke.send_modify(|n| *n += 1);
+                    }
+                    RENEW_EVERY
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "UPnP: could not forward the hop port");
+                    *inner.upnp.lock() = Some(format!("UPnP: {e}"));
+                    RETRY_EVERY
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub(super) async fn unmap(port: u16) {
+        if let Ok(gw) = search_gateway(opts()).await {
+            let _ = gw.remove_port(TCP, port).await;
         }
     }
 }

@@ -496,6 +496,10 @@ export interface HopStatus {
 	circuits: number;
 	relaying: boolean;
 	listedAs: string | null;
+	/** Why no relay lists this device's node. */
+	listingProblem: string | null;
+	/** What the router said about forwarding the node's port. */
+	upnp: string | null;
 	carried: number;
 	problem: string | null;
 }

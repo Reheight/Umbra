@@ -1061,6 +1061,10 @@ pub struct HopStatusDto {
     pub relaying: bool,
     /// The address this device's node is listed at, once a relay lists it.
     pub listed_as: Option<String>,
+    /// Why no relay would list this device's node, if none would.
+    pub listing_problem: Option<String>,
+    /// What the router said about forwarding the node's port (UPnP).
+    pub upnp: Option<String>,
     /// Connections carried for others since the app started.
     pub carried: u64,
     /// Why no circuit could be built, if none could.

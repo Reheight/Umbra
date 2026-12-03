@@ -140,13 +140,16 @@
 			{#if !prefs.relayForOthers}
 				<p class="mt-2 text-xs text-warn" data-testid="relay-off-warning">{RELAY_OFF_WARNING}</p>
 			{:else if hop && !replaced}
-				<p class="mt-2 text-xs {hop.listedAs ? 'text-muted' : 'text-warn'}">
-					{#if hop.listedAs}
+				<p class="mt-2 text-xs {hop.listedAs && !hop.listingProblem ? 'text-muted' : 'text-warn'}" data-testid="node-listing">
+					{#if hop.listingProblem}
+						{hop.listingProblem}
+					{:else if hop.listedAs}
 						Listed as <span class="font-mono">{hop.listedAs}</span> · {hop.carried} connection{hop.carried === 1 ? '' : 's'} carried
 					{:else}
-						Not listed yet. Other members must be able to reach port {prefs.nodePort} on this device: forward it on your router if you are behind one.
+						Not listed yet. Other members must be able to reach TCP port {prefs.nodePort} on this device. Umbra asks your router to forward it (UPnP).
 					{/if}
 				</p>
+				{#if hop.upnp}<p class="mt-1 text-xs text-faint">{hop.upnp}</p>{/if}
 				<label class="mt-2 flex items-center gap-2 text-xs text-muted">
 					Port
 					<input type="number" min="1024" max="65535" class="input w-24 py-1 font-mono text-xs" bind:value={port} onchange={() => port >= 1024 && port <= 65535 && port !== prefs.nodePort && apply({ nodePort: port })} />

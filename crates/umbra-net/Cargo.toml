@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["p2p"]
+default = ["p2p", "upnp"]
 p2p = ["dep:libp2p"]
+# Ask the router to forward this device's hop-node port.
+upnp = ["dep:igd-next"]
 
 [dependencies]
 umbra-proto.workspace = true
@@ -28,6 +30,7 @@ tokio-socks = "0.5"
 url = "2"
 libp2p = { version = "0.57", optional = true, features = ["tokio", "gossipsub", "mdns", "kad", "identify", "noise", "yamux", "tcp", "quic", "macros", "relay", "dcutr", "ping", "autonat"] }
 serde_json.workspace = true
+igd-next = { version = "0.18.0", features = ["aio_tokio"], optional = true }
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }

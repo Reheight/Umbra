@@ -8357,6 +8357,7 @@ dependencies = [
  "axum",
  "futures-util",
  "hex",
+ "igd-next 0.18.0",
  "libp2p",
  "parking_lot",
  "postcard",

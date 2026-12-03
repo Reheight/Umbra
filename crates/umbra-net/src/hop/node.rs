@@ -152,7 +152,7 @@ fn dialable(addr: &str, allow_internal: bool) -> bool {
     allow_internal || !is_internal(ip)
 }
 
-fn is_internal(ip: IpAddr) -> bool {
+pub(crate) fn is_internal(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let o = v.octets();
