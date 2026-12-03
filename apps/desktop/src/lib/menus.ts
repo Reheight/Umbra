@@ -4,6 +4,7 @@
 import { app } from './state.svelte';
 import { P, FOREVER, hasPerm, type Category, type Channel, type ConvSummary, type Message, type NotifyLevel } from './types';
 import { quickReactions, useEmoji } from './emoji';
+import { emojis, shownText } from './cemoji.svelte';
 import { copy } from './util';
 import type { MenuEntry, MenuItem } from './menu.svelte';
 import { call } from './call.svelte';
@@ -12,6 +13,30 @@ const EVERYONE = '00'.repeat(16);
 
 function copied(text: string, what: string) {
 	copy(text).then((ok) => app.toast(ok ? 'info' : 'error', ok ? `${what} copied` : 'Could not copy'));
+}
+
+/** Right-click on a custom emoji. */
+export function emojiMenu(id: string, name: string): MenuEntry[] {
+	const c = app.community;
+	const own = c?.emojis.find((e) => e.id === id);
+	const pack = emojis.packs.find((p) => p.emojis.some((e) => e.id === id));
+	return [
+		{ label: pack ? `From ${pack.name}` : 'From a community you are not in', icon: 'smile', disabled: true },
+		'-',
+		{ label: 'Copy name', icon: 'copy', run: () => copied(`:${own?.name ?? name}:`, 'Name') },
+		!!own &&
+			!!c &&
+			hasPerm(c.myPerms, P.MANAGE_EMOJIS) && {
+				label: 'Delete emoji',
+				icon: 'trash',
+				danger: true,
+				run: (e) => {
+					const run = () => void app.act({ type: 'deleteEmoji', id }, `Deleted :${own.name}:`);
+					if (e.shiftKey) run();
+					else app.confirm(`Delete :${own.name}:?`, 'It disappears from the community. Messages that used it show its name instead.', run);
+				}
+			}
+	];
 }
 
 function devId(id: string): MenuEntry {
@@ -70,8 +95,8 @@ export function messageMenu(m: Message, actions: { edit: () => void; react: (e: 
 			label: 'Add reaction',
 			icon: 'smile',
 			items: [
-				...quickReactions(6).map((e) => ({
-					label: e,
+				...quickReactions(6, (e) => emojis.canUse(app.activeConv, e)).map((e) => ({
+					label: shownText(e),
 					checked: m.reactions.some((r) => r.emoji === e && r.mine) || undefined,
 					run: () => {
 						useEmoji(e);

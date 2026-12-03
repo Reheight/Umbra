@@ -41,6 +41,7 @@ use crate::{
 mod calls;
 mod chans;
 mod devices;
+mod emoji;
 mod friends;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -1264,7 +1265,7 @@ impl Core {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
                 }
-                let emoji: String = emoji.chars().take(16).collect();
+                let emoji = markdown::reaction_key(&emoji);
                 if add && !state.can_react(&sender, &channel, msg.ts.min(now_ms())) {
                     return Handled::Done;
                 }
@@ -1324,6 +1325,14 @@ impl Core {
                     tracing::debug!(error = %e, "direct message");
                 }
             }
+            AppBody::Emojis { channel, emojis } => {
+                if !known {
+                    return if banned { Handled::Done } else { Handled::Defer };
+                }
+                if sender != conv.my_id() && state.can_view(&sender, &channel) && !self.blocked(&sender) {
+                    self.on_emojis(emojis);
+                }
+            }
             AppBody::Friend { on } => {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
@@ -1344,9 +1353,17 @@ impl Core {
                 let my_heads: Vec<OpHash> = conv.ledger.heads().copied().collect();
                 if heads != my_heads && known {
                     let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
-                    for chunk in ops.chunks(200) {
-                        if let Ok(o) = self.send_app(st, id, AppBody::Ledger(chunk.to_vec())) {
-                            outs.push(o);
+                    // Chunks of at most 200 ops or about 512 KB (emoji images).
+                    let mut chunk = Vec::new();
+                    let mut size = 0;
+                    for (i, op) in ops.iter().enumerate() {
+                        size += op.encode().len();
+                        chunk.push(op.clone());
+                        if chunk.len() >= 200 || size >= 512 * 1024 || i + 1 == ops.len() {
+                            if let Ok(o) = self.send_app(st, id, AppBody::Ledger(std::mem::take(&mut chunk))) {
+                                outs.push(o);
+                            }
+                            size = 0;
                         }
                     }
                 }
@@ -2094,6 +2111,8 @@ impl Core {
             my_rank: s.rank(&me),
             rules: s.rules.clone(),
             icon: icon_url(&s.icon),
+            emojis: EmojiDto::list(s),
+            emojis_shared: !s.emojis_private,
             members,
             roles,
             categories,
@@ -2334,6 +2353,8 @@ impl Core {
             if !s.can_send(&c.my_id(), &channel, now_ms()) {
                 return Err(CoreError::Denied("you can't post in this channel".into()));
             }
+            let text = core.filter_emojis(st, id, &text);
+            let mut outs = core.emoji_out(st, id, channel, &text)?;
             let (out, msg_id) = core.send_app_full(
                 st,
                 id,
@@ -2357,7 +2378,8 @@ impl Core {
             core.put_message(id, &sm);
             let dto = core.message_dto(c, &sm);
             core.save_conv(c);
-            Ok((dto, vec![out]))
+            outs.push(out);
+            Ok((dto, outs))
         })
         .await
     }
@@ -2370,12 +2392,15 @@ impl Core {
             if sm.author != st.convs[id].my_id() {
                 return Err(CoreError::Denied("you can only edit your own messages".into()));
             }
+            let text = core.filter_emojis(st, id, &text);
+            let mut outs = core.emoji_out(st, id, sm.channel, &text)?;
             let out = core.send_app(st, id, AppBody::Edit { channel: sm.channel, target: mid, text: text.clone() })?;
             sm.text = text;
             sm.edited = Some(now_ms());
             core.put_message(id, &sm);
             core.emit(CoreEvent::MessageUpserted { conv: hx(id), message: core.message_dto(&st.convs[id], &sm) });
-            Ok(((), vec![out]))
+            outs.push(out);
+            Ok(((), outs))
         })
         .await
     }
@@ -2400,10 +2425,17 @@ impl Core {
 
     pub async fn react(&self, conv: &str, message: &str, emoji: &str, add: bool) -> Result<()> {
         let mid: MessageId = unhex(message)?;
-        let emoji: String = emoji.chars().take(16).collect();
+        let emoji = markdown::reaction_key(emoji);
         self.with_conv_out(conv, |core, st, id| {
             let mut sm = core.get_message(id, &mid).ok_or(CoreError::NotFound("message"))?;
             let me = st.convs[id].my_id();
+            if add && !core.reaction_allowed(st, id, &emoji) {
+                return Err(CoreError::Denied("that emoji can't be used here".into()));
+            }
+            let mut outs = Vec::new();
+            if add {
+                outs.extend(core.emoji_out(st, id, sm.channel, &emoji)?);
+            }
             let out = core.send_app(st, id, AppBody::React { channel: sm.channel, target: mid, emoji: emoji.clone(), add })?;
             let list = sm.reactions.entry(emoji.clone()).or_default();
             list.retain(|m| *m != me);
@@ -2415,7 +2447,8 @@ impl Core {
             }
             core.put_message(id, &sm);
             core.emit(CoreEvent::MessageUpserted { conv: hx(id), message: core.message_dto(&st.convs[id], &sm) });
-            Ok(((), vec![out]))
+            outs.push(out);
+            Ok(((), outs))
         })
         .await
     }

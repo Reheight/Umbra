@@ -281,3 +281,57 @@ fn legacy_everyone_role_keeps_working() {
     let m0 = c.id(0);
     assert!(c.st().can_view(&m0, &chan) && c.st().can_send(&m0, &chan, c.t));
 }
+
+fn png(seed: u8) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    v.extend([seed; 40]);
+    v
+}
+
+#[test]
+fn custom_emojis_need_the_permission_and_valid_images() {
+    let mut c = C::new(2);
+    let add = |name: &str, image: Vec<u8>| Action::AddEmoji { name: name.into(), image, animated: false };
+
+    // Members without Manage emoji can't add one.
+    assert!(matches!(c.act(Some(0), add("party", png(1))), Some(Reject::MissingPerm(_))));
+    let r = c.role(1, Perms::MANAGE_EMOJIS);
+    c.give(0, r);
+    assert_eq!(c.act(Some(0), add("party", png(1))), None);
+    let id = emoji_id(&png(1));
+    let e = &c.st().emojis[&id];
+    assert_eq!((e.name.as_str(), e.by, e.animated), ("party", c.id(0), false));
+    // The log keeps the action, not a second copy of the image.
+    assert!(matches!(&c.st().mod_log.last().unwrap().action, Action::AddEmoji { image, .. } if image.is_empty()));
+
+    // Bad names, duplicates, non-images and oversized images are refused.
+    for bad in ["x", "has space", "émoji", &"a".repeat(33)] {
+        assert!(matches!(c.act(None, add(bad, png(2))), Some(Reject::Invalid(_))), "{bad}");
+    }
+    assert!(matches!(c.act(None, add("PARTY", png(2))), Some(Reject::Invalid(_))), "names are unique, ignoring case");
+    assert!(matches!(c.act(None, add("again", png(1))), Some(Reject::Invalid(_))), "the same image twice");
+    assert!(matches!(c.act(None, add("text", b"not an image at all".to_vec())), Some(Reject::Invalid(_))));
+    let mut big = png(3);
+    big.resize(MAX_EMOJI_STATIC + 1, 0);
+    assert!(matches!(c.act(None, add("big", big.clone())), Some(Reject::Invalid(_))));
+    // Animated ones may be larger, up to their own limit.
+    let mut gif = b"GIF89a".to_vec();
+    gif.resize(MAX_EMOJI_STATIC + 1, 7);
+    assert_eq!(c.act(None, Action::AddEmoji { name: "dance".into(), image: gif, animated: true }), None);
+
+    // Rename and delete.
+    assert!(matches!(c.act(None, Action::RenameEmoji { id, name: "dance".into() }), Some(Reject::Invalid(_))));
+    assert_eq!(c.act(None, Action::RenameEmoji { id, name: "celebrate".into() }), None);
+    assert_eq!(c.st().emojis[&id].name, "celebrate");
+    assert!(matches!(c.act(Some(1), Action::DeleteEmoji { id }), Some(Reject::MissingPerm(_))));
+    assert_eq!(c.act(Some(0), Action::DeleteEmoji { id }), None);
+    assert!(!c.st().emojis.contains_key(&id));
+    assert_eq!(c.act(None, Action::DeleteEmoji { id }), Some(Reject::NotFound));
+
+    // At most MAX_EMOJIS.
+    let have = c.st().emojis.len();
+    for i in 0..(MAX_EMOJIS - have) {
+        assert_eq!(c.act(None, add(&format!("e{i}"), png(100 + i as u8))), None);
+    }
+    assert!(matches!(c.act(None, add("onemore", png(250))), Some(Reject::Invalid(_))));
+}

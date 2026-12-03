@@ -1,5 +1,15 @@
 <script lang="ts">
 	import { EMOJI, frequentEmoji, useEmoji } from '#lib/emoji.ts';
+	import { app } from '#lib/state.svelte.ts';
+	import { emojis, parseToken, tokenOf } from '#lib/cemoji.svelte.ts';
+	import Emo from './Emo.svelte';
+
+	interface Group {
+		name: string;
+		icon?: string | null;
+		/** [emoji or custom token, search words]. */
+		items: [string, string][];
+	}
 
 	let { onpick, onclose, class: cls = '' }: { onpick: (e: string) => void; onclose: () => void; class?: string } = $props();
 
@@ -11,13 +21,27 @@
 		const t = setTimeout(() => search?.focus(), 0);
 		return () => clearTimeout(t);
 	});
-	const frequent = frequentEmoji(16);
-	const groups = $derived.by(() => {
-		const s = q.trim().toLowerCase();
-		if (!s) return [...(frequent.length ? [{ name: 'Frequently used', items: frequent.map((e) => [e, ''] as [string, string]) }] : []), ...EMOJI];
+	// Custom emojis: the open community's first, then your other communities'.
+	const packs = $derived<Group[]>(
+		emojis.usable(app.activeConv).map((p) => ({ name: p.name, icon: p.icon, items: p.emojis.map((e) => [tokenOf(e), e.name.toLowerCase()] as [string, string]) }))
+	);
+	// A custom emoji you can no longer use (you left, it was deleted) drops out.
+	const usable = $derived(new Set(packs.flatMap((g) => g.items.map(([t]) => t))));
+	const frequent = frequentEmoji(24);
+	const groups = $derived.by((): Group[] => {
+		const s = q.trim().toLowerCase().replace(/^:|:$/g, '');
+		if (!s) {
+			const freq = frequent.filter((e) => !parseToken(e) || usable.has(e)).slice(0, 16);
+			return [...(freq.length ? [{ name: 'Frequently used', items: freq.map((e) => [e, ''] as [string, string]) }] : []), ...packs, ...EMOJI];
+		}
+		const custom = packs.flatMap((g) => g.items).filter(([t, name], i, all) => name.includes(s) && all.findIndex(([x]) => x === t) === i);
 		const hits = EMOJI.flatMap((g) => g.items).filter(([, words]) => words.split(' ').some((w) => w.startsWith(s)));
-		return [{ name: hits.length ? 'Results' : 'Nothing found', items: hits }];
+		return [{ name: custom.length + hits.length ? 'Results' : 'Nothing found', items: [...custom, ...hits] }];
 	});
+	const label = (e: string, words: string) => {
+		const t = parseToken(e);
+		return t ? `:${t.name}:` : words.split(' ')[0] || e;
+	};
 
 	function pick(e: string, ev: MouseEvent | KeyboardEvent) {
 		useEmoji(e);
@@ -62,11 +86,13 @@
 		/>
 	</div>
 	<div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-		{#each groups as g (g.name)}
-			<div class="sticky top-0 bg-bg-1 py-1 text-[0.68rem] font-bold tracking-wide text-faint uppercase">{g.name}</div>
+		{#each groups as g, i (i)}
+			<div class="sticky top-0 z-10 flex items-center gap-1.5 bg-bg-1 py-1 text-[0.68rem] font-bold tracking-wide text-faint uppercase">
+				{#if g.icon}<img src={g.icon} alt="" class="size-4 rounded" />{/if}<span class="truncate">{g.name}</span>
+			</div>
 			<div class="grid grid-cols-8 gap-0.5">
 				{#each g.items as [e, words] (e)}
-					<button class="grid size-8 place-items-center rounded text-xl hover:bg-bg-4" title={words.split(' ')[0] || e} onclick={(ev) => pick(e, ev)}>{e}</button>
+					<button class="grid size-8 place-items-center rounded text-xl hover:bg-bg-4" title={label(e, words)} onclick={(ev) => pick(e, ev)}><Emo {e} class="size-7" /></button>
 				{/each}
 			</div>
 		{/each}

@@ -365,6 +365,16 @@ async fn move_member(s: State<'_, AppState>, conv: String, member: String, from:
     core(&s).await?.move_member(&conv, &member, &from, to.as_deref()).await.map_err(e)
 }
 
+#[tauri::command]
+async fn emoji_catalog(s: State<'_, AppState>) -> R<Vec<umbra_core::EmojiPackDto>> {
+    Ok(core(&s).await?.emoji_catalog().await)
+}
+
+#[tauri::command]
+async fn emoji_images(s: State<'_, AppState>, ids: Vec<String>) -> R<std::collections::HashMap<String, String>> {
+    Ok(core(&s).await?.emoji_images(&ids).await)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -443,6 +453,8 @@ pub fn run() {
             call_key,
             call_signal,
             move_member,
+            emoji_catalog,
+            emoji_images,
             system::touch,
             system::set_busy,
             system::update_prefs,

@@ -58,6 +58,19 @@ pub enum AppBody {
     Direct { to: MemberId, sealed: SealedBox },
     /// In a DM: whether the sender wants to be friends with the other person.
     Friend { on: bool },
+    /// Images of custom emojis from other communities, sent before a message
+    /// or reaction in `channel` that uses them (in that channel's group).
+    /// Receivers check each image against its id (`umbra_ledger::emoji_id`).
+    Emojis { channel: ChannelId, emojis: Vec<EmojiBlob> },
+}
+
+/// One custom emoji's image, for [`AppBody::Emojis`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmojiBlob {
+    pub name: String,
+    #[serde(with = "serde_bytes")]
+    pub image: Vec<u8>,
+    pub animated: bool,
 }
 
 impl AppBody {
@@ -69,7 +82,8 @@ impl AppBody {
             | AppBody::Edit { channel, .. }
             | AppBody::Retract { channel, .. }
             | AppBody::React { channel, .. }
-            | AppBody::Typing { channel } => Some(*channel),
+            | AppBody::Typing { channel }
+            | AppBody::Emojis { channel, .. } => Some(*channel),
             AppBody::Call(sig) => Some(sig.channel),
             AppBody::Ledger(_)
             | AppBody::LedgerSync { .. }

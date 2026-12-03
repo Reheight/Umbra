@@ -110,6 +110,8 @@ pub struct Prefs {
     pub relay_for_others: bool,
     /// The port this device's node listens on.
     pub node_port: u16,
+    /// Use other communities' emojis in DMs (their pictures go to the DM).
+    pub share_emojis_in_dms: bool,
 }
 
 impl Prefs {
@@ -136,6 +138,7 @@ impl Default for Prefs {
             call_hops: 2,
             relay_for_others: true,
             node_port: 7711,
+            share_emojis_in_dms: false,
         }
     }
 }
@@ -360,6 +363,10 @@ pub struct CommunityDto {
     pub my_rank: u32,
     pub rules: String,
     pub icon: Option<String>,
+    /// Custom emojis, without images (see `emoji_images`).
+    pub emojis: Vec<EmojiDto>,
+    /// Members may use them in other communities and DMs.
+    pub emojis_shared: bool,
     pub members: Vec<MemberDto>,
     /// Highest first.
     pub roles: Vec<RoleDto>,
@@ -377,6 +384,39 @@ pub struct CommunityDto {
     /// last successful fetch gave this device.
     pub blocklists: Vec<String>,
     pub blocked_hashes: usize,
+}
+
+/// A custom emoji of a community.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmojiDto {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+    /// Member who added it.
+    pub by: String,
+}
+
+impl EmojiDto {
+    /// A community's emojis, by name.
+    pub fn list(s: &umbra_ledger::State) -> Vec<EmojiDto> {
+        let mut v: Vec<EmojiDto> =
+            s.emojis.iter().map(|(id, e)| EmojiDto { id: hx(id), name: e.name.clone(), animated: e.animated, by: hx(&e.by) }).collect();
+        v.sort_by_key(|e| e.name.to_lowercase());
+        v
+    }
+}
+
+/// The emojis of one community, for the picker.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmojiPackDto {
+    pub conv: String,
+    pub name: String,
+    pub icon: Option<String>,
+    /// Members may use these outside the community.
+    pub shared: bool,
+    pub emojis: Vec<EmojiDto>,
 }
 
 /// A small image as a `data:` URL, sniffing PNG, JPEG, GIF and WebP.
@@ -486,6 +526,11 @@ pub enum ActionInput {
     Rename { name: String },
     /// Base64 image bytes; empty removes the icon.
     SetIcon { icon: String },
+    /// Base64 PNG, GIF or WebP.
+    AddEmoji { name: String, image: String, animated: bool },
+    RenameEmoji { id: String, name: String },
+    DeleteEmoji { id: String },
+    SetEmojiSharing { allow: bool },
 }
 
 fn kind_of(s: &str) -> ChannelKind {
@@ -590,6 +635,20 @@ impl ActionInput {
                 }
                 Action::SetIcon { icon: b }
             }
+            ActionInput::AddEmoji { name, image, animated } => {
+                use base64::Engine;
+                let image = base64::engine::general_purpose::STANDARD
+                    .decode(image.trim())
+                    .map_err(|_| CoreError::BadInput("the emoji is not valid base64".into()))?;
+                umbra_ledger::valid_emoji_image(&image, animated).map_err(|e| CoreError::BadInput(e.into()))?;
+                if !umbra_ledger::valid_emoji_name(&name) {
+                    return Err(CoreError::BadInput("an emoji name is 2 to 32 letters, digits or underscores".into()));
+                }
+                Action::AddEmoji { name, image, animated }
+            }
+            ActionInput::RenameEmoji { id, name } => Action::RenameEmoji { id: unhex(&id)?, name },
+            ActionInput::DeleteEmoji { id } => Action::DeleteEmoji { id: unhex(&id)? },
+            ActionInput::SetEmojiSharing { allow } => Action::SetEmojiSharing { allow },
         })
     }
 }
@@ -616,6 +675,7 @@ pub fn action_kind(a: &Action) -> &'static str {
         SetGovernance { .. } | SetRelays { .. } | SetBlocklists { .. } | SetRules { .. } | Rename { .. } | SetIcon { .. } => {
             "community"
         }
+        AddEmoji { .. } | RenameEmoji { .. } | DeleteEmoji { .. } | SetEmojiSharing { .. } => "emoji",
     }
 }
 
@@ -674,6 +734,11 @@ pub fn describe(
         Action::Rename { name } => format!("Renamed the community to “{name}”"),
         Action::SetIcon { icon } if icon.is_empty() => "Removed the community icon".into(),
         Action::SetIcon { .. } => "Changed the community icon".into(),
+        Action::AddEmoji { name, .. } => format!("Added the emoji :{name}:"),
+        Action::RenameEmoji { name, .. } => format!("Renamed an emoji to :{name}:"),
+        Action::DeleteEmoji { .. } => "Deleted an emoji".into(),
+        Action::SetEmojiSharing { allow: true } => "Let members use the emojis elsewhere".into(),
+        Action::SetEmojiSharing { allow: false } => "Kept the emojis to this community".into(),
     }
 }
 
@@ -815,6 +880,9 @@ pub struct HopStatusDto {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CoreEvent {
+    /// Images arrived for these custom emoji ids.
+    #[serde(rename_all = "camelCase")]
+    Emojis { ids: Vec<String> },
     #[serde(rename_all = "camelCase")]
     MessageUpserted { conv: String, message: MessageDto },
     #[serde(rename_all = "camelCase")]
