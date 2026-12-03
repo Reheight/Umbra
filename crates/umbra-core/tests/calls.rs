@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use umbra_core::{Anonymity, CallSignalDto, Core, CoreEvent, Settings};
+use umbra_core::{ActionInput, Anonymity, CallSignalDto, Core, CoreEvent, Settings};
 use umbra_crypto::kdf::PassphraseParams;
 use umbra_relay::{
     Relay, RelayConfig,
@@ -180,6 +180,97 @@ async fn connection_details_reach_one_member_and_carry_no_local_address() {
     loop {
         let (_, s) = next_matching(&mut at_carol, "alice's state at carol", |_| true).await;
         assert!(!matches!(s, CallSignalDto::Offer { .. } | CallSignalDto::Answer { .. } | CallSignalDto::Ice { .. }), "carol saw {s:?}");
+        if matches!(s, CallSignalDto::State { muted: true, .. }) {
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_members_needs_the_permission_and_reaches_only_them() {
+    let (url, _relay) = spawn_relay(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &url).await;
+    let bob = client(&dir, "bob", &url).await;
+    let carol = client(&dir, "carol", &url).await;
+    let conv = alice.create_community("Night Owls").await.unwrap();
+    let link = alice.create_invite(&conv, 10, 24).await.unwrap();
+    for c in [&bob, &carol] {
+        c.join(&link).await.unwrap();
+    }
+    for c in [&alice, &bob, &carol] {
+        for _ in 0..300 {
+            if c.community(&conv).await.is_ok_and(|com| com.members.len() == 3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let voice_ch = |name: &'static str| ActionInput::CreateChannel { name: name.into(), kind: "voice".into(), topic: String::new(), category: None };
+    alice.act(&conv, voice_ch("lounge")).await.unwrap();
+    alice.act(&conv, voice_ch("backroom")).await.unwrap();
+    let com = alice.community(&conv).await.unwrap();
+    let id_of = |n: &str| com.channels.iter().find(|c| c.name == n).unwrap().id.clone();
+    let general = com.channels.iter().find(|c| c.kind == "voice").unwrap().id.clone();
+    let (lounge, back) = (id_of("lounge"), id_of("backroom"));
+    // The back room is hidden from everyone but its owner.
+    alice
+        .act(
+            &conv,
+            ActionInput::SetOverwrite { scope: "channel".into(), scope_id: back.clone(), target: "role".into(), target_id: "00".repeat(16), allow: 0, deny: 1 << 13 },
+        )
+        .await
+        .unwrap();
+    let bob_id = bob.community(&conv).await.unwrap().my_id;
+    let alice_id = alice.community(&conv).await.unwrap().my_id;
+    for _ in 0..300 {
+        if bob.community(&conv).await.is_ok_and(|c| c.channels.iter().any(|x| x.id == lounge) && !c.channels.iter().any(|x| x.id == back)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (mut at_bob, mut at_carol) = (watch(&bob), watch(&carol));
+
+    // Members without Move members can't.
+    let denied = bob.move_member(&conv, &alice_id, &general, Some(&lounge)).await.unwrap_err();
+    assert!(denied.to_string().contains("can't move"), "{denied}");
+    // Nobody is moved into a channel they can't join.
+    let hidden = alice.move_member(&conv, &bob_id, &general, Some(&back)).await.unwrap_err();
+    assert!(hidden.to_string().contains("can't connect"), "{hidden}");
+
+    alice.move_member(&conv, &bob_id, &general, Some(&lounge)).await.unwrap();
+    let (from, got) = next_matching(&mut at_bob, "the move at bob", |s| matches!(s, CallSignalDto::Move { .. })).await;
+    assert_eq!(from, alice_id);
+    assert!(matches!(got, CallSignalDto::Move { to: Some(ref t) } if *t == lounge), "{got:?}");
+
+    // Given access, Bob can be moved into the hidden room.
+    alice
+        .act(
+            &conv,
+            ActionInput::SetOverwrite { scope: "channel".into(), scope_id: back.clone(), target: "member".into(), target_id: bob_id.clone(), allow: (1 << 13) | (1 << 11), deny: 0 },
+        )
+        .await
+        .unwrap();
+    alice.move_member(&conv, &bob_id, &lounge, Some(&back)).await.unwrap();
+    let (_, got) = next_matching(&mut at_bob, "the move to the back room", |s| matches!(s, CallSignalDto::Move { .. })).await;
+    assert!(matches!(got, CallSignalDto::Move { to: Some(ref t) } if *t == back), "{got:?}");
+
+    // Signals about a hidden channel travel in its own key group: by the
+    // time Bob is in its call, he holds its keys.
+    for _ in 0..300 {
+        if bob.community(&conv).await.is_ok_and(|c| c.channels.iter().any(|x| x.id == back && x.keys)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    alice.move_member(&conv, &bob_id, &back, None).await.unwrap();
+    next_matching(&mut at_bob, "the disconnect", |s| matches!(s, CallSignalDto::Move { to: None })).await;
+
+    // A broadcast afterwards reaches Carol; none of the moves did.
+    alice.call_signal(&conv, &general, &general, None, CallSignalDto::State { muted: true, video: false, screen: false }).await.unwrap();
+    loop {
+        let (_, s) = next_matching(&mut at_carol, "alice's state at carol", |_| true).await;
+        assert!(!matches!(s, CallSignalDto::Move { .. }), "carol saw {s:?}");
         if matches!(s, CallSignalDto::State { muted: true, .. }) {
             break;
         }

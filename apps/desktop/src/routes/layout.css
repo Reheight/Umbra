@@ -400,3 +400,9 @@
 .typing-dot {
 	animation: dots 1.2s infinite;
 }
+
+/* Full-window layers (settings, the call, modals) start below Umbra's own
+   title bar, so it stays visible and usable. Set by TitleBar. */
+.fixed.inset-0 {
+	top: var(--titlebar, 0px);
+}

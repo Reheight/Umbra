@@ -13,17 +13,19 @@
 	import AppearanceSettings from './AppearanceSettings.svelte';
 	import DevicesSettings from './DevicesSettings.svelte';
 	import HopSettings from './HopSettings.svelte';
+	import VoiceSettings from './VoiceSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
-	type Tab = 'identity' | 'look' | 'notify' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys' | 'advanced' | 'relay';
+	type Tab = 'identity' | 'look' | 'notify' | 'voice' | 'network' | 'security' | 'devices' | 'backup' | 'about' | 'keys' | 'advanced' | 'relay';
 	let tab = $state<Tab>('identity');
 	// label, icon, one-line description shown in the page header
 	const TABS: Record<Tab, [string, string, string]> = {
 		identity: ['Identity', 'fingerprint', 'Your name, fingerprint and contact card'],
 		look: ['Appearance', 'smile', 'Theme and density on this device'],
 		notify: ['Notifications', 'bell', 'What reaches the desktop, and how much it says'],
+		voice: ['Voice & video', 'headphones', 'Microphone, speakers, camera and screen share'],
 		network: ['Privacy & network', 'globe', 'Hops, relays, proxy and media permissions'],
 		security: ['Sign-in & security', 'lock', 'Auto-lock and the ways to unlock this profile'],
 		devices: ['Devices', 'monitor', 'The devices linked to this identity'],
@@ -34,7 +36,7 @@
 		advanced: ['Advanced', 'settings', 'Developer mode and members you blocked']
 	};
 	const GROUPS: [string, Tab[]][] = [
-		['You', ['identity', 'look', 'notify']],
+		['You', ['identity', 'look', 'notify', 'voice']],
 		['Privacy and safety', ['network', 'security', 'devices', 'backup']],
 		['Hosting', ['relay']],
 		['Reference', ['about', 'keys', 'advanced']]
@@ -202,6 +204,8 @@
 				{:else if tab === 'security'}
 					<LockSettings />
 					<SignInSettings />
+				{:else if tab === 'voice'}
+					<VoiceSettings />
 				{:else if tab === 'notify'}
 					<NotifySettings />
 				{:else if tab === 'devices'}

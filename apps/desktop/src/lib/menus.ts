@@ -6,6 +6,7 @@ import { P, FOREVER, hasPerm, type Category, type Channel, type ConvSummary, typ
 import { quickReactions, useEmoji } from './emoji';
 import { copy } from './util';
 import type { MenuEntry, MenuItem } from './menu.svelte';
+import { call } from './call.svelte';
 
 const EVERYONE = '00'.repeat(16);
 
@@ -221,6 +222,25 @@ function dmPartnerMenu(id: string): MenuEntry[] {
 	];
 }
 
+/** Move to another voice channel, or disconnect: for someone in a call, with Move members. */
+function voiceItems(id: string, name: string): MenuEntry[] {
+	const c = app.community;
+	if (!c) return [];
+	const from = call.whereIs(c.id, id);
+	const src = c.channels.find((x) => x.id === from);
+	const may = (ch: Channel) => hasPerm(ch.myPerms, P.MOVE_MEMBERS);
+	if (!from || !src || !may(src)) return [];
+	const dests = c.channels.filter((x) => x.kind === 'voice' && x.id !== from && may(x));
+	return [
+		dests.length > 0 && {
+			label: 'Move to',
+			icon: 'volume',
+			items: dests.map((ch) => ({ label: ch.name, icon: ch.private ? 'lock' : 'volume', run: () => call.moveMember(c.id, id, name, from, ch) }))
+		},
+		{ label: 'Disconnect', icon: 'phoneoff', danger: true, run: () => call.moveMember(c.id, id, name, from, null) }
+	];
+}
+
 export function memberMenu(id: string): MenuEntry[] {
 	const c = app.community;
 	if (!c) return [];
@@ -271,6 +291,8 @@ export function memberMenu(id: string): MenuEntry[] {
 					};
 				})
 			},
+		'-',
+		...voiceItems(id, m.name),
 		'-',
 		above &&
 			hasPerm(perms, P.TIMEOUT) &&

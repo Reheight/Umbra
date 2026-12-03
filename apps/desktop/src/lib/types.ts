@@ -290,7 +290,9 @@ export type CallSignal =
 	| { type: 'ice'; candidate: string }
 	| { type: 'state'; muted: boolean; video: boolean; screen: boolean }
 	| { type: 'heartbeat' }
-	| { type: 'sfu'; relay: string; secret: string };
+	| { type: 'sfu'; relay: string; secret: string }
+	/** A moderator moved you to channel `to`, or disconnected you (null). */
+	| { type: 'move'; to: string | null };
 
 export type CoreEvent =
 	| { type: 'messageUpserted'; conv: string; message: Message }
