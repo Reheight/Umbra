@@ -112,7 +112,7 @@ class CallController {
 	/** 'sfu' once the call has moved to a relay's media forwarder. */
 	mode = $state<'mesh' | 'sfu'>('mesh');
 	/** TURN/STUN servers and forwarders offered by this community's relays. */
-	private servers: CallServers = { ice: [], sfu: [] };
+	private servers: CallServers = { ice: [], sfu: [], hops: false };
 	private sfu: { relay: string; secret: string } | null = null;
 	private sfuPc: RTCPeerConnection | null = null;
 	private sfuGen = 0;
@@ -207,9 +207,16 @@ class CallController {
 		// Calls never connect member to member directly: that would show each
 		// person's IP address to the others. Without a relay to carry the
 		// media there is no call.
-		const hasTurn = !!servers?.ice.some((i) => i.urls.some(isTurn)) || !!app.profile?.settings.iceServers.some(isTurn);
+		// Through hops only the tunnels count: a TURN server from Settings
+		// would be contacted directly and see this device's address.
+		const hasTurn = !!servers?.ice.some((i) => i.urls.some(isTurn)) || (!servers?.hops && !!app.profile?.settings.iceServers.some(isTurn));
 		if (!hasTurn && !servers?.sfu.length) {
-			app.toast('error', 'Calls are unavailable here: none of this community\'s relays carries call media (TURN or forwarding). Umbra does not connect callers directly, because that would show them each other\'s IP address.');
+			{
+				const ch = app.profile?.prefs.callHops ?? 0;
+				const nodes = app.status.hops?.nodes ?? 0;
+				if (app.status.hops && ch > 0 && nodes < ch) app.toast('error', `Calls are set to ${ch} hop${ch === 1 ? '' : 's'} and ${nodes} member${nodes === 1 ? ' is' : 's are'} relaying right now. Umbra does not place the call another way. Lower call hops in Settings, or try again later.`);
+				else app.toast('error', 'Calls are unavailable here: none of this community\'s relays carries call media (TURN or forwarding). Umbra does not connect callers directly, because that would show them each other\'s IP address.');
+			}
 			return;
 		}
 		if (!(await this.ensure(withVideo ? ['mic', 'cam'] : ['mic']))) return;
@@ -242,7 +249,7 @@ class CallController {
 		this.muted = false;
 		this.screen = false;
 		this.mode = 'mesh';
-		this.servers = servers ?? { ice: [], sfu: [] };
+		this.servers = servers ?? { ice: [], sfu: [], hops: false };
 		this.worker = new Worker(new URL('./sframe.worker.ts', import.meta.url), { type: 'module' });
 		this.worker.onmessage = (ev) => {
 			const d = ev.data;
@@ -569,7 +576,7 @@ class CallController {
 	private rtcConfig(forwarder = false): RTCConfiguration & { encodedInsertableStreams?: boolean } {
 		const s = app.profile?.settings;
 		// STUN entries are left out: they only reveal this device's address.
-		const mine = (s?.iceServers ?? []).filter(isTurn).map((u) => {
+		const mine = (this.servers.hops ? [] : (s?.iceServers ?? [])).filter(isTurn).map((u) => {
 			// turn:user:pass@host:port
 			const m = /^(turns?):([^:@]+):([^@]+)@(.+)$/.exec(u);
 			return m ? { urls: `${m[1]}:${m[4]}`, username: m[2], credential: m[3] } : { urls: u };
@@ -637,6 +644,10 @@ class CallController {
 					.then(async () => {
 						const m = JSON.parse(ev.data);
 						if (m?.type !== 'offer' || pc.signalingState === 'closed') return;
+						// Through hops the forwarder is reached by a local tunnel.
+						// Its own address, repeated in later offers, must not be
+						// tried: that would be a direct connection.
+						if (this.servers.hops) m.sdp = String(m.sdp).replace(/^a=candidate:.*\r?\n/gm, '');
 						await pc.setRemoteDescription(m);
 						await pc.setLocalDescription(await pc.createAnswer());
 						dc.send(JSON.stringify(pc.localDescription));

@@ -116,7 +116,7 @@ impl Prefs {
     /// Defaults, but connecting to relays directly and not relaying for
     /// others: no part of the hop network runs.
     pub fn direct() -> Self {
-        Self { hops: 0, relay_for_others: false, ..Default::default() }
+        Self { hops: 0, call_hops: 0, relay_for_others: false, ..Default::default() }
     }
 }
 
@@ -745,6 +745,9 @@ pub struct CallServersDto {
     pub ice: Vec<IceServerDto>,
     /// Relays that forward media for large calls.
     pub sfu: Vec<String>,
+    /// Call media goes through hops: the entries in `ice` are tunnels on
+    /// this machine, and no other server may be used for the call.
+    pub hops: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

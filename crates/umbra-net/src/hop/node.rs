@@ -31,13 +31,15 @@ use umbra_crypto::{
 
 use super::{
     HopError, NodeDescriptor,
-    cell::{Cell, EndReason, MAX_DATA, Relay, RelayMsg},
+    cell::{Cell, Deframer, EndReason, MAX_DATA, Relay, RelayMsg, frame},
     exit_key,
     link::{BoxIo, Dialer, cell_reader, read_cell, write_cell},
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A datagram path with nothing on it for this long is closed.
+const DATAGRAM_IDLE: Duration = Duration::from_secs(90);
 /// Connections out that one circuit may hold at once.
 const MAX_STREAMS: usize = 32;
 
@@ -46,6 +48,8 @@ const MAX_STREAMS: usize = 32;
 #[derive(Default)]
 pub struct ExitPolicy {
     allowed: RwLock<HashSet<[u8; 32]>>,
+    /// The same relays by host alone, for their media ports.
+    hosts: RwLock<HashSet<[u8; 32]>>,
 }
 
 impl ExitPolicy {
@@ -56,7 +60,16 @@ impl ExitPolicy {
     }
 
     pub fn set(&self, relays: impl IntoIterator<Item = (String, u16)>) {
+        let relays: Vec<(String, u16)> = relays.into_iter().collect();
+        *self.hosts.write() = relays.iter().map(|(h, _)| exit_key(h, 0)).collect();
         *self.allowed.write() = relays.into_iter().map(|(h, p)| exit_key(&h, p)).collect();
+    }
+
+    /// Whether datagrams may go to `host:port`: any unprivileged port of a
+    /// relay this node connects to. A relay's media ports are not fixed, so
+    /// they cannot be listed one by one.
+    pub fn allows_datagrams(&self, host: &str, port: u16) -> bool {
+        port >= 1024 && self.hosts.read().contains(&exit_key(host, 0))
     }
 
     pub fn allows(&self, host: &str, port: u16) -> bool {
@@ -294,6 +307,18 @@ impl Node {
                                         None
                                     }
                                 }
+                                Relay::BeginUdp { host, port } => {
+                                    if streams.len() + connecting.len() >= MAX_STREAMS || streams.contains_key(&msg.stream) || !connecting.insert(msg.stream) {
+                                        Some(Relay::End(EndReason::TooMany))
+                                    } else if !self.cfg.exit.allows_datagrams(&host, port) {
+                                        connecting.remove(&msg.stream);
+                                        Some(Relay::End(EndReason::NotAllowed))
+                                    } else {
+                                        self.exits.fetch_add(1, Ordering::Relaxed);
+                                        tokio::spawn(exit_datagrams(msg.stream, host, port, ev_tx.clone()));
+                                        None
+                                    }
+                                }
                                 Relay::Data(bytes) => {
                                     if let Some(tx) = streams.get(&msg.stream)
                                         && tx.send(bytes).await.is_err()
@@ -438,6 +463,66 @@ async fn exit_stream(stream: u16, host: String, port: u16, ev: mpsc::Sender<Exit
     let _ = ev.send(ExitEvent::Closed { stream, reason: EndReason::Done }).await;
 }
 
+/// One datagram path out to a relay's media port, for the last hop of a
+/// circuit. The socket only ever talks to that one address.
+async fn exit_datagrams(stream: u16, host: String, port: u16, ev: mpsc::Sender<ExitEvent>) {
+    let open = async {
+        let addr = tokio::net::lookup_host((host.as_str(), port)).await.ok()?.next()?;
+        let local: std::net::SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+        let s = tokio::net::UdpSocket::bind(local).await.ok()?;
+        s.connect(addr).await.ok()?;
+        Some(s)
+    };
+    let Ok(Some(sock)) = tokio::time::timeout(CONNECT_TIMEOUT, open).await else {
+        let _ = ev.send(ExitEvent::Closed { stream, reason: EndReason::Unreachable }).await;
+        return;
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    if ev.send(ExitEvent::Connected { stream, tx }).await.is_err() {
+        return;
+    }
+    let mut frames = Deframer::default();
+    let mut buf = vec![0u8; 2048];
+    let reason = loop {
+        tokio::select! {
+            bytes = rx.recv() => {
+                // The circuit dropped this stream.
+                let Some(bytes) = bytes else { return };
+                frames.push(&bytes);
+                loop {
+                    match frames.next() {
+                        Ok(Some(d)) => { let _ = sock.send(&d).await; }
+                        Ok(None) => break,
+                        Err(_) => {
+                            let _ = ev.send(ExitEvent::Closed { stream, reason: EndReason::Failed }).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            n = sock.recv(&mut buf) => match n {
+                Ok(n) => {
+                    // Media is live: when the circuit is backed up, a late
+                    // datagram is worth less than none.
+                    if let Some(f) = frame(&buf[..n]) {
+                        match ev.try_send(ExitEvent::Data { stream, bytes: f }) {
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            _ => {}
+                        }
+                    }
+                }
+                // Windows reports an unreachable port on the next read: not
+                // the end of the path, the far side may yet come up.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(_) => break EndReason::Done,
+            },
+            // Nothing either way for a while: the call is over.
+            _ = tokio::time::sleep(DATAGRAM_IDLE) => break EndReason::Done,
+        }
+    };
+    let _ = ev.send(ExitEvent::Closed { stream, reason }).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,7 +545,12 @@ mod tests {
         let p = ExitPolicy::new([("relay.example".to_owned(), 443)]);
         assert!(p.allows("relay.example", 443) && p.allows("Relay.Example", 443));
         assert!(!p.allows("relay.example", 80) && !p.allows("evil.example", 443) && !p.allows("sub.relay.example", 443));
+        // Datagrams: the same relays, any unprivileged port, and no more
+        // entries in the published list for it.
+        assert!(p.allows_datagrams("relay.example", 3478) && p.allows_datagrams("RELAY.example", 42010));
+        assert!(!p.allows_datagrams("relay.example", 53) && !p.allows_datagrams("evil.example", 3478));
+        assert_eq!(p.keys().len(), 1);
         p.set([]);
-        assert!(!p.allows("relay.example", 443) && p.keys().is_empty());
+        assert!(!p.allows("relay.example", 443) && p.keys().is_empty() && !p.allows_datagrams("relay.example", 3478));
     }
 }

@@ -334,6 +334,8 @@ export interface HopStatus {
 export interface CallServers {
 	ice: { urls: string[]; username?: string; credential?: string }[];
 	sfu: string[];
+	/** Call media goes through hops: `ice` holds local tunnels, and no other server may be used. */
+	hops: boolean;
 }
 
 export interface CallKey {

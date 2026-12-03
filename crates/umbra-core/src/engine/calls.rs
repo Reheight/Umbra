@@ -77,6 +77,43 @@ pub(crate) fn relay_only_sdp(sdp: &str) -> String {
     out
 }
 
+fn candidate_port(line: &str) -> Option<u16> {
+    let parts: Vec<&str> = line.strip_prefix("a=candidate:")?.split_ascii_whitespace().collect();
+    if !parts.get(2)?.eq_ignore_ascii_case("udp") {
+        return None;
+    }
+    parts.get(5)?.parse().ok()
+}
+
+/// The UDP ports named by the candidates of a session description.
+pub(crate) fn candidate_ports(sdp: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = sdp.lines().filter_map(|l| candidate_port(l.trim_end())).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// A session description with each candidate's address replaced by the
+/// tunnel for its port. Candidates with no tunnel are removed: what is left
+/// never names an address outside this machine.
+pub(crate) fn retarget_candidates(sdp: &str, tunnels: &HashMap<u16, std::net::SocketAddr>) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if !text.starts_with("a=candidate:") {
+            out.push_str(line);
+            continue;
+        }
+        let Some(to) = candidate_port(text).and_then(|p| tunnels.get(&p)) else { continue };
+        let mut parts: Vec<String> = text.split_ascii_whitespace().map(str::to_owned).collect();
+        parts[4] = to.ip().to_string();
+        parts[5] = to.port().to_string();
+        out.push_str(&parts.join(" "));
+        out.push_str(&line[text.len()..]);
+    }
+    out
+}
+
 /// What may be sent of a signal: relayed candidates only. `None` when nothing
 /// of it may go out (a candidate that is not relayed).
 pub(crate) fn sanitize(kind: CallKind) -> Option<CallKind> {
@@ -217,22 +254,30 @@ impl Core {
     pub async fn call_servers(&self, conv: &str) -> Result<CallServersDto> {
         let (_, relays) = self.conv_relays(conv).await?;
         let Some(net) = self.net() else { return Ok(CallServersDto::default()) };
-        // Call media does not travel through hops yet. Offering the relay's
-        // media address here would have the app send to it directly, and
-        // show it this device's address: offer nothing instead.
-        if self.hops_in_use().is_some() {
-            return Ok(CallServersDto::default());
-        }
+        let path = self.call_path();
         let asks = relays.iter().take(MAX_RELAYS).map(|r| {
             let net = net.clone();
             async move { (r.clone(), tokio::time::timeout(Duration::from_secs(20), net.media_offer(r)).await) }
         });
-        let mut out = CallServersDto::default();
+        let mut out = CallServersDto { hops: path.is_some(), ..Default::default() };
         for (relay, res) in futures_util::future::join_all(asks).await {
             let Ok(Ok((host, creds, sfu))) = res else { continue };
             if let Some(c) = creds {
+                // Through hops the app is given a tunnel on this machine in
+                // place of the relay's address, so the media cannot go to
+                // the relay directly. No tunnel, no entry.
+                let at = match &path {
+                    None => format!("{host}:{}", c.port),
+                    Some((hop, hops)) => match hop.media_tunnel(&relay, c.port, *hops).await {
+                        Ok(addr) => addr.to_string(),
+                        Err(e) => {
+                            tracing::debug!(relay, error = %e, "no call path through hops");
+                            continue;
+                        }
+                    },
+                };
                 out.ice.push(IceServerDto {
-                    urls: vec![format!("turn:{host}:{}?transport=udp", c.port)],
+                    urls: vec![format!("turn:{at}?transport=udp")],
                     username: Some(c.username),
                     credential: Some(c.credential),
                 });
@@ -274,7 +319,29 @@ impl Core {
         // Local network addresses in the offer would tell it more than that.
         // Relayed candidates stay: they are the relay's own addresses.
         let offer = relay_only_sdp(offer);
-        net.sfu_join(relay, &sfu_room(&secret), &sfu_stream_id(&secret, &me), &offer).await.map_err(|e| CoreError::Net(e.to_string()))
+        let path = self.call_path();
+        if let Some((hop, hops)) = &path {
+            // Before anything is asked of the relay: is there a way to it?
+            let short = hop.status().nodes < *hops;
+            if short {
+                return Err(CoreError::Net(format!("calls are set to {hops} hops and fewer members than that are relaying right now")));
+            }
+        }
+        let answer =
+            net.sfu_join(relay, &sfu_room(&secret), &sfu_stream_id(&secret, &me), &offer).await.map_err(|e| CoreError::Net(e.to_string()))?;
+        let Some((hop, hops)) = path else { return Ok(answer) };
+        // The answer names the relay's media address. Put a tunnel on this
+        // machine in its place, so the app sends there and nowhere else.
+        let mut tunnels = HashMap::new();
+        for port in candidate_ports(&answer) {
+            if let Ok(addr) = hop.media_tunnel(relay, port, hops).await {
+                tunnels.insert(port, addr);
+            }
+        }
+        if tunnels.is_empty() {
+            return Err(CoreError::Net("no path through hops to the relay's media port".into()));
+        }
+        Ok(retarget_candidates(&answer, &tunnels))
     }
 }
 
@@ -288,6 +355,18 @@ mod tests {
     const RELAY: &str = "candidate:3 1 udp 41885439 198.51.100.7 42010 typ relay raddr 203.0.113.9 rport 54321 generation 0 ufrag abcd";
     const MDNS: &str = "candidate:4 1 udp 2113937151 3f5a1c2e-aaaa-bbbb-cccc-0123456789ab.local 5000 typ host";
     const V6: &str = "candidate:6 1 udp 2122197247 2001:db8::1 5000 typ host";
+
+    #[test]
+    fn a_forwarder_answer_is_pointed_at_the_tunnels() {
+        let sdp = "v=0\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:wxyz\r\na=candidate:1 1 udp 2130706431 198.51.100.7 40111 typ host\r\na=candidate:2 1 UDP 2130706431 198.51.100.7 40222 typ host\r\na=candidate:3 1 tcp 1 198.51.100.7 9 typ host tcptype active\r\na=end-of-candidates\r\n";
+        assert_eq!(candidate_ports(sdp), vec![40111, 40222]);
+        let tunnels = HashMap::from([(40111u16, "127.0.0.1:50001".parse().unwrap())]);
+        let out = retarget_candidates(sdp, &tunnels);
+        assert!(out.contains("a=candidate:1 1 udp 2130706431 127.0.0.1 50001 typ host\r\n"), "{out}");
+        assert!(!out.contains("198.51.100.7") && !out.contains("40222") && !out.contains("tcp"), "{out}");
+        assert!(out.starts_with("v=0\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:wxyz\r\n") && out.ends_with("a=end-of-candidates\r\n"));
+        assert!(!retarget_candidates(sdp, &HashMap::new()).contains("candidate:1"));
+    }
 
     #[test]
     fn only_relayed_candidates_pass_and_lose_the_related_address() {

@@ -4,16 +4,29 @@ use std::time::Duration;
 
 use umbra_core::{Anonymity, Core, CoreEvent, Prefs, Settings};
 use umbra_crypto::kdf::PassphraseParams;
-use umbra_relay::{Relay, RelayConfig};
+use umbra_relay::{
+    Relay, RelayConfig,
+    media::{SfuConfig, TurnConfig},
+};
 
 const P: PassphraseParams = PassphraseParams::TEST;
 
-async fn spawn_relay() -> String {
-    let relay = Relay::new(RelayConfig { pow_bits: 6, ..Default::default() }).unwrap();
+async fn spawn_relay() -> (String, u16) {
+    let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let ip = [127, 0, 0, 1].into();
+    let relay = Relay::new(RelayConfig {
+        pow_bits: 6,
+        turn: Some(TurnConfig { listen: local, public_ip: ip, ports: (44000, 44999) }),
+        sfu: Some(SfuConfig { listen: local, public_ip: ip }),
+        ..Default::default()
+    })
+    .unwrap();
+    relay.start_media().await.unwrap();
+    let turn = relay.turn_port().unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { umbra_relay::serve(l, relay).await.unwrap() });
-    format!("http://{addr}")
+    (format!("http://{addr}"), turn)
 }
 
 async fn client(dir: &tempfile::TempDir, name: &str, relay: &str, prefs: Prefs) -> Core {
@@ -38,7 +51,7 @@ async fn online(c: &Core) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn members_chat_through_each_other() {
     umbra_net::hop::test_on_loopback(true);
-    let relay = spawn_relay().await;
+    let (relay, turn_port) = spawn_relay().await;
     let dir = tempfile::tempdir().unwrap();
 
     // The defaults: three hops, and relaying for others.
@@ -78,9 +91,27 @@ async fn members_chat_through_each_other() {
     .await;
     assert!(alice.status().await.hops.unwrap().carried > 0, "alice carried others' connections too");
 
-    // Calls would go to the relay's media address directly, so with hops
-    // on none is offered.
+    // Calls: the app is handed a tunnel on this machine, never the relay's
+    // own media address.
+    let s = alice.call_servers(&conv).await.unwrap();
+    assert_eq!(s.sfu, vec![relay.clone()]);
+    let url = &s.ice[0].urls[0];
+    let port: u16 = url.strip_prefix("turn:127.0.0.1:").and_then(|r| r.strip_suffix("?transport=udp")).expect(url).parse().unwrap();
+    assert_ne!(port, turn_port);
+    assert!(s.ice[0].credential.is_some());
+    // With calls set to more hops than there are members, no call path is
+    // offered at all, and the forwarder is not asked.
+    alice.update_prefs(Prefs { call_hops: 5, ..alice.prefs() }).await.unwrap();
+    until("alice is back online", || online(&alice)).await;
     assert!(alice.call_servers(&conv).await.unwrap().ice.is_empty());
+    let refused = alice.sfu_join(&conv, &relay, &"11".repeat(32), "v=0").await.unwrap_err();
+    assert!(refused.to_string().contains("5 hops"), "{refused}");
+    // Call hops off is the user's choice to show the relay their address.
+    alice.update_prefs(Prefs { call_hops: 0, ..alice.prefs() }).await.unwrap();
+    until("alice is back online", || online(&alice)).await;
+    assert_eq!(alice.call_servers(&conv).await.unwrap().ice[0].urls[0], format!("turn:127.0.0.1:{turn_port}?transport=udp"));
+    alice.update_prefs(Prefs { call_hops: 2, ..alice.prefs() }).await.unwrap();
+    until("alice is back online", || online(&alice)).await;
 
     // The members carrying Alice's connection leave. She is told at once,
     // drops offline, and does not reconnect another way.

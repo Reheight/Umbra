@@ -31,6 +31,7 @@ use tokio::{
 
 use super::{
     Circuit, Dialer, ExitPolicy, HopError, MAX_HOPS, MIN_HOPS, Node, NodeConfig, NodeDescriptor, TcpDialer,
+    cell::{Deframer, frame},
     node::NodeStats,
     select_path,
 };
@@ -48,6 +49,10 @@ pub struct HopConfig {
     /// Nodes on every circuit, 1 to 10. With 0 no circuits are built and
     /// the proxy refuses everything: only the node runs.
     pub hops: usize,
+    /// Nodes on a circuit that carries call media (asked for per tunnel;
+    /// kept here so enough nodes are looked for). 0 when calls do not use
+    /// hops.
+    pub call_hops: usize,
     /// Run a node that carries other people's circuits.
     pub relay_for_others: bool,
     /// Where that node listens.
@@ -65,6 +70,7 @@ impl Default for HopConfig {
     fn default() -> Self {
         Self {
             hops: 3,
+            call_hops: 2,
             relay_for_others: true,
             listen: SocketAddr::from(([0, 0, 0, 0], 7711)),
             public_addr: None,
@@ -97,7 +103,10 @@ struct Inner {
     exit: Arc<ExitPolicy>,
     relays: Mutex<Vec<String>>,
     nodes: Mutex<Vec<NodeDescriptor>>,
-    pool: tokio::sync::Mutex<HashMap<(String, u16), Arc<Circuit>>>,
+    /// Open circuits, by relay and length.
+    pool: tokio::sync::Mutex<HashMap<(String, u16, usize), Arc<Circuit>>>,
+    /// Media tunnels: where each one listens on loopback.
+    tunnels: Mutex<HashMap<(String, u16, u16, usize), SocketAddr>>,
     /// The node every circuit of this session enters through.
     guard: Mutex<Option<[u8; 32]>>,
     avoid: Mutex<HashMap<[u8; 32], Instant>>,
@@ -184,6 +193,7 @@ impl HopNet {
             relays: Mutex::new(Vec::new()),
             nodes: Mutex::new(Vec::new()),
             pool: tokio::sync::Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
             guard: Mutex::new(None),
             avoid: Mutex::new(HashMap::new()),
             token: hex::encode(umbra_crypto::random_bytes::<16>()),
@@ -230,12 +240,37 @@ impl HopNet {
         HopStatus {
             hops: i.cfg.hops,
             nodes: i.usable_nodes().len(),
-            circuits: i.pool.try_lock().map(|p| p.values().filter(|c| !c.is_closed()).count()).unwrap_or(0),
+            circuits: i.pool.try_lock().map(|p| p.iter().filter(|((_, _, n), c)| *n == i.cfg.hops && !c.is_closed()).count()).unwrap_or(0),
             relaying: i.node.is_some() && !i.stopped.load(Ordering::Relaxed),
             listed_as: i.listed_as.lock().clone(),
             carried: i.node.as_ref().map(|n| n.stats()).unwrap_or_default(),
             problem: i.problem.lock().clone(),
         }
+    }
+
+    /// A way for call media to reach a relay's media port (`udp_port` on the
+    /// host of `relay`) through a circuit of `hops` nodes. Returns a UDP
+    /// address on loopback: datagrams sent to it come out at the last node,
+    /// and the answers come back to whoever sent them. The relay sees the
+    /// last node's address.
+    pub async fn media_tunnel(&self, relay: &str, udp_port: u16, hops: usize) -> Result<SocketAddr, HopError> {
+        if !(MIN_HOPS..=MAX_HOPS).contains(&hops) {
+            return Err(HopError::BadHopCount);
+        }
+        let (host, port) = host_port(relay).ok_or(HopError::NoExit)?;
+        let i = &self.inner;
+        // Fail now, not at the first packet, if there is no path.
+        i.circuit(&host, port, hops).await?;
+        let key = (host.to_ascii_lowercase(), port, udp_port, hops);
+        if let Some(addr) = i.tunnels.lock().get(&key) {
+            return Ok(*addr);
+        }
+        let sock = tokio::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = sock.local_addr()?;
+        i.tunnels.lock().insert(key, addr);
+        let task = tokio::spawn(tunnel_loop(Arc::downgrade(i), Arc::new(sock), host, port, udp_port, hops));
+        i.tasks.lock().push(task);
+        Ok(addr)
     }
 
     /// Changes each time a circuit that was in use is lost.
@@ -305,8 +340,8 @@ impl Inner {
     }
 
     /// A circuit to `host:port`: the one already open, or a new one.
-    async fn circuit(self: &Arc<Self>, host: &str, port: u16) -> Result<Arc<Circuit>, HopError> {
-        let key = (host.to_ascii_lowercase(), port);
+    async fn circuit(self: &Arc<Self>, host: &str, port: u16, hops: usize) -> Result<Arc<Circuit>, HopError> {
+        let key = (host.to_ascii_lowercase(), port, hops);
         let mut pool = self.pool.lock().await;
         if let Some(c) = pool.get(&key)
             && !c.is_closed()
@@ -318,7 +353,7 @@ impl Inner {
         for _ in 0..BUILD_TRIES {
             let nodes = self.usable_nodes();
             let guard = *self.guard.lock();
-            let path = match select_path(&nodes, self.cfg.hops, host, port, guard.as_ref(), None) {
+            let path = match select_path(&nodes, hops, host, port, guard.as_ref(), None) {
                 Ok(p) => p,
                 Err(e) => {
                     last = e;
@@ -330,18 +365,20 @@ impl Inner {
                 Ok(c) => {
                     let c = Arc::new(c);
                     // Keep entering through the same node from now on.
-                    if self.cfg.hops > 1 {
+                    if hops > 1 {
                         self.guard.lock().get_or_insert(path[0].id());
                     }
                     *self.problem.lock() = None;
                     pool.insert(key.clone(), c.clone());
-                    let (me, watched) = (Arc::downgrade(self), c.clone());
+                    // Watch without holding the circuit: dropping it from the
+                    // pool has to be enough to tear it down.
+                    let (me, watched, mut gone) = (Arc::downgrade(self), Arc::downgrade(&c), c.closed_watch());
                     tokio::spawn(async move {
-                        watched.closed().await;
+                        let _ = gone.wait_for(|g| *g).await;
                         let Some(me) = me.upgrade() else { return };
                         let mut pool = me.pool.lock().await;
                         // Lost while still ours (not dropped on purpose).
-                        if pool.get(&key).is_some_and(|c| Arc::ptr_eq(c, &watched)) {
+                        if pool.get(&key).is_some_and(|c| std::sync::Weak::ptr_eq(&Arc::downgrade(c), &watched)) {
                             pool.remove(&key);
                             me.lost.send_modify(|n| *n += 1);
                         }
@@ -374,7 +411,7 @@ impl Inner {
     async fn open(self: &Arc<Self>, host: &str, port: u16) -> Result<DuplexStream, HopError> {
         let mut last = HopError::Closed;
         for _ in 0..2 {
-            let c = self.circuit(host, port).await?;
+            let c = self.circuit(host, port, self.cfg.hops).await?;
             match c.connect(host, port).await {
                 Ok(s) => return Ok(s),
                 // It died between being found and being used: build another.
@@ -433,7 +470,7 @@ async fn directory_loop(inner: Arc<Inner>) {
             *inner.nodes.lock() = found.into_values().collect();
         }
         // Look again soon while there are too few nodes to build a circuit.
-        let enough = answered && inner.usable_nodes().len() >= inner.cfg.hops.max(1);
+        let enough = answered && inner.usable_nodes().len() >= inner.cfg.hops.max(inner.cfg.call_hops).max(1);
         pause(&mut poke, if relays.is_empty() || enough { DIRECTORY_EVERY } else { Duration::from_secs(5) }).await;
     }
 }
@@ -479,6 +516,88 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
             }
         }
         pause(&mut poke, ANNOUNCE_EVERY).await;
+    }
+}
+
+// ---- media tunnels --------------------------------------------------------
+
+/// Senders the app may have at once on one tunnel (it sends from one socket
+/// per network interface).
+const TUNNEL_SENDERS: usize = 16;
+const TUNNEL_IDLE: Duration = Duration::from_secs(90);
+
+/// One loopback UDP socket. Each local sender gets its own datagram stream
+/// on the circuit, and so its own socket at the last node: the relay tells
+/// them apart exactly as it would have without the tunnel.
+async fn tunnel_loop(inner: std::sync::Weak<Inner>, sock: Arc<tokio::net::UdpSocket>, host: String, port: u16, udp_port: u16, hops: usize) {
+    let senders: Arc<Mutex<HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>>> = Arc::default();
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let (n, from) = match sock.recv_from(&mut buf).await {
+            Ok(x) => x,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(_) => return,
+        };
+        let Some(framed) = frame(&buf[..n]) else { continue };
+        let known = senders.lock().get(&from).cloned();
+        let tx = match known {
+            Some(tx) => tx,
+            None => {
+                if senders.lock().len() >= TUNNEL_SENDERS {
+                    continue;
+                }
+                let Some(inner) = inner.upgrade() else { return };
+                let (tx, rx) = tokio::sync::mpsc::channel(256);
+                senders.lock().insert(from, tx.clone());
+                let (senders, sock, host) = (senders.clone(), sock.clone(), host.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = tunnel_sender(&inner, &sock, from, rx, &host, port, udp_port, hops).await {
+                        tracing::debug!(error = %e, "media tunnel");
+                    }
+                    senders.lock().remove(&from);
+                });
+                tx
+            }
+        };
+        // Live media: when the path is backed up, drop rather than delay.
+        let _ = tx.try_send(framed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn tunnel_sender(
+    inner: &Arc<Inner>,
+    sock: &tokio::net::UdpSocket,
+    from: SocketAddr,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    host: &str,
+    port: u16,
+    udp_port: u16,
+    hops: usize,
+) -> Result<(), HopError> {
+    let circuit = inner.circuit(host, port, hops).await?;
+    let stream = circuit.connect_datagrams(host, udp_port).await?;
+    let (mut r, mut w) = tokio::io::split(stream);
+    let mut frames = Deframer::default();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            out = rx.recv() => {
+                let Some(out) = out else { return Ok(()) };
+                w.write_all(&out).await?;
+            }
+            n = r.read(&mut buf) => {
+                let n = n?;
+                if n == 0 {
+                    return Ok(());
+                }
+                frames.push(&buf[..n]);
+                while let Some(d) = frames.next()? {
+                    let _ = sock.send_to(&d, from).await;
+                }
+            }
+            _ = tokio::time::sleep(TUNNEL_IDLE) => return Ok(()),
+        }
     }
 }
 

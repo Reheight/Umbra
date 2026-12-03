@@ -106,6 +106,86 @@ async fn relay_traffic_travels_through_members() {
     assert_eq!(me.status().circuits, 0);
 }
 
+/// Ask a STUN server what address it sees us at, by way of `to`.
+async fn seen_as(sock: &tokio::net::UdpSocket, to: SocketAddr) -> SocketAddr {
+    let mut req = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+    req.extend_from_slice(&[7u8; 12]);
+    let mut buf = [0u8; 512];
+    for _ in 0..20 {
+        sock.send_to(&req, to).await.unwrap();
+        let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await else { continue };
+        let mut at = 20;
+        while at + 4 <= n {
+            let (kind, len) = (u16::from_be_bytes([buf[at], buf[at + 1]]), u16::from_be_bytes([buf[at + 2], buf[at + 3]]) as usize);
+            if kind == 0x0020 {
+                let port = u16::from_be_bytes([buf[at + 6], buf[at + 7]]) ^ 0x2112;
+                let ip = [buf[at + 8] ^ 0x21, buf[at + 9] ^ 0x12, buf[at + 10] ^ 0xa4, buf[at + 11] ^ 0x42];
+                return SocketAddr::from((ip, port));
+            }
+            at += 4 + len.div_ceil(4) * 4;
+        }
+    }
+    panic!("no answer from the media port");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_media_reaches_the_relay_from_the_last_member() {
+    use umbra_relay::media::TurnConfig;
+    let local = SocketAddr::from(([127, 0, 0, 1], 0));
+    let relay = Relay::new(RelayConfig {
+        pow_bits: 4,
+        turn: Some(TurnConfig { listen: local, public_ip: [127, 0, 0, 1].into(), ports: (43000, 43999) }),
+        ..Default::default()
+    })
+    .unwrap();
+    relay.start_media().await.unwrap();
+    let turn = SocketAddr::from(([127, 0, 0, 1], relay.turn_port().unwrap()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { umbra_relay::serve(l, relay).await.unwrap() });
+
+    let members: Vec<HopNet> = (0..3).map(|_| member(3, true, &url)).collect();
+    for m in &members {
+        until("a member's node is listed", || m.status().listed_as.is_some()).await;
+    }
+    let me = member(3, false, &url);
+    until("the directory arrives", || me.status().nodes == 3).await;
+
+    // Two senders on this device, as an app with two network interfaces has.
+    let a = tokio::net::UdpSocket::bind(local).await.unwrap();
+    let b = tokio::net::UdpSocket::bind(local).await.unwrap();
+    // Asked directly, the relay sees each sender's own address.
+    assert_eq!(seen_as(&a, turn).await, a.local_addr().unwrap());
+
+    // Through a two-hop tunnel it sees someone else's, and a different one
+    // for each sender, so its answers find their way back to the right one.
+    let tunnel = me.media_tunnel(&url, turn.port(), 2).await.unwrap();
+    assert!(tunnel.ip().is_loopback());
+    assert_eq!(me.media_tunnel(&url, turn.port(), 2).await.unwrap(), tunnel, "one tunnel per destination");
+    let (via_a, via_b) = (seen_as(&a, tunnel).await, seen_as(&b, tunnel).await);
+    let own = [a.local_addr().unwrap(), b.local_addr().unwrap(), tunnel];
+    assert!(!own.contains(&via_a) && !own.contains(&via_b) && via_a != via_b, "{via_a} {via_b}");
+    let carried: Vec<_> = members.iter().map(|m| m.status().carried).collect();
+    assert_eq!(carried.iter().filter(|c| c.circuits > 0).count(), 2, "two hops: {carried:?}");
+
+    // The last member sends datagrams to relays' media ports and nowhere else.
+    let other = tokio::net::UdpSocket::bind(local).await.unwrap();
+    let elsewhere = format!("http://127.0.0.1:{}", other.local_addr().unwrap().port());
+    assert!(me.media_tunnel(&elsewhere, 40000, 2).await.is_err(), "not a relay anyone uses");
+    let low = me.media_tunnel(&url, 53, 2).await.unwrap();
+    a.send_to(b"x", low).await.unwrap();
+    let mut buf = [0u8; 16];
+    assert!(tokio::time::timeout(Duration::from_millis(800), a.recv_from(&mut buf)).await.is_err(), "nothing comes back from a refused port");
+
+    // More hops than members: no tunnel, rather than a shorter one.
+    assert!(me.media_tunnel(&url, turn.port(), 4).await.is_err());
+
+    // Dropping the circuits closes the path; the next packet builds a new one.
+    me.drop_circuits().await;
+    until("the members see the circuits end", || me.status().circuits == 0).await;
+    assert_ne!(seen_as(&a, tunnel).await, a.local_addr().unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn too_few_members_means_no_connection() {
     let relay = spawn_relay().await;

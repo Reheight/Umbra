@@ -96,6 +96,56 @@ pub enum Relay {
     Data(Vec<u8>),
     /// A stream (or a failed `Extend`, on stream 0) is over.
     End(EndReason),
+    /// Open a datagram path from this hop to a relay's media port. The
+    /// stream then carries datagrams, each behind its length (see
+    /// [`frame`]).
+    BeginUdp { host: String, port: u16 },
+}
+
+/// The largest datagram a datagram stream carries. Call media stays well
+/// under this.
+pub const MAX_DATAGRAM: usize = 1500;
+
+/// A datagram as it travels on a stream: two bytes of length, then it.
+pub fn frame(datagram: &[u8]) -> Option<Vec<u8>> {
+    if datagram.len() > MAX_DATAGRAM {
+        return None;
+    }
+    let mut out = Vec::with_capacity(datagram.len() + 2);
+    out.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
+    out.extend_from_slice(datagram);
+    Some(out)
+}
+
+/// Takes the bytes of a datagram stream as they arrive, in pieces of any
+/// size, and gives back whole datagrams.
+#[derive(Default)]
+pub struct Deframer {
+    buf: Vec<u8>,
+}
+
+impl Deframer {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next whole datagram. `Err` when the stream is not made of
+    /// frames: the caller should end it.
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>, HopError> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+        if len > MAX_DATAGRAM {
+            return Err(HopError::Protocol);
+        }
+        if self.buf.len() < 2 + len {
+            return Ok(None);
+        }
+        let d = self.buf[2..2 + len].to_vec();
+        self.buf.drain(..2 + len);
+        Ok(Some(d))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +239,7 @@ mod tests {
             Relay::Data(vec![5; MAX_DATA]),
             Relay::Data(vec![]),
             Relay::End(EndReason::NotAllowed),
+            Relay::BeginUdp { host: "relay.example".into(), port: 3478 },
         ];
         for (i, body) in msgs.into_iter().enumerate() {
             let m = RelayMsg::new(i as u16, body);
@@ -198,5 +249,26 @@ mod tests {
         }
         assert!(RelayMsg::new(1, Relay::Data(vec![0; MAX_DATA + 1])).encode().is_err());
         assert!(RelayMsg::decode(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn datagrams_keep_their_edges_however_the_stream_is_cut() {
+        let grams: Vec<Vec<u8>> = vec![vec![1; 3], vec![], vec![2; MAX_DATAGRAM], vec![3; 700]];
+        let stream: Vec<u8> = grams.iter().flat_map(|g| frame(g).unwrap()).collect();
+        for piece in [1, 2, 7, 1000, stream.len()] {
+            let mut d = Deframer::default();
+            let mut got = Vec::new();
+            for chunk in stream.chunks(piece) {
+                d.push(chunk);
+                while let Some(g) = d.next().unwrap() {
+                    got.push(g);
+                }
+            }
+            assert_eq!(got, grams, "pieces of {piece}");
+        }
+        assert!(frame(&vec![0; MAX_DATAGRAM + 1]).is_none());
+        let mut d = Deframer::default();
+        d.push(&u16::MAX.to_be_bytes());
+        assert!(d.next().is_err());
     }
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { hopHint, RELAY_OFF_WARNING, ZERO_HOPS_WARNING } from '#lib/hops.ts';
+	import { callHopHint, hopHint, RELAY_OFF_WARNING, ZERO_CALL_HOPS_WARNING, ZERO_HOPS_WARNING } from '#lib/hops.ts';
 	import Icon from './Icon.svelte';
 	import Toggle from './Toggle.svelte';
 
@@ -10,6 +10,7 @@
 	// A proxy takes the place of hops, and no node runs behind one.
 	const replaced = $derived(st.path === 'proxy' || app.profile!.settings.anonymity === 'high');
 	let hops = $state(app.profile!.prefs.hops);
+	let callHops = $state(app.profile!.prefs.callHops);
 	let port = $state(app.profile!.prefs.nodePort);
 	let busy = $state(false);
 	// A choice that weakens protection is confirmed here, in place: the
@@ -26,6 +27,7 @@
 		await app.patchPrefs(patch);
 		await app.refreshStatus();
 		hops = app.profile!.prefs.hops;
+		callHops = app.profile!.prefs.callHops;
 		busy = false;
 	}
 
@@ -38,6 +40,15 @@
 		}
 	}
 
+	function setCallHops() {
+		if (callHops === prefs.callHops) return;
+		if (callHops === 0) ask = { title: 'Place calls without hops?', body: ZERO_CALL_HOPS_WARNING, patch: { callHops: 0 } };
+		else {
+			ask = null;
+			apply({ callHops });
+		}
+	}
+
 	function setRelaying(on: boolean) {
 		if (on) apply({ relayForOthers: true });
 		else ask = { title: 'Stop relaying for others?', body: RELAY_OFF_WARNING, patch: { relayForOthers: false } };
@@ -47,7 +58,10 @@
 		const a = ask;
 		ask = null;
 		if (a && yes) apply(a.patch);
-		else hops = prefs.hops;
+		else {
+			hops = prefs.hops;
+			callHops = prefs.callHops;
+		}
 	}
 </script>
 
@@ -90,8 +104,18 @@
 				<p class="mt-2 text-xs text-danger">{hop.problem}</p>
 			{/if}
 		{/if}
-		{#if prefs.hops > 0 && !replaced}
-			<p class="mt-2 text-xs text-muted">Calls are not carried through hops yet. While hops are on, calls are unavailable: placing one would show the relay your IP address.</p>
+	</div>
+
+	<div class="mt-3 rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
+		<div class="text-sm font-medium">Call hops</div>
+		<p class="mt-0.5 text-xs text-muted">Call audio and video take their own path through members to the relay carrying the call, usually a shorter one, because every hop adds delay.</p>
+		<div class="mt-2 flex items-center gap-3">
+			<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={callHops} onchange={setCallHops} disabled={busy || replaced} aria-label="Call hops" data-testid="call-hops-slider" />
+			<span class="w-16 text-right font-mono text-sm" data-testid="call-hops-value">{callHops === 0 ? 'Off' : `${callHops} hop${callHops === 1 ? '' : 's'}`}</span>
+		</div>
+		<p class="mt-2 text-xs {callHops === 0 ? 'text-danger' : 'text-muted'}">{callHopHint(callHops)}</p>
+		{#if hop && !replaced && prefs.callHops > 0 && hop.nodes < prefs.callHops}
+			<p class="mt-2 text-xs text-danger">Calls need {prefs.callHops} other members relaying and there are {hop.nodes}. Until then calls are unavailable.</p>
 		{/if}
 	</div>
 

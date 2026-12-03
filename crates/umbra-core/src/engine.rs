@@ -413,8 +413,8 @@ impl Core {
         // this device runs no node either, since listing a node tells the
         // relays where it is.
         let prefs = self.prefs();
-        let want = (blocked.is_none() && socks5.is_none() && settings.anonymity != Anonymity::High && (prefs.hops > 0 || prefs.relay_for_others))
-            .then_some(HopKey { hops: prefs.hops, relay_for_others: prefs.relay_for_others, port: prefs.node_port });
+        let want = (blocked.is_none() && socks5.is_none() && settings.anonymity != Anonymity::High && (prefs.hops > 0 || prefs.call_hops > 0 || prefs.relay_for_others))
+            .then_some(HopKey { hops: prefs.hops, call_hops: prefs.call_hops, relay_for_others: prefs.relay_for_others, port: prefs.node_port });
         let stale = self.inner.hop.lock().take_if(|(key, _)| Some(&*key) != want.as_ref());
         if let Some((key, old)) = stale {
             old.shutdown();
@@ -429,6 +429,7 @@ impl Core {
                 Some(h) => Ok(h),
                 None => HopNet::start(HopConfig {
                     hops: key.hops as usize,
+                    call_hops: key.call_hops as usize,
                     relay_for_others: key.relay_for_others,
                     listen: std::net::SocketAddr::from(([0, 0, 0, 0], key.port)),
                     ..Default::default()
@@ -474,9 +475,11 @@ impl Core {
         });
     }
 
-    /// The hop network, when this device's relay traffic goes through it.
-    pub(crate) fn hops_in_use(&self) -> Option<HopNet> {
-        self.inner.hop.lock().as_ref().filter(|(k, _)| k.hops > 0).map(|(_, h)| h.clone())
+    /// The hop network and the number of hops for call media, when calls
+    /// go through hops. `None`: the user turned that off (0 call hops), or
+    /// a proxy is in use and no hop network runs.
+    pub(crate) fn call_path(&self) -> Option<(HopNet, usize)> {
+        self.inner.hop.lock().as_ref().filter(|(k, _)| k.call_hops > 0).map(|(k, h)| (h.clone(), k.call_hops as usize))
     }
 
     /// The proxy relay traffic goes through right now: the user's, or the
@@ -1742,7 +1745,7 @@ impl Core {
         let p = clean_prefs(p);
         let bytes = serde_json::to_vec(&p).map_err(|e| CoreError::BadInput(e.to_string()))?;
         self.inner.store.put_raw("prefs", &bytes)?;
-        let net = |p: &Prefs| (p.hops, p.relay_for_others, p.node_port);
+        let net = |p: &Prefs| (p.hops, p.call_hops, p.relay_for_others, p.node_port);
         let rewire = {
             let mut cur = self.inner.prefs.lock();
             let changed = net(&cur) != net(&p);
@@ -2703,6 +2706,7 @@ impl Core {
 #[derive(Clone, PartialEq, Eq)]
 struct HopKey {
     hops: u8,
+    call_hops: u8,
     relay_for_others: bool,
     port: u16,
 }

@@ -19,7 +19,7 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_BUFFER: usize = 256 * 1024;
 
 enum Cmd {
-    Open { host: String, port: u16, reply: oneshot::Sender<Result<DuplexStream, HopError>> },
+    Open { host: String, port: u16, datagrams: bool, reply: oneshot::Sender<Result<DuplexStream, HopError>> },
 }
 
 /// A circuit through one or more nodes. Connections opened on it leave from
@@ -104,8 +104,19 @@ impl Circuit {
     /// reads and writes like a socket. The last node sees these bytes, so
     /// what goes over it must be encrypted to the far end (TLS).
     pub async fn connect(&self, host: &str, port: u16) -> Result<DuplexStream, HopError> {
+        self.open(host, port, false).await
+    }
+
+    /// Open a datagram path from the last node to a relay's media port.
+    /// What comes back carries datagrams as [`super::cell::frame`] makes
+    /// them, both ways.
+    pub async fn connect_datagrams(&self, host: &str, port: u16) -> Result<DuplexStream, HopError> {
+        self.open(host, port, true).await
+    }
+
+    async fn open(&self, host: &str, port: u16, datagrams: bool) -> Result<DuplexStream, HopError> {
         let (reply, rx) = oneshot::channel();
-        self.cmd.send(Cmd::Open { host: host.to_owned(), port, reply }).await.map_err(|_| HopError::Closed)?;
+        self.cmd.send(Cmd::Open { host: host.to_owned(), port, datagrams, reply }).await.map_err(|_| HopError::Closed)?;
         tokio::time::timeout(STEP_TIMEOUT, rx).await.map_err(|_| HopError::Timeout)?.map_err(|_| HopError::Closed)?
     }
 
@@ -116,6 +127,12 @@ impl Circuit {
     /// The nodes of this circuit, by [`NodeDescriptor::id`], nearest first.
     pub fn path(&self) -> &[[u8; 32]] {
         &self.path
+    }
+
+    /// Turns true when the circuit is gone. Holding this does not keep the
+    /// circuit open.
+    pub fn closed_watch(&self) -> watch::Receiver<bool> {
+        self.closed.clone()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -201,12 +218,12 @@ async fn drive(r: ReadHalf<BoxIo>, w: &mut WriteHalf<BoxIo>, mut onion: Onion, m
                             let _ = reply.send(Err(HopError::Refused(reason.as_str())));
                         }
                     }
-                    Relay::Extend { .. } | Relay::Extended(_) | Relay::Begin { .. } => return Err(HopError::Protocol),
+                    Relay::Extend { .. } | Relay::Extended(_) | Relay::Begin { .. } | Relay::BeginUdp { .. } => return Err(HopError::Protocol),
                 }
             }
             c = cmd.recv() => {
                 // The `Circuit` was dropped.
-                let Some(Cmd::Open { host, port, reply }) = c else { return Ok(()) };
+                let Some(Cmd::Open { host, port, datagrams, reply }) = c else { return Ok(()) };
                 let mut tries = 0u32;
                 while next_id == 0 || streams.contains_key(&next_id) || opening.contains_key(&next_id) {
                     next_id = next_id.wrapping_add(1);
@@ -222,7 +239,8 @@ async fn drive(r: ReadHalf<BoxIo>, w: &mut WriteHalf<BoxIo>, mut onion: Onion, m
                 let id = next_id;
                 next_id = next_id.wrapping_add(1);
                 opening.insert(id, reply);
-                send(w, &mut onion, last, id, Relay::Begin { host, port }).await?;
+                let begin = if datagrams { Relay::BeginUdp { host, port } } else { Relay::Begin { host, port } };
+                send(w, &mut onion, last, id, begin).await?;
             }
             Some((id, bytes)) = up_rx.recv() => match bytes {
                 Some(bytes) => {
