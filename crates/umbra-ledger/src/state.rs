@@ -284,6 +284,10 @@ impl State {
                 p |= role.perms;
             }
         }
+        if self.is_dm {
+            // Either side of a DM may ask the other back in after they closed it.
+            p |= Perms::INVITE;
+        }
         if p.contains(Perms::ADMIN) { Perms::all() } else { p }
     }
 
@@ -529,7 +533,8 @@ impl State {
                 effects.push(Effect::AccessChanged);
             }
             OpKind::Leave => {
-                if self.is_owner(&author) && self.members.len() > 1 {
+                // A DM has nothing to hand over: either side may close it.
+                if self.is_owner(&author) && self.members.len() > 1 && !self.is_dm {
                     return Err(Reject::Invalid("the owner must transfer ownership before leaving"));
                 }
                 self.members.remove(&author);

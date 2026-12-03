@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { call } from '#lib/call.svelte.ts';
-	import { P, hasPerm, type Channel } from '#lib/types.ts';
+	import { P, hasPerm, type Channel, type DmRequest } from '#lib/types.ts';
 	import { shortFp } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
@@ -86,10 +86,31 @@
 		app.act({ type: 'reorderCategories', order });
 	}
 
+	/** "5 min ago", for a request's arrival time. */
+	function ago(ms: number): string {
+		const mins = Math.max(0, Math.round((Date.now() - ms) / 60_000));
+		if (mins < 1) return 'just now';
+		if (mins < 60) return `${mins} min ago`;
+		if (mins < 60 * 24) return `${Math.round(mins / 60)} h ago`;
+		return `${Math.round(mins / 1440)} d ago`;
+	}
+
+	function blockRequest(r: DmRequest) {
+		app.confirm(`Block ${r.fromName}?`, 'This request is removed and they can no longer send you requests or messages. They are not told.', async () => {
+			await app.toggleBlock(r.fromId, 'dm', r.fromName);
+			await app.refreshList();
+		});
+	}
+
 	async function acceptDm(id: string) {
-		const conv = await app.try(() => app.call<string>('accept_dm', { request: id }));
+		// What comes back names the pending join, not a conversation: the
+		// conversation exists once the other side has let this device in, and
+		// the list opens it then.
+		const joining = await app.try(() => app.call<string>('accept_dm', { request: id }));
 		await app.refreshList();
-		if (conv) app.openConv(conv);
+		if (!joining) return;
+		if (app.list.convs.some((c) => c.id === joining)) app.openConv(joining);
+		else app.toast('info', 'Request accepted. The conversation opens as soon as it connects.');
 	}
 </script>
 
@@ -111,15 +132,31 @@
 				{#if app.friendPending}<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.65rem] font-bold text-white">{app.friendPending}</span>{/if}
 			</button>
 			{#if app.list.dmRequests.some((r) => !r.friend)}
-				<div class="eyebrow px-2 pb-1">Message requests</div>
-				{#each app.list.dmRequests.filter((r) => !r.friend) as r (r.id)}
-					<div class="mb-2 rounded-xl border border-line bg-bg-1 p-2.5 text-sm">
-						<div class="font-semibold">{r.fromName}</div>
-						<div class="font-mono text-[0.7rem] text-faint">{shortFp(r.fingerprint)}{r.via ? ` · via ${r.via}` : ''}</div>
-						{#if r.greeting}<p class="mt-1 text-muted">“{r.greeting}”</p>{/if}
-						<div class="mt-2 flex gap-1.5">
-							<button class="btn btn-primary flex-1 py-1 text-xs" onclick={() => acceptDm(r.id)}>Accept</button>
-							<button class="btn flex-1 py-1 text-xs" onclick={() => app.try(() => app.call('decline_dm', { request: r.id })).then(() => app.refreshList())}>Ignore</button>
+				{@const reqs = app.list.dmRequests.filter((r) => !r.friend)}
+				<div class="eyebrow flex items-center gap-1.5 px-2 pb-1.5">
+					Message requests
+					<span class="grid h-4 min-w-4 place-items-center rounded-full bg-bg-4 px-1 text-[0.65rem] font-bold text-text">{reqs.length}</span>
+				</div>
+				{#each reqs as r (r.id)}
+					<div class="mb-2 overflow-hidden rounded-xl border border-line bg-bg-1" data-testid="dm-request">
+						<div class="flex items-center gap-2.5 px-2.5 pt-2.5">
+							<Avatar id={r.fingerprint} name={r.fromName} size={32} />
+							<div class="min-w-0 flex-1">
+								<div class="truncate text-sm font-semibold text-text">{r.fromName}</div>
+								<div class="truncate text-[0.7rem] text-faint">{r.via ? `via ${r.via} · ` : ''}{ago(r.received)}</div>
+							</div>
+						</div>
+						{#if r.greeting}
+							<p class="mx-2.5 mt-2 line-clamp-4 rounded-lg rounded-tl-sm bg-bg-3 px-2.5 py-1.5 text-[0.8rem] leading-snug break-words text-text">{r.greeting}</p>
+						{/if}
+						<div class="mx-2.5 mt-2 flex items-center gap-1.5 text-[0.68rem] text-faint" title="Their key fingerprint. Compare it with the one they gave you before you accept.">
+							<Icon name="fingerprint" size={12} class="shrink-0" />
+							<span class="min-w-0 flex-1 truncate font-mono">{shortFp(r.fingerprint)}</span>
+							<button class="shrink-0 rounded px-1 text-faint hover:text-danger" title="Ignore this and every later request from them" data-testid="dm-request-block" onclick={() => blockRequest(r)}>Block</button>
+						</div>
+						<div class="mt-2.5 grid grid-cols-2 border-t border-line text-xs font-medium">
+							<button class="py-2 text-muted hover:bg-bg-3 hover:text-text" onclick={() => app.try(() => app.call('decline_dm', { request: r.id })).then(() => app.refreshList())}>Ignore</button>
+							<button class="border-l border-line py-2 text-accent hover:bg-accent/10" onclick={() => acceptDm(r.id)}>Accept</button>
 						</div>
 					</div>
 				{/each}

@@ -153,6 +153,8 @@ export type FriendState = 'friends' | 'outgoing' | 'incoming';
 
 export interface DmRequest {
 	id: string;
+	/** The sender's identity, as used in the block list. */
+	fromId: string;
 	fromName: string;
 	fingerprint: string;
 	greeting: string;

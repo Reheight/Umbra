@@ -119,3 +119,162 @@ async fn befriend_and_message_community_members() {
     })
     .await;
 }
+
+async fn texts(c: &Core, conv: &str) -> Vec<String> {
+    let Ok(com) = c.community(conv).await else { return vec![] };
+    let Some(ch) = com.channels.first() else { return vec![] };
+    c.messages(conv, &ch.id, None, 100).await.map(|m| m.into_iter().map(|m| m.text).collect()).unwrap_or_default()
+}
+
+async fn say(c: &Core, conv: &str, text: &str) {
+    let ch = c.community(conv).await.unwrap().channels[0].id.clone();
+    c.send_message(conv, &ch, text, None).await.unwrap();
+}
+
+async fn requests_from(c: &Core, name: &str) -> Vec<umbra_core::DmRequestDto> {
+    c.conversations().await.2.into_iter().filter(|r| r.from_name == name).collect()
+}
+
+async fn in_dm_together(a: &Core, b: &Core, dm: &str) {
+    for c in [a, b] {
+        eventually("both in the DM", || async {
+            c.conversations().await.0.iter().any(|s| s.id == dm && s.peer.is_some() && s.status == "active")
+        })
+        .await;
+    }
+}
+
+/// Closing a DM deletes it on your side. When the other person writes again,
+/// that arrives as a new message request, whoever started the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_dm_comes_back_as_a_request() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+
+    let dm = alice.start_dm(&bob.profile().await.card, "hello bob").await.unwrap();
+    eventually("bob gets the request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    let req = requests_from(&bob, "alice").await.remove(0);
+    assert_eq!(req.greeting, "hello bob");
+    bob.accept_dm(&req.id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    say(&alice, &dm, "one").await;
+    eventually("bob reads one", || async { texts(&bob, &dm).await.contains(&"one".to_owned()) }).await;
+    // Each side learns the other's card inside the DM.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // --- The person who started it closes it ------------------------------------
+    alice.leave(&dm).await.unwrap();
+    assert!(!alice.conversations().await.0.iter().any(|s| s.id == dm));
+    eventually("bob sees alice gone", || async {
+        bob.conversations().await.0.iter().any(|s| s.id == dm && s.peer.is_none())
+    })
+    .await;
+    let name = bob.conversations().await.0.into_iter().find(|s| s.id == dm).unwrap().name;
+    assert_eq!(name, "alice", "a DM the other person closed still shows who it was with");
+    say(&bob, &dm, "are you there?").await;
+    eventually("alice gets a new request", || async { !requests_from(&alice, "bob").await.is_empty() }).await;
+    assert_eq!(requests_from(&alice, "bob").await[0].greeting, "are you there?");
+    // More messages stay one request, showing the latest.
+    say(&bob, &dm, "hello??").await;
+    eventually("the request shows the latest message", || async {
+        requests_from(&alice, "bob").await.iter().any(|r| r.greeting == "hello??")
+    })
+    .await;
+    assert_eq!(requests_from(&alice, "bob").await.len(), 1);
+
+    let req = requests_from(&alice, "bob").await.remove(0);
+    alice.accept_dm(&req.id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    say(&bob, &dm, "welcome back").await;
+    eventually("alice reads it", || async { texts(&alice, &dm).await.contains(&"welcome back".to_owned()) }).await;
+    say(&alice, &dm, "thanks").await;
+    eventually("bob reads the reply", || async { texts(&bob, &dm).await.contains(&"thanks".to_owned()) }).await;
+    assert!(!texts(&alice, &dm).await.contains(&"one".to_owned()), "deleted messages stay deleted");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // --- Now the other one closes it --------------------------------------------
+    bob.leave(&dm).await.unwrap();
+    eventually("alice sees bob gone", || async {
+        alice.conversations().await.0.iter().any(|s| s.id == dm && s.peer.is_none())
+    })
+    .await;
+    say(&alice, &dm, "come back").await;
+    eventually("bob gets a new request", || async {
+        requests_from(&bob, "alice").await.iter().any(|r| r.greeting == "come back")
+    })
+    .await;
+    let req = requests_from(&bob, "alice").await.remove(0);
+    bob.accept_dm(&req.id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    say(&alice, &dm, "good").await;
+    eventually("bob reads it", || async { texts(&bob, &dm).await.contains(&"good".to_owned()) }).await;
+}
+
+/// Blocking is enforced by the core, not just hidden in the UI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_people_cannot_reach_you() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let carol = client(&dir, "carol", &relay).await;
+
+    let dm = alice.start_dm(&bob.profile().await.card, "hi").await.unwrap();
+    eventually("bob gets the request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    let req = requests_from(&bob, "alice").await.remove(0);
+    bob.accept_dm(&req.id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    let bob_id = alice.conversations().await.0.into_iter().find(|s| s.id == dm).unwrap().peer.unwrap();
+    assert_eq!(req.from_id, bob.conversations().await.0.into_iter().find(|s| s.id == dm).unwrap().peer.unwrap());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // --- In the DM: no typing indicator from someone blocked --------------------
+    let block = |on: bool| {
+        let mut p = alice.prefs();
+        p.blocked = if on { vec![format!("{dm}:{bob_id}")] } else { vec![] };
+        p
+    };
+    alice.update_prefs(block(true)).await.unwrap();
+    let mut events = alice.subscribe();
+    let ch = bob.community(&dm).await.unwrap().channels[0].id.clone();
+    bob.typing(&dm, &ch).await.unwrap();
+    say(&bob, &dm, "still here").await;
+    // The message is kept (the UI collapses it); the typing signal before it is not shown.
+    eventually("alice has the message", || async { texts(&alice, &dm).await.contains(&"still here".to_owned()) }).await;
+    while let Ok(e) = events.try_recv() {
+        assert!(!matches!(e, umbra_core::CoreEvent::Typing { .. }), "typing from a blocked person got through");
+    }
+
+    // --- After closing the DM: no request from someone blocked ------------------
+    alice.update_prefs(block(false)).await.unwrap();
+    alice.leave(&dm).await.unwrap();
+    eventually("bob sees alice gone", || async {
+        bob.conversations().await.0.iter().any(|s| s.id == dm && s.peer.is_none())
+    })
+    .await;
+    say(&bob, &dm, "one").await;
+    eventually("alice gets a request", || async { !requests_from(&alice, "bob").await.is_empty() }).await;
+    // Blocking removes the request that is already there, and stops new ones.
+    alice.update_prefs(block(true)).await.unwrap();
+    assert!(requests_from(&alice, "bob").await.is_empty());
+    say(&bob, &dm, "two").await;
+    let card = alice.profile().await.card;
+    let _ = bob.start_dm(&card, "let me in").await.unwrap();
+    let _ = bob.add_friend(&card).await;
+    // Someone else still gets through.
+    carol.start_dm(&card, "hi from carol").await.unwrap();
+    eventually("carol's request arrives", || async { !requests_from(&alice, "carol").await.is_empty() }).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(requests_from(&alice, "bob").await.is_empty(), "a blocked person's request got through");
+
+    // --- Unblocking lets them ask again -----------------------------------------
+    alice.update_prefs(block(false)).await.unwrap();
+    say(&bob, &dm, "three").await;
+    eventually("alice gets bob's request again", || async {
+        requests_from(&alice, "bob").await.iter().any(|r| r.greeting == "three")
+    })
+    .await;
+}

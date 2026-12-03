@@ -575,7 +575,8 @@ export class App {
 			switch (e.type) {
 				case 'messageUpserted': {
 					const added = this.upsert(e.conv, e.message);
-					if (added && !e.message.mine) {
+					// Someone you blocked never lights up a badge or a notification.
+					if (added && !e.message.mine && !this.isBlocked(e.message.author)) {
 						const k = key(e.conv, e.message.channel);
 						const visible = e.conv === this.activeConv && e.message.channel === this.activeChannel && this.view === 'chat' && document.hasFocus();
 						if (!visible) {
@@ -854,17 +855,20 @@ export class App {
 		return this.patchPrefs({ notes: n });
 	}
 
-	isBlocked(member: string, conv = this.activeConv): boolean {
-		return !!conv && (this.prefs?.blocked ?? []).includes(key(conv, member));
+	/** Entries are `conversation:member`. The member alone decides: an identity
+	 *  is the same person in every conversation it appears in. */
+	isBlocked(member: string): boolean {
+		return (this.prefs?.blocked ?? []).some((b) => b.slice(b.lastIndexOf(':') + 1) === member);
 	}
 
-	toggleBlock(member: string) {
-		if (!this.activeConv) return;
-		const k = key(this.activeConv, member);
+	/** Block or unblock a member. `where` is the conversation shown beside them
+	 *  in Settings; `name` is used when the member list can't supply one. */
+	toggleBlock(member: string, where = this.activeConv ?? 'dm', name = this.memberName(member)) {
 		const b = this.prefs?.blocked ?? [];
-		const on = !b.includes(k);
-		this.toast('info', on ? `${this.memberName(member)} is blocked on this device` : `${this.memberName(member)} is unblocked`);
-		return this.patchPrefs({ blocked: on ? [...b, k] : b.filter((x) => x !== k) });
+		const on = !this.isBlocked(member);
+		this.toast('info', on ? `${name} is blocked on this device` : `${name} is unblocked`);
+		const rest = b.filter((x) => x.slice(x.lastIndexOf(':') + 1) !== member);
+		return this.patchPrefs({ blocked: on ? [...rest, key(where, member)] : rest });
 	}
 
 	toggleCollapsed(id: string) {

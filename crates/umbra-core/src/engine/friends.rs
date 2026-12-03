@@ -24,6 +24,8 @@ const CARD_ASK_EVERY_MS: u64 = 5 * 60_000;
 const CARD_REPOST_MIN_MS: u64 = 60_000;
 /// Give up on delivering a request whose recipient never posts a card.
 const DIRECT_GIVE_UP_MS: u64 = 7 * 86_400_000;
+/// Reuse the invite that asks someone back into a DM for this long.
+const REINVITE_KEEP_MS: u64 = 7 * 86_400_000;
 
 const DIRECT_AAD: &[u8] = b"umbra-direct";
 const FRIEND_INVITE_AAD: &[u8] = b"umbra-friend-invite";
@@ -67,6 +69,8 @@ pub(super) struct Friends {
     pub waiting: HashMap<ConvId, PendingDirect>,
     /// When this device last posted its card in each community.
     pub posted: HashMap<ConvId, u64>,
+    /// The invite asking the other person back into a DM they closed.
+    pub reinvites: HashMap<ConvId, (Invite, u64)>,
 }
 
 impl Friends {
@@ -126,13 +130,65 @@ impl Core {
         self.inner.friends.lock().extra.get(id).cloned()
     }
 
+    /// Whether this device blocked a member. Block entries are
+    /// `conversation:member`; the member part alone decides, because an
+    /// identity is the same person wherever it shows up.
+    pub(super) fn blocked(&self, member: &MemberId) -> bool {
+        let m = hx(member);
+        self.inner.prefs.lock().blocked.iter().any(|b| b.rsplit(':').next() == Some(m.as_str()))
+    }
+
+    /// Requests from people blocked since they arrived go away.
+    pub(super) async fn drop_blocked_requests(&self) {
+        let mut st = self.inner.st.lock().await;
+        let gone: Vec<[u8; 16]> =
+            st.dm_requests.values().filter(|r| self.blocked(&r.payload.from.body.vk.id())).map(|r| r.id).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for id in gone {
+            st.dm_requests.remove(&id);
+            let _ = self.inner.store.delete(&format!("dmreq/{}", hx(&id)));
+            self.forget_request(&id);
+        }
+        drop(st);
+        self.emit(CoreEvent::ConvListChanged);
+    }
+
+    /// Keep someone's card beside the DM with them, to reach them again if
+    /// they close it.
+    pub(super) fn remember_card(&self, dm: &ConvId, card: &ContactCard) {
+        let _ = self.inner.store.put(&card_key(dm, &card.body.vk.id()), card);
+    }
+
+    /// The card of the other person in a DM, if we have it.
+    pub(super) fn dm_card(&self, dm: &ConvId, me: &MemberId) -> Option<ContactCard> {
+        let mine = card_key(dm, me);
+        let keys = self.inner.store.keys_with_prefix(&format!("card/{}/", hx(dm))).ok()?;
+        keys.into_iter().filter(|k| *k != mine).find_map(|k| self.inner.store.get::<ContactCard>(&k).ok().flatten())
+    }
+
     /// Record a DM request (from a pasted card or a community) and tell the UI.
     pub(super) fn add_dm_request(&self, st: &mut St, payload: DmInvitePayload, friend: bool, via: String) -> Result<()> {
         if payload.from.body.vk.id() == self.inner.home.id() || st.convs.contains_key(&payload.invite.community) {
             return Ok(());
         }
-        // The same invite arriving twice (two of our devices, a resend) is one request.
-        if st.dm_requests.values().any(|r| r.payload.invite.community == payload.invite.community) {
+        if self.blocked(&payload.from.body.vk.id()) {
+            return Ok(());
+        }
+        // The same conversation again (two of our devices, a resend, another
+        // message from someone whose conversation we closed) is one request,
+        // showing the latest message.
+        if let Some(r) = st.dm_requests.values_mut().find(|r| r.payload.invite.community == payload.invite.community) {
+            if r.payload.from.body.vk.id() == payload.from.body.vk.id()
+                && !payload.greeting.is_empty()
+                && r.payload.greeting != payload.greeting
+            {
+                r.payload = payload;
+                r.received = now_ms();
+                self.inner.store.put(&format!("dmreq/{}", hx(&r.id)), &*r)?;
+                self.emit(CoreEvent::DmRequest(self.dm_dto(r)));
+            }
             return Ok(());
         }
         let id: [u8; 16] = umbra_crypto::random_bytes();
@@ -150,6 +206,7 @@ impl Core {
         let x = self.request_extra(&r.id);
         DmRequestDto {
             id: hx(&r.id),
+            from_id: hx(&r.payload.from.body.vk.id()),
             from_name: r.payload.from.body.display_name.clone(),
             fingerprint: r.payload.from.body.vk.fingerprint(),
             greeting: r.payload.greeting.clone(),
@@ -173,11 +230,16 @@ impl Core {
 
     // ---- inside a community -------------------------------------------------
 
-    pub(super) fn on_card(&self, id: &ConvId, sender: MemberId, card: ContactCard) {
+    pub(super) fn on_card(&self, id: &ConvId, sender: MemberId, card: ContactCard, is_dm: bool) {
         if card.body.vk.id() != sender || card.verify().is_err() {
             return;
         }
         let _ = self.inner.store.put(&card_key(id, &sender), &card);
+        // In a DM the other person may have just come back with nothing
+        // saved: give them our card again.
+        if is_dm {
+            self.on_card_request(id);
+        }
     }
 
     pub(super) fn on_card_request(&self, id: &ConvId) {
@@ -191,7 +253,10 @@ impl Core {
     }
 
     /// An [`AppBody::Direct`] addressed to us.
-    pub(super) fn on_direct(&self, st: &mut St, id: &ConvId, sealed: &umbra_crypto::kem::SealedBox) -> Result<()> {
+    pub(super) fn on_direct(&self, st: &mut St, id: &ConvId, sender: MemberId, sealed: &umbra_crypto::kem::SealedBox) -> Result<()> {
+        if self.blocked(&sender) {
+            return Ok(());
+        }
         let conv = st.convs.get(id).ok_or(CoreError::NotFound("conversation"))?;
         let persona = self.inner.root.community_persona(id, conv.rec.linked);
         let via = conv.name();
@@ -245,8 +310,9 @@ impl Core {
                 if c.rec.status != ConvStatus::Active || c.group.is_none() || !s.members.contains_key(&c.my_id()) {
                     continue;
                 }
-                if !s.is_dm && !f.posted.contains_key(id) {
-                    post.push(*id);
+                // In a DM the card is for the other person, once they are there.
+                if !f.posted.contains_key(id) && (!s.is_dm || s.members.len() > 1) {
+                    post.push((*id, s.is_dm));
                 }
                 if s.is_dm
                     && let Some(r) = f.recs.get(id)
@@ -257,9 +323,11 @@ impl Core {
                 }
             }
         }
-        for id in post {
+        for (id, is_dm) in post {
             let (linked, name) = (st.convs[&id].rec.linked, st.profile.display_name.clone());
-            let card = self.inner.root.community_persona(&id, linked).card(&name, Vec::new());
+            // A DM partner gets our relays too, to find us if we close it.
+            let relays = if is_dm { st.profile.settings.relays.clone() } else { Vec::new() };
+            let card = self.inner.root.community_persona(&id, linked).card(&name, relays);
             match self.send_app(st, &id, AppBody::Card(Box::new(card))) {
                 Ok(o) => {
                     outs.push(o);
@@ -326,6 +394,7 @@ impl Core {
         let mut f = self.inner.friends.lock();
         f.recs.remove(id);
         f.posted.remove(id);
+        f.reinvites.remove(id);
         drop(f);
         self.drop_waiting(id);
         let _ = self.inner.store.delete(&format!("friend/{}", hx(id)));
@@ -351,6 +420,77 @@ impl Core {
             self.save_friend(dm, &rec);
             self.inner.friends.lock().recs.insert(*dm, rec);
         }
+    }
+
+    /// After sending in a DM the other person closed: send them a fresh
+    /// invite carrying this message, which they see as a message request.
+    /// Does nothing while they are still in the conversation.
+    pub(super) async fn reinvite(&self, conv: &str, text: &str) {
+        if let Err(e) = self.reinvite_inner(conv, text).await {
+            tracing::debug!(error = %e, "re-invite to a closed DM");
+        }
+    }
+
+    async fn reinvite_inner(&self, conv: &str, text: &str) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let card = {
+            let st = self.inner.st.lock().await;
+            let Some(c) = st.convs.get(&id) else { return Ok(()) };
+            let Some(s) = c.ledger.state() else { return Ok(()) };
+            if !s.is_dm || c.rec.status != ConvStatus::Active {
+                return Ok(());
+            }
+            if s.members.len() > 1 {
+                self.inner.friends.lock().reinvites.remove(&id);
+                return Ok(());
+            }
+            // Only someone who was here and left; a first invite still
+            // waiting for an answer is not sent twice.
+            match self.dm_card(&id, &c.my_id()) {
+                Some(k) if s.departed.contains(&k.body.vk.id()) && !self.blocked(&k.body.vk.id()) => k,
+                _ => return Ok(()),
+            }
+        };
+        let kept = self.inner.friends.lock().reinvites.get(&id).cloned();
+        let (invite, first) = match kept {
+            Some((inv, at)) if now_ms().saturating_sub(at) < REINVITE_KEEP_MS => (inv, false),
+            _ => {
+                let inv = Invite::decode(&self.create_invite(conv, 1, 24 * 30).await?)?;
+                self.inner.friends.lock().reinvites.insert(id, (inv.clone(), now_ms()));
+                (inv, true)
+            }
+        };
+        let (env, relays) = {
+            let st = self.inner.st.lock().await;
+            let me = self.inner.home.card(&st.profile.display_name, st.profile.settings.relays.clone());
+            let payload = DmInvitePayload { from: me, invite, greeting: text.trim().chars().take(500).collect() };
+            let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
+            let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
+            let mut relays = card.body.relays.clone();
+            for r in &st.profile.settings.relays {
+                if !relays.contains(r) {
+                    relays.push(r.clone());
+                }
+            }
+            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), relays)
+        };
+        let ok = match self.net() {
+            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
+            None => 0,
+        };
+        if ok == 0 {
+            return Err(CoreError::Net("couldn't deliver the invite to any relay".into()));
+        }
+        if first {
+            self.emit(CoreEvent::Notice {
+                level: "info",
+                text: format!(
+                    "{} closed this conversation. They get your message as a new request and see what you write once they accept.",
+                    card.body.display_name
+                ),
+            });
+        }
+        Ok(())
     }
 
     // ---- public API ---------------------------------------------------------
@@ -492,6 +632,7 @@ impl Core {
             }
             (inbox.seal(period_of(now_ms()), &Wire::FriendInvite(sealed)), relays)
         };
+        self.remember_card(&dm, &card);
         let rec = FriendRec { me: true, them: false, sent: false, name: card.body.display_name.clone() };
         self.save_friend(&dm, &rec);
         self.inner.friends.lock().recs.insert(dm, rec);

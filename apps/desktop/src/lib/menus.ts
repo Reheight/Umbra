@@ -468,12 +468,34 @@ export function communityMenu(s: ConvSummary): MenuEntry[] {
 	];
 }
 
+/** Blocking in a DM also ends the friendship, as it would look odd otherwise. */
+function dmBlockItem(s: ConvSummary, peer: string): MenuEntry {
+	const blocked = app.isBlocked(peer);
+	return {
+		label: blocked ? 'Unblock' : 'Block',
+		icon: 'eyeoff',
+		danger: !blocked,
+		run: () => {
+			if (blocked) return void app.toggleBlock(peer, s.id, s.name);
+			app.confirm(
+				`Block ${s.name}?`,
+				'Their messages are collapsed, they can no longer notify, call or send you requests, and they are removed from your friends. They are not told.',
+				async () => {
+					await app.toggleBlock(peer, s.id, s.name);
+					if (s.friend === 'friends' || s.friend === 'outgoing') await app.setFriend(s.id, false);
+				}
+			);
+		}
+	};
+}
+
 export function dmMenu(s: ConvSummary): MenuEntry[] {
 	return [
 		{ label: 'Mark as read', icon: 'check', disabled: !app.unreadFor(s.id), run: () => app.markRead(s.id) },
 		{ label: s.muted ? 'Unmute' : 'Mute', icon: s.muted ? 'bell' : 'belloff', run: () => app.setMuted(s.id, !s.muted) },
 		'-',
-		s.status === 'active' && friendItem(s, s.name, () => app.setFriend(s.id, true)),
+		s.status === 'active' && !(s.peer && app.isBlocked(s.peer)) && friendItem(s, s.name, () => app.setFriend(s.id, true)),
+		!!s.peer && dmBlockItem(s, s.peer),
 		'-',
 		devId(s.id),
 		{

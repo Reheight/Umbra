@@ -221,15 +221,16 @@
 						</div>
 						<div class="rounded-xl border border-line p-4">
 							<div class="font-medium">Blocked members</div>
-							<p class="mt-0.5 text-xs text-muted">Their messages are collapsed on this device. They are not told. Block or unblock from the right-click menu on a member.</p>
+							<p class="mt-0.5 text-xs text-muted">Their messages are collapsed, and they can't notify you, call you in a direct message or send you requests. They are not told. Block or unblock from the right-click menu on a member or a conversation.</p>
 							{#if p.prefs.blocked.length}
 								<ul class="mt-3 divide-y divide-line rounded-lg border border-line">
 									{#each p.prefs.blocked as b (b)}
 										{@const [conv, member] = b.split(':')}
+										{@const where = app.list.convs.find((x) => x.id === conv)}
 										<li class="flex items-center gap-3 px-3 py-2">
 											<span class="min-w-0 flex-1 truncate">
 												<span class="font-mono text-xs">{member.slice(0, 12)}…</span>
-												<span class="text-faint">in {app.list.convs.find((x) => x.id === conv)?.name ?? 'a community you left'}</span>
+												<span class="text-faint">{conv === 'dm' ? 'from a message request' : where?.isDm ? `· ${where.name}` : `in ${where?.name ?? 'a conversation you left'}`}</span>
 											</span>
 											<button class="btn py-1 text-xs" onclick={() => app.patchPrefs({ blocked: p.prefs.blocked.filter((x) => x !== b) })}>Unblock</button>
 										</li>

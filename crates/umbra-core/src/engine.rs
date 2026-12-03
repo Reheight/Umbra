@@ -1287,7 +1287,7 @@ impl Core {
                 }
             }
             AppBody::Typing { channel } => {
-                if known && sender != conv.my_id() {
+                if known && sender != conv.my_id() && !self.blocked(&sender) {
                     self.emit(CoreEvent::Typing {
                         conv: hx(id),
                         channel: hx(&channel),
@@ -1303,8 +1303,8 @@ impl Core {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
                 }
-                if !state.is_dm {
-                    self.on_card(id, sender, *card);
+                if sender != conv.my_id() {
+                    self.on_card(id, sender, *card, state.is_dm);
                 }
             }
             AppBody::CardRequest { to } => {
@@ -1319,7 +1319,7 @@ impl Core {
                 if !state.is_dm
                     && to == conv.my_id()
                     && sender != to
-                    && let Err(e) = self.on_direct(st, id, &sealed)
+                    && let Err(e) = self.on_direct(st, id, sender, &sealed)
                 {
                     tracing::debug!(error = %e, "direct message");
                 }
@@ -1328,8 +1328,8 @@ impl Core {
                 if !known {
                     return if banned { Handled::Done } else { Handled::Defer };
                 }
-                if state.is_dm {
-                    let from_me = sender == conv.my_id();
+                let from_me = sender == conv.my_id();
+                if state.is_dm && (from_me || !self.blocked(&sender)) {
                     self.on_friend(id, from_me, on);
                 }
             }
@@ -1368,6 +1368,10 @@ impl Core {
                 }
                 let me = conv.my_id();
                 if sender == me || !(sig.to.is_none() || sig.to == Some(me)) || !state.can_connect(&sender, &sig.channel, now_ms()) {
+                    return Handled::Done;
+                }
+                // Someone you blocked can't ring you.
+                if state.is_dm && self.blocked(&sender) {
                     return Handled::Done;
                 }
                 let from_name = state.members[&sender].shown_name().to_owned();
@@ -1752,6 +1756,7 @@ impl Core {
             *cur = p;
             changed
         };
+        self.drop_blocked_requests().await;
         if rewire {
             // Everything open used the old path: it all goes, and comes
             // back on the new one.
@@ -1947,7 +1952,13 @@ impl Core {
                 Self::mark_keys(c, &mut channels);
                 let me = c.my_id();
                 let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| s.members.keys().find(|m| **m != me).copied());
-                let name = if c.rec.is_dm && peer.is_none() { self.friend_name(&c.rec.id).unwrap_or_else(|| c.name()) } else { c.name() };
+                let name = if c.rec.is_dm && peer.is_none() {
+                    self.friend_name(&c.rec.id)
+                        .or_else(|| self.dm_card(&c.rec.id, &me).map(|k| k.body.display_name))
+                        .unwrap_or_else(|| c.name())
+                } else {
+                    c.name()
+                };
                 ConvSummary {
                     id: hx(&c.rec.id),
                     name,
@@ -2298,7 +2309,9 @@ impl Core {
         if text.chars().count() > 8000 {
             return Err(CoreError::BadInput("message too long (8000 characters max)".into()));
         }
-        self.post_chat(conv, channel, text.to_owned(), reply_to, vec![]).await
+        let sent = self.post_chat(conv, channel, text.to_owned(), reply_to, vec![]).await?;
+        self.reinvite(conv, text).await;
+        Ok(sent)
     }
 
     async fn post_chat(
@@ -2524,6 +2537,7 @@ impl Core {
         if ok == 0 {
             return Err(CoreError::Net("couldn't deliver the DM invite to any relay".into()));
         }
+        self.remember_card(&id, &card);
         Ok(hx(&id))
     }
 
@@ -2535,6 +2549,7 @@ impl Core {
             self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
             r
         };
+        self.remember_card(&req.payload.invite.community, &req.payload.from);
         self.accepted_request(&rid, &req.payload.invite.community, &req.payload.from.body.display_name);
         self.request_join(req.payload.invite, true).await
     }
@@ -2590,7 +2605,9 @@ impl Core {
         };
         let _ = self.inner.store.put_raw(&format!("file/{}", hx(&att.sha3)), &data);
         let caption = if caption.trim().is_empty() { String::new() } else { caption.trim().to_owned() };
-        self.post_chat(conv, channel_id, caption, None, vec![att]).await
+        let sent = self.post_chat(conv, channel_id, caption, None, vec![att]).await?;
+        self.reinvite(conv, if sent.text.is_empty() { "Sent a file" } else { &sent.text }).await;
+        Ok(sent)
     }
 
     /// Download (or read from cache) and decrypt an attachment.

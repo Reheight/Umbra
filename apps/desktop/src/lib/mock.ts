@@ -450,7 +450,9 @@ export function mockBackend(): Backend {
 		]);
 		convs.set(f.id, f);
 		const echo = people[4];
-		requests.push({ id: randomHex(16), fromName: echo.displayName, fingerprint: echo.fingerprint, greeting: '', received: Date.now() - 600_000, friend: true, via: 'Umbra Commons', person: echo });
+		requests.push({ id: randomHex(16), fromId: echo.id, fromName: echo.displayName, fingerprint: echo.fingerprint, greeting: '', received: Date.now() - 600_000, friend: true, via: 'Umbra Commons', person: echo });
+		const stranger = people[5] ?? people[2];
+		requests.push({ id: randomHex(16), fromId: stranger.id, fromName: stranger.displayName, fingerprint: stranger.fingerprint, greeting: 'Hey, saw your question about relays in Commons. Mind if I message you here?', received: Date.now() - 300_000, friend: false, via: 'Umbra Commons', person: stranger });
 	}
 	if (created) {
 		const a = mkCommunity('Umbra Commons', false);
@@ -759,7 +761,12 @@ export function mockBackend(): Backend {
 		set_display_name: (a) => (profile.displayName = a.name),
 		update_settings: (a) => Object.assign(settings, a.settings),
 		change_passphrase: () => undefined,
-		update_prefs: (a) => Object.assign(profile.prefs, a.prefs),
+		update_prefs: (a) => {
+			Object.assign(profile.prefs, a.prefs);
+			// Like the core: requests from people you blocked go away.
+			const gone = new Set((profile.prefs.blocked as string[]).map((x) => x.slice(x.lastIndexOf(':') + 1)));
+			for (let i = requests.length - 1; i >= 0; i--) if (gone.has(requests[i].fromId)) requests.splice(i, 1);
+		},
 		set_muted: (a) => {
 			if (a.muted) muted.add(a.conv);
 			else muted.delete(a.conv);

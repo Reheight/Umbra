@@ -762,6 +762,8 @@ pub struct CallKeyDto {
 #[serde(rename_all = "camelCase")]
 pub struct DmRequestDto {
     pub id: String,
+    /// The sender's identity, as used in the block list.
+    pub from_id: String,
     pub from_name: String,
     pub fingerprint: String,
     pub greeting: String,
