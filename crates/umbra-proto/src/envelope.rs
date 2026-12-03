@@ -121,6 +121,10 @@ pub enum Wire {
     /// the group's tree of members come separately, in chunks, so a join
     /// does not have to fit one envelope.
     JoinAcceptV4(Box<JoinAcceptV4>),
+    /// "At `epoch` my group looks like this." `tag` is a hash of the epoch's
+    /// authenticator and `salt`, so only members at that same state can
+    /// check it. A mismatch means members were shown different commits.
+    Beacon { epoch: u64, salt: [u8; 16], tag: [u8; 32] },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

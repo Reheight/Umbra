@@ -1,0 +1,166 @@
+//! Upgraded (protocol 4) communities end to end: the upgrade itself,
+//! checkpoints that shrink the ledger, joining from a snapshot, and what
+//! happens when a member tampers with the encrypted group.
+
+use std::{future::Future, time::Duration};
+
+use umbra_core::{ActionInput, Anonymity, Core, Settings};
+use umbra_crypto::kdf::PassphraseParams;
+use umbra_relay::{Relay, RelayConfig, router};
+
+const P: PassphraseParams = PassphraseParams::TEST;
+
+async fn spawn_relay() -> String {
+    let relay = Relay::new(RelayConfig { pow_bits: 6, ..Default::default() }).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(relay)).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
+    let settings = Settings { relays: vec![relay.to_owned()], anonymity: Anonymity::Standard, ..Default::default() };
+    Core::create_with(&dir.path().join(name), "test-pass", name, settings, umbra_core::Prefs::direct(), P).await.unwrap().0
+}
+
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        if f().await {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn texts(c: &Core, conv: &str, channel: &str) -> Vec<String> {
+    c.messages(conv, channel, None, 100).await.map(|m| m.into_iter().map(|m| m.text).collect()).unwrap_or_default()
+}
+
+async fn active(c: &Core, conv: &str) -> bool {
+    c.conversations().await.0.iter().any(|x| x.id == conv && x.status == "active")
+}
+
+async fn says(from: &Core, to: &Core, conv: &str, channel: &str, text: &str) {
+    from.send_message(conv, channel, text, None).await.unwrap();
+    eventually(text, || async { texts(to, conv, channel).await.contains(&text.to_string()) }).await;
+}
+
+/// Alice's community with Bob in it, upgraded.
+async fn upgraded(dir: &tempfile::TempDir, relay: &str) -> (Core, Core, String, String, String) {
+    let alice = client(dir, "alice", relay).await;
+    let bob = client(dir, "bob", relay).await;
+    let conv = alice.create_community("Night Owls").await.unwrap();
+    let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    let link = alice.create_invite(&conv, 10, 24).await.unwrap();
+    bob.join(&link).await.unwrap();
+    eventually("bob joined", || async { active(&bob, &conv).await }).await;
+    eventually("alice sees bob", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+    assert!(bob.upgrade_community(&conv).await.is_err(), "only the owner upgrades");
+    alice.upgrade_community(&conv).await.unwrap();
+    eventually("bob sees the upgrade", || async { bob.community(&conv).await.unwrap().proto == 4 }).await;
+    (alice, bob, conv, general, link)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_checkpoints_and_joining_from_a_snapshot() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
+    assert!(texts(&bob, &conv, &general).await.iter().any(|t| t.contains("please update the app")), "the notice was posted");
+
+    // The ledger grows, then two checkpoints let everyone drop the old part.
+    for i in 0..6 {
+        alice.act(&conv, ActionInput::CreateChannel { name: format!("room-{i}"), kind: "text".into(), topic: String::new(), category: None }).await.unwrap();
+    }
+    let grown = alice.community(&conv).await.unwrap().ledger_ops;
+    alice.debug_checkpoint(&conv).await.unwrap();
+    alice.act(&conv, ActionInput::CreateChannel { name: "after".into(), kind: "text".into(), topic: String::new(), category: None }).await.unwrap();
+    alice.debug_checkpoint(&conv).await.unwrap();
+    let kept = alice.community(&conv).await.unwrap().ledger_ops;
+    assert!(kept <= 3 && kept < grown, "{kept} of {grown} ops kept");
+    eventually("bob dropped them too", || async { bob.community(&conv).await.unwrap().ledger_ops == kept }).await;
+    assert!(bob.debug_checkpoint(&conv).await.is_err(), "only the owner checkpoints");
+
+    // Carol joins: she gets the snapshot and the group's tree in chunks.
+    let carol = client(&dir, "carol", &relay).await;
+    carol.join(&link).await.unwrap();
+    eventually("carol joined", || async { active(&carol, &conv).await }).await;
+    eventually("carol sees everything", || async {
+        let c = carol.community(&conv).await.unwrap();
+        c.members.len() == 3 && c.proto == 4 && c.channels.iter().any(|ch| ch.name == "after") && c.channels.iter().any(|ch| ch.name == "room-0")
+    })
+    .await;
+    says(&carol, &alice, &conv, &general, "hello from the snapshot").await;
+    says(&bob, &carol, &conv, &general, "welcome").await;
+
+    // Carol's ledger works like anyone's: a later change and checkpoint reach her.
+    alice.act(&conv, ActionInput::CreateChannel { name: "later".into(), kind: "text".into(), topic: String::new(), category: None }).await.unwrap();
+    alice.debug_checkpoint(&conv).await.unwrap();
+    eventually("carol follows", || async { carol.community(&conv).await.unwrap().channels.iter().any(|ch| ch.name == "later") }).await;
+    let size = alice.community(&conv).await.unwrap().ledger_ops;
+    eventually("carol prunes", || async { carol.community(&conv).await.unwrap().ledger_ops == size }).await;
+
+    // And it survives a restart: the snapshot is what the ledger loads from.
+    let before = carol.community(&conv).await.unwrap();
+    carol.shutdown();
+    drop(carol);
+    let carol = Core::unlock(&dir.path().join("carol"), "test-pass", P).await.unwrap();
+    let after = carol.community(&conv).await.unwrap();
+    assert_eq!(after.channels.len(), before.channels.len());
+    assert_eq!((after.members.len(), after.proto, after.ledger_ops), (3, 4, before.ledger_ops));
+    says(&alice, &carol, &conv, &general, "still here?").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_but_the_owner_removes_the_owner() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
+    let carol = client(&dir, "carol", &relay).await;
+    carol.join(&link).await.unwrap();
+    eventually("carol joined", || async { active(&carol, &conv).await }).await;
+    eventually("bob sees carol", || async { bob.community(&conv).await.unwrap().members.len() == 3 }).await;
+    says(&alice, &carol, &conv, &general, "before").await;
+
+    // Bob, alone online with a modified client, removes the owner from the
+    // encrypted group. Nobody else goes along with it.
+    let alice_id = alice.community(&conv).await.unwrap().my_id;
+    let epoch = carol.community(&conv).await.unwrap().epoch;
+    bob.debug_force_remove(&conv, &alice_id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(active(&alice, &conv).await, "the owner is still in");
+    assert_eq!(carol.community(&conv).await.unwrap().epoch, epoch, "carol did not merge the removal");
+    says(&alice, &carol, &conv, &general, "after").await;
+    says(&carol, &alice, &conv, &general, "still with you").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_pushed_out_without_a_decision_can_come_back() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
+    let carol = client(&dir, "carol", &relay).await;
+    carol.join(&link).await.unwrap();
+    eventually("carol joined", || async { active(&carol, &conv).await }).await;
+    eventually("bob sees carol", || async { bob.community(&conv).await.unwrap().members.len() == 3 }).await;
+
+    let carol_id = carol.community(&conv).await.unwrap().my_id;
+    bob.debug_force_remove(&conv, &carol_id).await.unwrap();
+    eventually("carol is out of the group", || async { !active(&carol, &conv).await }).await;
+    // The ledger never removed her, so the invite lets her straight back in.
+    assert_eq!(alice.community(&conv).await.unwrap().members.len(), 3);
+    carol.join(&link).await.unwrap();
+    eventually("carol is back", || async { active(&carol, &conv).await }).await;
+    says(&carol, &alice, &conv, &general, "back").await;
+    says(&alice, &carol, &conv, &general, "good").await;
+    assert_eq!(alice.community(&conv).await.unwrap().members.len(), 3);
+}

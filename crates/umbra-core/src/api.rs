@@ -383,6 +383,8 @@ pub struct CommunityDto {
     pub relays: Vec<String>,
     pub epoch: u64,
     pub ledger_ops: usize,
+    /// 0 until the owner upgrades the community, then 4 or later.
+    pub proto: u16,
     pub owner: String,
     /// Shared blocklist URLs from community policy, and how many hashes the
     /// last successful fetch gave this device.

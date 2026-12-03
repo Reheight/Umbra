@@ -80,6 +80,22 @@ pub struct Conv {
     pub retry: Vec<RetryItem>,
     /// Private channels' own groups, by channel.
     pub chans: HashMap<ChannelId, Chan>,
+    // ---- v4, in memory only ----
+    /// A commit that would remove the owner, kept unmerged.
+    pub held: Option<umbra_crypto::mls::HeldCommit>,
+    /// People in the encrypted group who are not members in the ledger,
+    /// and when that was first seen.
+    pub strangers: HashMap<MemberId, u64>,
+    /// Removals to check against the ledger: (by, whom, when).
+    pub suspects: Vec<(MemberId, MemberId, u64)>,
+    /// Who made the last commit that removed someone: only they may rotate
+    /// the routing secret. Unknown after a restart.
+    pub last_remover: Option<MemberId>,
+    pub last_pull: u64,
+    pub last_asked: u64,
+    pub last_bundle: u64,
+    pub last_beacon: u64,
+    pub last_alarm: u64,
 }
 
 /// A queued change to a private channel's group.
@@ -131,7 +147,25 @@ pub struct Chan {
 
 impl Conv {
     pub fn new(rec: ConvRecord, persona: Persona, mid: MlsIdentity, group: Option<MlsGroup>, ledger: Ledger) -> Self {
-        Self { rec, persona, mid, group, ledger, pending: None, retry: Vec::new(), chans: HashMap::new() }
+        Self {
+            rec,
+            persona,
+            mid,
+            group,
+            ledger,
+            pending: None,
+            retry: Vec::new(),
+            chans: HashMap::new(),
+            held: None,
+            strangers: HashMap::new(),
+            suspects: Vec::new(),
+            last_remover: None,
+            last_pull: 0,
+            last_asked: 0,
+            last_bundle: 0,
+            last_beacon: 0,
+            last_alarm: 0,
+        }
     }
 
     pub fn relays(&self) -> Vec<String> {

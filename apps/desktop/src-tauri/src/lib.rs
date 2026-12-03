@@ -182,6 +182,11 @@ async fn create_invite(s: State<'_, AppState>, conv: String, max_uses: u32, expi
 }
 
 #[tauri::command]
+async fn upgrade_community(s: State<'_, AppState>, conv: String) -> R<()> {
+    core(&s).await?.upgrade_community(&conv).await.map_err(e)
+}
+
+#[tauri::command]
 async fn revoke_invite(s: State<'_, AppState>, conv: String, invite: String) -> R<()> {
     core(&s).await?.revoke_invite(&conv, &invite).await.map_err(e)
 }
@@ -429,6 +434,7 @@ pub fn run() {
             community,
             create_community,
             create_invite,
+            upgrade_community,
             revoke_invite,
             join,
             cancel_join,

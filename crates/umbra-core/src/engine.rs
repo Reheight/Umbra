@@ -44,9 +44,11 @@ mod chans;
 mod devices;
 mod emoji;
 mod friends;
+mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
 const MAX_RETRY: usize = 2000;
+const RETRY_KEEP_MS: u64 = 86_400_000;
 const COMMIT_TIMEOUT_MS: u64 = 45_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
 const CHUNK: usize = 1024 * 1024 - 64;
@@ -478,6 +480,13 @@ impl Core {
             // store authenticates every row, so signatures aren't re-checked.
             ledger.load_trusted(store.ops(&rec.id)?.iter().filter_map(|b| SignedOp::decode(b).ok()).collect());
             let mut conv = Conv::new(rec, persona, mid, group, ledger);
+            // Messages that could not be processed yet when the app closed.
+            let prefix = format!("retry/{}/", hx(&conv.rec.id));
+            for key in store.keys_with_prefix(&prefix)? {
+                if let (Ok(env_id), Ok(Some(mls))) = (unhex::<32>(&key[prefix.len()..]), store.get_raw(&key)) {
+                    conv.retry.push(RetryItem { mls, env_id, first_seen: now_ms(), attempts: 0 });
+                }
+            }
             Self::load_chans(&store, &mls, &mut conv)?;
             convs.insert(conv.rec.id, conv);
         }
@@ -706,6 +715,7 @@ impl Core {
                 }
                 outs.extend(self.drive(st, &id));
                 outs.extend(self.chan_tick(st, &id, now));
+                outs.extend(self.v4_tick(st, &id, now));
             }
             if period_of(now) != st.period {
                 st.period = period_of(now);
@@ -1039,6 +1049,10 @@ impl Core {
                     Wire::ChanApp { channel, data } => {
                         self.on_chan_app(st, &id, channel, data, env_id, &mut outs);
                     }
+                    Wire::Beacon { epoch, salt, tag } => {
+                        self.inner.store.mark_seen(&env_id, now_ms())?;
+                        self.on_beacon(st, &id, epoch, salt, tag, &mut outs);
+                    }
                     _ => {
                         self.inner.store.mark_seen(&env_id, now_ms())?;
                     }
@@ -1109,6 +1123,8 @@ impl Core {
             Handled::Defer => {
                 let conv = st.convs.get_mut(id).expect("exists");
                 if conv.retry.len() < MAX_RETRY && !conv.retry.iter().any(|r| r.env_id == env_id) {
+                    // Kept across restarts: the relay will not send it again.
+                    let _ = self.inner.store.put_raw(&format!("retry/{}/{}", hx(id), hx(&env_id)), &bytes);
                     conv.retry.push(RetryItem { mls: bytes, env_id, first_seen: now_ms(), attempts: 0 });
                 }
             }
@@ -1129,11 +1145,16 @@ impl Core {
                     Handled::Done => {
                         progressed = true;
                         let _ = self.inner.store.mark_seen(&it.env_id, now_ms());
+                        let _ = self.inner.store.delete(&format!("retry/{}/{}", hx(id), hx(&it.env_id)));
                     }
                     Handled::Defer => {
                         it.attempts += 1;
-                        if it.attempts < 50 && now_ms().saturating_sub(it.first_seen) < 3_600_000 {
+                        // What it waits for (a ledger op, an earlier commit)
+                        // can take a while to arrive: keep it for a day.
+                        if now_ms().saturating_sub(it.first_seen) < RETRY_KEEP_MS {
                             keep.push(it);
+                        } else {
+                            let _ = self.inner.store.delete(&format!("retry/{}/{}", hx(id), hx(&it.env_id)));
                         }
                     }
                 }
@@ -1154,7 +1175,13 @@ impl Core {
             return Handled::Done;
         }
         let own_commit = conv.pending.as_ref().is_some_and(|p| p.commit_hash == umbra_crypto::hash(&[bytes]));
-        let res = if own_commit { mls.merge_own_commit(group) } else { mls.process(group, bytes) };
+        // Nobody but the owner takes the owner's devices out of the group.
+        let owner = conv.ledger.state().map(|s| s.owner);
+        let res = if own_commit {
+            mls.merge_own_commit(group)
+        } else {
+            mls.process_with(group, bytes, |by, removes| owner.is_some_and(|o| *by != o && removes.contains(&o)))
+        };
         let snapshot_needed = !matches!(res, Err(_) | Ok(Incoming::Own));
         if snapshot_needed {
             self.save_mls(st);
@@ -1164,8 +1191,12 @@ impl Core {
                 Ok(msg) => self.on_app(st, id, sender, msg, None, outs),
                 Err(_) => Handled::Done,
             },
-            Ok(Incoming::Commit { added, removed, epoch, we_were_removed, own }) => {
-                self.on_commit(st, id, added, removed, epoch, we_were_removed, own, outs);
+            Ok(Incoming::Commit { added, removed, epoch, we_were_removed, own, by }) => {
+                self.on_commit(st, id, added, removed, epoch, we_were_removed, own, by, outs);
+                Handled::Done
+            }
+            Ok(Incoming::Held(held)) => {
+                self.hold_commit(st, id, held, outs);
                 Handled::Done
             }
             Ok(Incoming::Proposal) | Ok(Incoming::Own) => Handled::Done,
@@ -1186,9 +1217,11 @@ impl Core {
         epoch: u64,
         we_were_removed: bool,
         own: bool,
+        by: MemberId,
         outs: &mut Vec<Out>,
     ) {
         tracing::debug!(conv = %hx(&id[..4]), epoch, ?own, added = added.len(), removed = removed.len(), "commit merged");
+        self.note_commit(st, id, &removed, by, we_were_removed);
         let conv = st.convs.get_mut(id).expect("exists");
         if we_were_removed {
             conv.rec.status = ConvStatus::Removed;
@@ -1222,6 +1255,12 @@ impl Core {
             Intent::Add { key_package, display_name, invite_id, reply_secret } => {
                 let Ok((_, binding)) = st.mls.parse_key_package(&key_package) else { return };
                 let conv = st.convs.get_mut(id).expect("exists");
+                if conv.ledger.state().is_some_and(|s| s.members.contains_key(&binding.member_id())) {
+                    // A member whose leaf went missing is let back in. The
+                    // ledger already has them: no new op.
+                    outs.extend(self.join_accept_outs(st, id, p.welcome.unwrap_or_default(), &reply_secret));
+                    return;
+                }
                 let op = match conv.ledger.author_checked(
                     &conv.persona.sig,
                     OpKind::Join { member: binding.vk.clone(), display_name, invite: invite_id },
@@ -1271,8 +1310,21 @@ impl Core {
         let conv = convs.get_mut(id).expect("exists");
         let (Some(group), Some(state)) = (conv.group.as_ref(), conv.ledger.state()) else { return };
         let me = conv.my_id();
+        let now = now_ms();
+        let in_group = mls.member_ids(group);
+        // After the upgrade, someone who sits in the encrypted group without
+        // ever being admitted in the ledger is taken out again. The grace
+        // period covers the moment between a commit and its Join op.
+        if state.proto >= PROTO_V4 {
+            conv.strangers.retain(|m, _| in_group.contains(m) && !state.members.contains_key(m));
+            for m in in_group.iter().filter(|m| **m != me && !state.members.contains_key(*m)) {
+                conv.strangers.entry(*m).or_insert(now);
+            }
+        }
+        let strangers = &conv.strangers;
+        let overdue = |m: &MemberId| strangers.get(m).is_some_and(|t| now.saturating_sub(*t) > v4::STRANGER_GRACE_MS);
         let targets: Vec<MemberId> =
-            mls.member_ids(group).into_iter().filter(|m| *m != me && state.should_be_removed(m)).collect();
+            in_group.into_iter().filter(|m| *m != me && (state.should_be_removed(m) || overdue(m))).collect();
         if targets.is_empty() {
             return;
         }
@@ -1518,7 +1570,17 @@ impl Core {
                 }
             }
             AppBody::Ledger(ops) => {
-                self.ingest_ops(st, id, ops, outs);
+                self.ingest_ops(st, id, ops, sender, outs);
+            }
+            AppBody::LedgerPull { heads, tip, tip_lamport } => {
+                if known {
+                    self.on_ledger_pull(st, id, sender, msg.id, heads, tip, tip_lamport, outs);
+                }
+            }
+            AppBody::LedgerBundle { key, chunks, sha3 } => {
+                if known {
+                    self.on_ledger_bundle(st, id, sender, key, chunks, sha3);
+                }
             }
             AppBody::Card(card) => {
                 if !known {
@@ -1591,6 +1653,13 @@ impl Core {
             AppBody::RotateRouting { secret, from_period } => {
                 if !known {
                     return Handled::Defer;
+                }
+                // After the upgrade the new secret comes from whoever just
+                // removed someone, and never for a period far ahead.
+                if state.proto >= PROTO_V4
+                    && (conv.last_remover.is_some_and(|r| r != sender) || from_period > period_of(now_ms()) + 1)
+                {
+                    return Handled::Done;
                 }
                 if !conv.rec.routing.iter().any(|(_, s)| *s == secret) {
                     conv.rec.routing.push((from_period, secret));
@@ -1677,19 +1746,32 @@ impl Core {
         Handled::Done
     }
 
-    fn ingest_ops(&self, st: &mut St, id: &ConvId, ops: Vec<SignedOp>, outs: &mut Vec<Out>) {
+    fn ingest_ops(&self, st: &mut St, id: &ConvId, ops: Vec<SignedOp>, from: MemberId, outs: &mut Vec<Out>) {
         let conv = st.convs.get_mut(id).expect("exists");
         let mut changed = false;
         let mut missing = false;
         let mut effects = Vec::new();
         let mut replayed = false;
+        let mut settled = v4::Settled::default();
+        let now = now_ms();
         for op in ops.into_iter().take(5000) {
-            match conv.ledger.insert(op.clone()) {
+            if op.op.ts > now + v4::MAX_OP_AHEAD_MS {
+                tracing::debug!("ledger op from the future ignored");
+                continue;
+            }
+            match conv.ledger.insert_from(op, from) {
                 Ok(out) => {
                     if out.duplicate {
                         continue;
                     }
-                    self.save_op(id, &op);
+                    // An op that waits for a parent is not stored until the
+                    // parent arrives: it shows up in `added` then.
+                    for h in &out.added {
+                        if let Some(op) = conv.ledger.get(h) {
+                            self.save_op(id, op);
+                        }
+                    }
+                    settled.note(&out);
                     missing |= out.pending;
                     changed |= !out.added.is_empty();
                     replayed |= out.replayed;
@@ -1699,11 +1781,19 @@ impl Core {
             }
         }
         if missing {
-            let heads = conv.ledger.heads().copied().collect();
-            if let Ok(o) = self.send_app(st, id, AppBody::LedgerSync { heads }) {
-                outs.push(o);
+            if conv.ledger.state().is_some_and(|s| s.proto >= PROTO_V4) {
+                if now.saturating_sub(conv.last_asked) > 5_000 {
+                    conv.last_asked = now;
+                    outs.extend(self.pull_out(st, id));
+                }
+            } else {
+                let heads = conv.ledger.heads().copied().collect();
+                if let Ok(o) = self.send_app(st, id, AppBody::LedgerSync { heads }) {
+                    outs.push(o);
+                }
             }
         }
+        self.ledger_settled(st, id, settled, outs);
         if changed {
             self.apply_effects(st, id, &effects, replayed);
             self.reconcile(st, id);
@@ -1711,7 +1801,9 @@ impl Core {
             self.refresh_subscriptions(st);
             outs.extend(self.sync_chans(st, id));
             self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
-            // Messages from new members may have been waiting on the ledger.
+            // Messages from new members may have been waiting on the ledger,
+            // and so may a commit that was held back.
+            self.retry_held(st, id, outs);
             self.drain_retry(st, id, outs);
         }
     }
@@ -1743,7 +1835,10 @@ impl Core {
         }
         let (_, binding) = mls.parse_key_package(&req.key_package)?;
         let mid = binding.member_id();
-        if state.banned.contains_key(&mid) || state.members.contains_key(&mid) {
+        // After the upgrade, a member whose device was pushed out of the
+        // encrypted group without a ledger decision may come back in.
+        let lost_leaf = state.proto >= PROTO_V4 && conv.group.as_ref().is_some_and(|g| !mls.member_ids(g).contains(&mid));
+        if state.banned.contains_key(&mid) || (state.members.contains_key(&mid) && !lost_leaf) {
             return Err(CoreError::Denied("already a member or banned".into()));
         }
         let already = conv.rec.intents.iter().chain(conv.pending.iter().map(|p| &p.intent)).any(
@@ -1866,11 +1961,23 @@ impl Core {
 
     /// Store a freshly received ledger: its ops, and its snapshot if it has one.
     pub(crate) fn save_ledger(&self, conv: &ConvId, ledger: &Ledger) -> Result<()> {
+        // Ops left from an earlier membership that this ledger no longer holds.
+        let stale: Vec<OpHash> = self
+            .inner
+            .store
+            .ops(conv)?
+            .iter()
+            .filter_map(|b| SignedOp::decode(b).ok())
+            .map(|o| o.hash())
+            .filter(|h| ledger.get(h).is_none())
+            .collect();
+        self.inner.store.delete_ops(conv, &stale)?;
         for op in ledger.ops() {
             self.inner.store.put_op(conv, &op.hash(), &op.encode())?;
         }
-        if let Some(snap) = ledger.snapshot() {
-            self.inner.store.put(&format!("snap/{}", hx(conv)), &snap)?;
+        match ledger.snapshot() {
+            Some(snap) => self.inner.store.put(&format!("snap/{}", hx(conv)), &snap)?,
+            None => self.inner.store.delete(&format!("snap/{}", hx(conv)))?,
         }
         Ok(())
     }
@@ -1879,7 +1986,7 @@ impl Core {
         if acc.community != pj.invite.community || acc.genesis != pj.invite.genesis {
             return Err(CoreError::Denied("join accept for a different community".into()));
         }
-        if st.convs.contains_key(&acc.community) {
+        if st.convs.get(&acc.community).is_some_and(|c| c.rec.status == ConvStatus::Active) {
             return Ok(());
         }
         let persona = self.inner.root.community_persona(&acc.community, pj.linked);
@@ -2082,6 +2189,7 @@ impl Core {
             conv.ledger.author_checked(&conv.persona.sig, kind, now).map_err(|r| CoreError::Denied(r.to_string()))?;
         self.save_op(id, &op);
         let mut outs = vec![self.send_app(st, id, AppBody::Ledger(vec![op.clone()]))?];
+        self.ledger_settled(st, id, v4::Settled::of(&out), &mut outs);
         self.apply_effects(st, id, &out.effects, out.replayed);
         self.reconcile(st, id);
         outs.extend(self.drive(st, id));
@@ -2473,6 +2581,7 @@ impl Core {
             relays: c.relays(),
             epoch: c.group.as_ref().map(|g| st.mls.epoch(g)).unwrap_or(0),
             ledger_ops: c.ledger.len(),
+            proto: s.proto,
             owner: hx(&s.owner),
             blocklists: s.blocklists.clone(),
             blocked_hashes: self.inner.blocklists.lock().get(&id).map(|b| b.hashes.len()).unwrap_or(0),
@@ -2669,7 +2778,10 @@ impl Core {
             }
             drop_key_packages(&st.mls, &self.inner.store, &format!("chan/{h}/"))?;
             drop_key_packages(&st.mls, &self.inner.store, &format!("dev/{h}"))?;
-            for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
+            for k in self.inner.store.keys_with_prefix(&format!("retry/{h}/")).unwrap_or_default() {
+            let _ = self.inner.store.delete(&k);
+        }
+        for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}")] {
                 self.inner.store.delete(&k)?;
             }
             self.inner.blocklists.lock().remove(&id);

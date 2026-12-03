@@ -62,6 +62,15 @@ pub enum AppBody {
     /// or reaction in `channel` that uses them (in that channel's group).
     /// Receivers check each image against its id (`umbra_ledger::emoji_id`).
     Emojis { channel: ChannelId, emojis: Vec<EmojiBlob> },
+    // ---- v4. Append only. ----
+    /// "This is where my ledger stands." Sent now and then and when ops are
+    /// missing. A member who has more answers with just the missing ops; one
+    /// who has less asks in turn.
+    LedgerPull { heads: Vec<OpHash>, tip: Option<OpHash>, tip_lamport: u64 },
+    /// For a member too far behind for single ops (their history was
+    /// dropped after checkpoints): a [`crate::JoinBundle`] without the tree,
+    /// in chunks under `key`.
+    LedgerBundle { key: [u8; 32], chunks: u32, sha3: [u8; 32] },
 }
 
 /// One custom emoji's image, for [`AppBody::Emojis`].
@@ -92,6 +101,8 @@ impl AppBody {
             | AppBody::Card(_)
             | AppBody::CardRequest { .. }
             | AppBody::Direct { .. }
+            | AppBody::LedgerPull { .. }
+            | AppBody::LedgerBundle { .. }
             | AppBody::Friend { .. } => None,
         }
     }

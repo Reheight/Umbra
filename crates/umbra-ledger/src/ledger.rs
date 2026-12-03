@@ -59,8 +59,10 @@ pub struct Founding {
     pub is_dm: bool,
 }
 
-/// Where a ledger starts once old ops have been dropped: the spine from the
-/// genesis to a checkpoint, and the state that checkpoint signed.
+/// Where a ledger starts once old ops have been dropped: the genesis, every
+/// change of owner, the upgrade and the latest checkpoint the holder builds
+/// on, with the state that checkpoint signed. Earlier checkpoints are not
+/// kept, so this stays small however old the community is.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub spine: Vec<SignedOp>,
@@ -131,8 +133,8 @@ impl Ledger {
     /// Start from a snapshot instead of the genesis. With `verify`, check
     /// what can be checked without the dropped ops: the spine starts at the
     /// pinned genesis, each op on it is signed by whoever owned the
-    /// community at that point, checkpoints name the op before them, and the
-    /// last one signed exactly this state.
+    /// community at that point, and it ends in a checkpoint that signed
+    /// exactly this state.
     ///
     /// Use `verify = false` only for a snapshot this device stored itself.
     pub fn from_snapshot(community: [u8; 32], genesis_hash: OpHash, snap: Snapshot, verify: bool) -> Result<Self, LedgerError> {
@@ -142,7 +144,6 @@ impl Ledger {
             return Err(LedgerError::BadGenesis);
         }
         let mut owner = first.author_id();
-        let mut prev = first.hash();
         let mut lamport = first.op.lamport;
         let mut upgraded = false;
         let mut last = None;
@@ -163,17 +164,17 @@ impl Ledger {
                 return Err(Bad("out of order"));
             }
             lamport = sop.op.lamport;
-            last = None;
+            if last.is_some() {
+                return Err(Bad("a checkpoint that is not the last op"));
+            }
             match &sop.op.kind {
                 OpKind::Act(Action::TransferOwnership { to }) => owner = *to,
                 OpKind::Upgrade { proto } if !upgraded && (PROTO_V4..=PROTO_MAX).contains(proto) => upgraded = true,
-                OpKind::Checkpoint { prev: p, state_hash } if upgraded && *p == prev => last = Some(*state_hash),
+                OpKind::Checkpoint { state_hash, .. } if upgraded => last = Some(*state_hash),
                 _ => return Err(Bad("unexpected op on the spine")),
             }
-            if upgraded {
-                prev = sop.hash();
-            }
         }
+        let prev = snap.spine.last().expect("not empty").hash();
         let st = &snap.state;
         if last != Some(st.digest()) {
             return Err(Bad("state does not match the last checkpoint"));
@@ -270,6 +271,35 @@ impl Ledger {
                 self.ops.range((after + 1, [0; 32])..).filter(|(k, _)| !self.void.contains(&k.1)).count()
             }
         }
+    }
+    /// `(lamport, hash)` of the latest spine op. Lamports only go up along
+    /// the spine, so of two ledgers the one with the higher tip is further on.
+    pub fn tip_key(&self) -> Option<(u64, OpHash)> {
+        let t = self.tip?;
+        Some((self.clocks.get(&t)?.0, t))
+    }
+    /// An op this ledger holds.
+    pub fn get(&self, h: &OpHash) -> Option<&SignedOp> {
+        self.ops.get(&(self.clocks.get(h)?.0, *h))
+    }
+    /// Ops that count and came after the latest spine op.
+    pub fn interval(&self) -> impl Iterator<Item = &SignedOp> {
+        let after = self.tip.and_then(|t| self.clocks.get(&t)).map_or(0, |c| c.0 + 1);
+        self.ops.range((after, [0; 32])..).filter(|(k, _)| !self.void.contains(&k.1)).map(|(_, op)| op)
+    }
+    /// The held ops that someone whose heads are `heads` does not have:
+    /// everything except those heads and what they build on.
+    pub fn missing_for(&self, heads: &[OpHash]) -> Vec<&SignedOp> {
+        let mut has: HashSet<OpHash> = HashSet::new();
+        let mut todo: Vec<OpHash> = heads.to_vec();
+        while let Some(h) = todo.pop() {
+            if let Some(op) = self.get(&h)
+                && has.insert(h)
+            {
+                todo.extend(op.op.parents.iter().copied());
+            }
+        }
+        self.ops.iter().filter(|(k, _)| !has.contains(&k.1)).map(|(_, op)| op).collect()
     }
     /// True if `h` was set aside by a spine op accepted beside it.
     pub fn is_void(&self, h: &OpHash) -> bool {
@@ -597,6 +627,10 @@ impl Ledger {
             }
         }
         let base = self.base.as_ref().expect("just set").0;
+        // Of the checkpoints only the base is kept: a new member needs the
+        // chain of owners and the one checkpoint that signs the state.
+        self.spine.retain(|op| !matches!(op.op.kind, OpKind::Checkpoint { .. }) || op.hash() == base);
+        self.spine_hashes = self.spine.iter().map(|op| op.hash()).collect();
         let mut keep = HashSet::new();
         self.ops.retain(|k, op| {
             let on_base = !op.op.parents.is_empty() && op.op.parents.iter().all(|p| *p == base || keep.contains(p));

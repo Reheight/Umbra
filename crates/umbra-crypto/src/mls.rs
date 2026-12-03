@@ -216,12 +216,31 @@ fn join_config() -> MlsGroupJoinConfig {
 #[derive(Debug)]
 pub enum Incoming {
     Application { sender: [u8; 32], data: Vec<u8> },
-    /// A commit was merged; the epoch advanced.
-    Commit { added: Vec<[u8; 32]>, removed: Vec<[u8; 32]>, epoch: u64, we_were_removed: bool, own: bool },
+    /// A commit was merged; the epoch advanced. `by` is the member who made it.
+    Commit { added: Vec<[u8; 32]>, removed: Vec<[u8; 32]>, epoch: u64, we_were_removed: bool, own: bool, by: [u8; 32] },
+    /// A commit the caller refused for now. It can be merged later with
+    /// [`Mls::merge_held`] as long as no other commit was merged meanwhile.
+    Held(HeldCommit),
     /// A proposal was stored for a later commit.
     Proposal,
     /// A message we sent, echoed back to us. Skip it.
     Own,
+}
+
+/// A valid commit that was not merged (see [`Mls::process_with`]).
+pub struct HeldCommit {
+    staged: Box<StagedCommit>,
+    epoch: u64,
+    /// The member who made the commit.
+    pub by: [u8; 32],
+    /// The members whose leaves it removes.
+    pub removes: Vec<[u8; 32]>,
+}
+
+impl std::fmt::Debug for HeldCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeldCommit(epoch {})", self.epoch)
+    }
 }
 
 pub struct CommitOut {
@@ -422,6 +441,7 @@ impl Mls {
             epoch: group.epoch().as_u64(),
             we_were_removed: false,
             own: true,
+            by: self.own_member_id(group),
         })
     }
 
@@ -477,6 +497,18 @@ impl Mls {
     /// Process an incoming handshake or application message. Commits are merged
     /// immediately, and membership changes are reported as member IDs.
     pub fn process(&self, group: &mut MlsGroup, bytes: &[u8]) -> Result<Incoming, CryptoError> {
+        self.process_with(group, bytes, |_, _| false)
+    }
+
+    /// Like [`Mls::process`], but `hold(by, removes)` sees who made a commit
+    /// and whose leaves it removes before it is merged. If it returns true
+    /// the commit is handed back unmerged.
+    pub fn process_with(
+        &self,
+        group: &mut MlsGroup,
+        bytes: &[u8],
+        hold: impl FnOnce(&[u8; 32], &[[u8; 32]]) -> bool,
+    ) -> Result<Incoming, CryptoError> {
         let msg = MlsMessageIn::tls_deserialize_exact(bytes).map_err(mls_err)?;
         let pm = msg.try_into_protocol_message().map_err(mls_err)?;
         let processed = group.process_message(&self.provider, pm).map_err(mls_err)?;
@@ -515,15 +547,19 @@ impl Mls {
                 if let Some(leaf) = staged.update_path_leaf_node() {
                     Self::check_leaf_change(sender_leaf.as_ref(), leaf.credential(), leaf.signature_key().as_slice())?;
                 }
-                group.merge_staged_commit(&self.provider, *staged).map_err(mls_err)?;
-                let after = self.member_ids(group);
-                Ok(Incoming::Commit {
-                    added: after.iter().filter(|m| !before.contains(m)).copied().collect(),
-                    removed: before.iter().filter(|m| !after.contains(m)).copied().collect(),
-                    epoch: group.epoch().as_u64(),
-                    we_were_removed: !group.is_active(),
-                    own: false,
-                })
+                let by = LeafBinding::from_credential(&sender_cred)?.member_id();
+                let removes: Vec<[u8; 32]> = staged
+                    .remove_proposals()
+                    .filter_map(|r| group.member_at(r.remove_proposal().removed()))
+                    .filter_map(|m| LeafBinding::from_credential(&m.credential).ok())
+                    .map(|b| b.member_id())
+                    .collect();
+                let held = HeldCommit { staged, epoch: group.epoch().as_u64(), by, removes };
+                if hold(&held.by, &held.removes) {
+                    return Ok(Incoming::Held(held));
+                }
+                let _ = before;
+                self.merge_held(group, held)
             }
             ProcessedMessageContent::ProposalMessage(p) => {
                 group.store_pending_proposal(self.provider.storage(), *p).map_err(mls_err)?;
@@ -542,10 +578,37 @@ impl Mls {
                     epoch: group.epoch().as_u64(),
                     we_were_removed: false,
                     own: true,
+                    by: self.own_member_id(group),
                 })
             }
             ProcessedMessageContent::OwnPrivateMessage => Ok(Incoming::Own),
         }
+    }
+
+    /// Merge a commit that [`Mls::process_with`] handed back. Fails if the
+    /// group has moved on since.
+    pub fn merge_held(&self, group: &mut MlsGroup, held: HeldCommit) -> Result<Incoming, CryptoError> {
+        if group.epoch().as_u64() != held.epoch {
+            return Err(CryptoError::Mls("the group has moved on".into()));
+        }
+        let before = self.member_ids(group);
+        group.merge_staged_commit(&self.provider, *held.staged).map_err(mls_err)?;
+        let after = self.member_ids(group);
+        Ok(Incoming::Commit {
+            added: after.iter().filter(|m| !before.contains(m)).copied().collect(),
+            removed: before.iter().filter(|m| !after.contains(m)).copied().collect(),
+            epoch: group.epoch().as_u64(),
+            we_were_removed: !group.is_active(),
+            own: false,
+            by: held.by,
+        })
+    }
+
+    /// A value only members at this exact group state can compute. Two
+    /// members at the same epoch with different values are in different
+    /// groups: someone showed them different commits.
+    pub fn epoch_authenticator(&self, group: &MlsGroup) -> Vec<u8> {
+        group.epoch_authenticator().as_slice().to_vec()
     }
 
     /// A replaced leaf must carry a valid binding for its own key and belong
@@ -558,6 +621,14 @@ impl Mls {
             return Err(CryptoError::BadSignature);
         }
         Ok(())
+    }
+
+    fn own_member_id(&self, group: &MlsGroup) -> [u8; 32] {
+        group
+            .member_at(group.own_leaf_index())
+            .and_then(|m| LeafBinding::from_credential(&m.credential).ok())
+            .map(|b| b.member_id())
+            .unwrap_or_default()
     }
 
     pub fn has_pending_commit(&self, group: &MlsGroup) -> bool {
