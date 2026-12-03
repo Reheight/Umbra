@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { type ChannelKind } from '#lib/types.ts';
-	import { copy } from '#lib/util.ts';
+	import { type ChannelKind, type InvitePreview } from '#lib/types.ts';
+	import { copy, fmtBytes } from '#lib/util.ts';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
 	import SettingsPage from './SettingsPage.svelte';
@@ -40,12 +40,20 @@
 
 	// join
 	let link = $state('');
+	let preview = $state<InvitePreview | null>(null);
+	const WARN = { info: 'border-line text-muted', warn: 'border-warn/40 text-warn', danger: 'border-danger/50 text-danger' };
+	async function look() {
+		await run(async () => {
+			preview = (await app.try(() => app.call<InvitePreview>('preview_invite', { link: link.trim() }))) ?? null;
+		});
+	}
 	async function join() {
 		await run(async () => {
 			const r = await app.try(() => app.call<string>('join', { link: link.trim() }));
 			if (r !== undefined) {
 				close();
 				link = '';
+				preview = null;
 				app.toast('info', 'Join request sent. An online member admits you automatically, usually within seconds.');
 				await app.refreshList();
 			}
@@ -142,11 +150,48 @@
 {:else if m === 'join'}
 	<Modal title="Join a community" subtitle="Paste an invite link. Invites carry the community’s pinned genesis hash, so a relay can’t swap in a fake community." onclose={close}>
 		<!-- svelte-ignore a11y_autofocus -->
-		<textarea class="input h-24 resize-none font-mono text-xs" bind:value={link} placeholder="umbra://join/…" autofocus></textarea>
-		<p class="mt-2 text-xs text-faint">You join with a fresh persona that can’t be linked to your other communities.</p>
+		{#if preview}
+			<div data-testid="join-preview">
+				<div class="mb-3 flex items-center gap-3">
+					<div class="grid size-12 shrink-0 place-items-center rounded-[14px] bg-bg-3 font-semibold">{preview.name.slice(0, 2) || '?'}</div>
+					<div class="min-w-0">
+						<div class="truncate font-semibold">{preview.name || 'Unnamed community'}</div>
+						<div class="text-xs text-faint">
+							{#if preview.members != null}{preview.members.toLocaleString()} members · {/if}{preview.retentionDays == null ? '' : preview.retentionDays ? `keeps messages ${preview.retentionDays} days` : 'keeps messages for good'}{preview.attachments === false ? ' · no attachments' : ''}
+						</div>
+					</div>
+				</div>
+				{#if preview.syncBytes}
+					<p class="mb-2 text-sm">Joining downloads about <b>{fmtBytes(preview.syncBytes)}</b> or more, and this device keeps it.</p>
+				{/if}
+				<div class="mb-2 flex flex-col gap-1 text-xs">
+					{#each preview.relays as r (r.url)}
+						<div class="flex items-center gap-2 rounded-lg bg-bg-0 px-2.5 py-1.5">
+							<span class="size-2 shrink-0 rounded-full {r.reachable ? 'bg-ok' : 'bg-danger'}"></span>
+							<span class="min-w-0 flex-1 truncate font-mono">{r.url}</span>
+							<span class="text-faint">{r.reachable ? `${r.files ? 'files' : 'no files'} · keeps ${r.ttlDays} days${r.sfu ? ' · large calls' : ''}` : 'no answer'}</span>
+						</div>
+					{/each}
+				</div>
+				{#each preview.warnings as w (w.text)}
+					<div class="mb-2 rounded-lg border px-3 py-2 text-xs {WARN[w.level]}">{w.text}</div>
+				{/each}
+				<p class="mt-2 text-xs text-faint">
+					{preview.alreadyMember ? 'You are already in this community.' : 'The name and numbers are what the inviter’s app wrote into the link. You join with a fresh persona that can’t be linked to your other communities.'}
+				</p>
+			</div>
+		{:else}
+			<textarea class="input h-24 resize-none font-mono text-xs" bind:value={link} placeholder="umbra://join/…" autofocus></textarea>
+			<p class="mt-2 text-xs text-faint">Next you see what the link leads to, before anything is sent.</p>
+		{/if}
 		{#snippet footer()}
-			<button class="btn btn-ghost" onclick={close}>Cancel</button>
-			<button class="btn btn-primary" disabled={!link.trim().startsWith('umbra://join/') || busy} onclick={join}>Join</button>
+			{#if preview}
+				<button class="btn btn-ghost" onclick={() => (preview = null)}>Back</button>
+				<button class="btn btn-primary" disabled={busy || preview.alreadyMember} onclick={join} data-testid="join-confirm">Join</button>
+			{:else}
+				<button class="btn btn-ghost" onclick={close}>Cancel</button>
+				<button class="btn btn-primary" disabled={!link.trim().startsWith('umbra://join/') || busy} onclick={look}>Continue</button>
+			{/if}
 		{/snippet}
 	</Modal>
 {:else if m === 'invite'}

@@ -187,6 +187,26 @@ async fn upgrade_community(s: State<'_, AppState>, conv: String) -> R<()> {
 }
 
 #[tauri::command]
+async fn storage(s: State<'_, AppState>) -> R<umbra_core::StorageDto> {
+    core(&s).await?.storage().await.map_err(e)
+}
+
+#[tauri::command]
+async fn clear_file_cache(s: State<'_, AppState>) -> R<u64> {
+    core(&s).await?.clear_file_cache().await.map_err(e)
+}
+
+#[tauri::command]
+async fn footprint(s: State<'_, AppState>, conv: String) -> R<umbra_core::FootprintDto> {
+    core(&s).await?.footprint(&conv).await.map_err(e)
+}
+
+#[tauri::command]
+async fn preview_invite(s: State<'_, AppState>, link: String) -> R<umbra_core::InvitePreviewDto> {
+    core(&s).await?.preview_invite(&link).await.map_err(e)
+}
+
+#[tauri::command]
 async fn request_history(s: State<'_, AppState>, conv: String, channel: String) -> R<bool> {
     core(&s).await?.request_history(&conv, &channel).await.map_err(e)
 }
@@ -441,6 +461,10 @@ pub fn run() {
             create_invite,
             upgrade_community,
             request_history,
+            storage,
+            clear_file_cache,
+            footprint,
+            preview_invite,
             revoke_invite,
             join,
             cancel_join,

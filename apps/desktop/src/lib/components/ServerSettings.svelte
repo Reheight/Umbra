@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { app, type ServerTab } from '#lib/state.svelte.ts';
-	import { P, PERM_GROUPS, OWNER_RANK, RETENTION, DEFAULT_POLICY, hasPerm, hasBit, togglePerm, type Policy, type Role } from '#lib/types.ts';
-	import { copy, fmtDay, fmtFull, fmtRelative, hexColor, inkColor, shortFp } from '#lib/util.ts';
+	import { P, PERM_GROUPS, OWNER_RANK, RETENTION, DEFAULT_POLICY, hasPerm, hasBit, togglePerm, type Footprint, type Policy, type Role } from '#lib/types.ts';
+	import { copy, fmtBytes, fmtDay, fmtFull, fmtRelative, hexColor, inkColor, shortFp } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import Toggle from './Toggle.svelte';
@@ -80,6 +80,17 @@
 	let pol = $state<Policy>(clonePolicy(app.community?.policy));
 	const polDirty = $derived(!!c && JSON.stringify(pol) !== JSON.stringify(c.policy));
 	const ownRetention = $derived(c ? Object.keys(c.policy.channelRetention).length : 0);
+	let foot = $state<Footprint | null>(null);
+	$effect(() => {
+		if (tab !== 'storage' || !c) return;
+		// Measured again after a change to the policy or the format.
+		void [c.proto, c.policy.retentionDays, c.policy.attachments];
+		app.call<Footprint>('footprint', { conv: c.id }).then(
+			(f) => (foot = f),
+			() => (foot = null)
+		);
+	});
+	const WARN = { info: 'border-line text-muted', warn: 'border-warn/40 text-warn', danger: 'border-danger/50 text-danger' };
 	async function savePolicy() {
 		if (!c) return;
 		// Per-channel retention is set from each channel's own settings.
@@ -582,6 +593,20 @@
 							{/each}
 						{:else if tab === 'storage'}
 							{@const edit = can(P.MANAGE_COMMUNITY)}
+							{#if foot}
+								<div class="mb-3 grid grid-cols-4 gap-3 text-sm" data-testid="footprint">
+									<div class="rounded-lg bg-bg-0 p-3"><div class="text-xs text-faint">Size</div><div class="font-medium capitalize">{foot.tier}</div><div class="text-xs text-faint">{foot.members} members · {foot.devices} devices</div></div>
+									<div class="rounded-lg bg-bg-0 p-3"><div class="text-xs text-faint">On every device</div><div class="font-medium">{fmtBytes(foot.joinBytes)}</div><div class="text-xs text-faint">group and {foot.ledgerOps} signed changes</div></div>
+									<div class="rounded-lg bg-bg-0 p-3"><div class="text-xs text-faint">Messages here</div><div class="font-medium">{fmtBytes(foot.messageBytes)}</div><div class="text-xs text-faint">{foot.messages.toLocaleString()} kept · files {fmtBytes(foot.fileBytes)}</div></div>
+									<div class="rounded-lg bg-bg-0 p-3"><div class="text-xs text-faint">{foot.retentionDays ? 'Levels off at' : 'Grows per year'}</div><div class="font-medium">{fmtBytes(foot.yearBytes)}</div><div class="text-xs text-faint">at last month's pace</div></div>
+								</div>
+								{#each foot.warnings as w (w.text)}
+									<div class="mb-2 flex gap-2 rounded-lg border px-3 py-2 text-xs {WARN[w.level]}" data-testid="footprint-warning">
+										<Icon name="shield" size={14} class="mt-0.5 shrink-0" /><span>{w.text}</span>
+									</div>
+								{/each}
+								<div class="mb-5"></div>
+							{/if}
 							{#if c.proto < 4}
 								<div class="rounded-xl border border-line p-4" data-testid="upgrade-card">
 									<h3 class="font-semibold">This community uses the older format</h3>

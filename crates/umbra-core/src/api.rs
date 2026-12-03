@@ -393,6 +393,108 @@ pub struct CommunityDto {
     pub policy: PolicyDto,
 }
 
+/// Disk use of this profile.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDto {
+    /// Size of the database file.
+    pub total_bytes: u64,
+    /// Freed inside the file and not yet given back to the disk.
+    pub free_bytes: u64,
+    /// Encrypted-group state, all conversations together.
+    pub mls_bytes: u64,
+    /// Cached attachments.
+    pub file_bytes: u64,
+    pub file_cache_mb: u32,
+    /// Largest first.
+    pub convs: Vec<ConvStorageDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvStorageDto {
+    pub conv: String,
+    pub name: String,
+    pub is_dm: bool,
+    /// Data of a conversation this profile is no longer in.
+    pub gone: bool,
+    pub messages: u64,
+    pub message_bytes: u64,
+    pub ledger_ops: u64,
+    pub ledger_bytes: u64,
+    pub file_bytes: u64,
+    pub other_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// What a relay says it does.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayCapsDto {
+    pub url: String,
+    pub reachable: bool,
+    pub files: bool,
+    pub sfu: bool,
+    pub turn: bool,
+    pub ttl_days: u32,
+    pub max_blob_kb: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarningDto {
+    /// "info", "warn" or "danger".
+    pub level: &'static str,
+    pub text: String,
+}
+
+/// What a community costs: on every member's device (the group and the
+/// ledger) and on this one (messages and files).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FootprintDto {
+    pub members: u32,
+    pub devices: u32,
+    /// "small", "medium", "large" or "very large".
+    pub tier: String,
+    pub upgraded: bool,
+    /// Estimate of the encrypted group's member tree.
+    pub tree_bytes: u64,
+    pub ledger_ops: u64,
+    pub ledger_bytes: u64,
+    /// What someone joining downloads before reading anything.
+    pub join_bytes: u64,
+    pub messages: u64,
+    pub message_bytes: u64,
+    pub file_bytes: u64,
+    pub month_messages: u64,
+    pub month_bytes: u64,
+    /// Message growth over a year at the last month's pace, or the level
+    /// it settles at under the retention time.
+    pub year_bytes: u64,
+    pub retention_days: u32,
+    pub relays: Vec<RelayCapsDto>,
+    pub warnings: Vec<WarningDto>,
+}
+
+/// What an invite link leads to. Everything but the relay checks is the
+/// inviter's word.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitePreviewDto {
+    pub community: String,
+    pub name: String,
+    pub already_member: bool,
+    pub members: Option<u32>,
+    pub retention_days: Option<u32>,
+    pub attachments: Option<bool>,
+    pub upgraded: Option<bool>,
+    /// Least a new member downloads; 0 = not stated.
+    pub sync_bytes: u64,
+    pub relays: Vec<RelayCapsDto>,
+    pub warnings: Vec<WarningDto>,
+}
+
 /// What a community keeps and which features it uses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

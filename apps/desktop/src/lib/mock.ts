@@ -305,7 +305,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, fileCacheMb: 2048 }
 	};
 	const muted = new Set<string>();
 
@@ -949,6 +949,61 @@ export function mockBackend(): Backend {
 		},
 		cancel_join: () => undefined,
 		request_history: () => false,
+		storage: () => ({
+			totalBytes: 96_468_992,
+			freeBytes: 2_097_152,
+			mlsBytes: 1_310_720,
+			fileBytes: 61_865_984,
+			fileCacheMb: 2048,
+			convs: [...convs.values()].map((c, i) => {
+				const messages = [...c.msgs.values()].reduce((n, m) => n + m.length, 0);
+				const fileBytes = i === 0 ? 58_720_256 : 3_145_728;
+				return { conv: c.id, name: c.name, isDm: !!c.dm, gone: false, messages, messageBytes: messages * 640, ledgerOps: c.ops, ledgerBytes: c.ops * 5400, fileBytes, otherBytes: 20_480, totalBytes: messages * 640 + c.ops * 5400 + fileBytes + 20_480 };
+			})
+		}),
+		clear_file_cache: () => 61_865_984,
+		footprint: (a) => {
+			const c = get(a.conv);
+			const messages = [...c.msgs.values()].reduce((n, m) => n + m.length, 0);
+			const devices = c.members.length + 3;
+			const warnings: { level: string; text: string }[] = [];
+			if ((c.proto ?? 0) < 4) warnings.push({ level: 'warn', text: 'In the older format the record of changes only grows, on every member\u2019s device. Upgrading lets devices drop the old part.' });
+			if ((c.policy ?? DEFAULT_POLICY).attachments) warnings.push({ level: 'warn', text: 'Some of this community\u2019s relays do not carry attachments. Files only travel through the others.' });
+			return {
+				members: c.members.length,
+				devices,
+				tier: 'small',
+				upgraded: (c.proto ?? 0) >= 4,
+				treeBytes: devices * 5500,
+				ledgerOps: c.ops,
+				ledgerBytes: c.ops * 5400,
+				joinBytes: devices * 5500 + c.ops * 5400,
+				messages,
+				messageBytes: messages * 640,
+				fileBytes: 58_720_256,
+				monthMessages: messages,
+				monthBytes: messages * 640,
+				yearBytes: messages * 640 * 12,
+				retentionDays: (c.policy ?? DEFAULT_POLICY).retentionDays,
+				relays: c.relays.map((url, i) => ({ url, reachable: true, files: i === 0, sfu: false, turn: i === 0, ttlDays: 14, maxBlobKb: 2048 })),
+				warnings
+			};
+		},
+		preview_invite: (a) => {
+			if (!String(a.link).trim().startsWith('umbra://join/')) throw 'invalid: not an umbra invite';
+			return {
+				community: randomHex(32),
+				name: 'Night Owls',
+				alreadyMember: false,
+				members: 412,
+				retentionDays: 90,
+				attachments: true,
+				upgraded: true,
+				syncBytes: 412 * 5500 + 200_000,
+				relays: [{ url: 'https://relay.example.org', reachable: true, files: true, sfu: true, turn: true, ttlDays: 14, maxBlobKb: 2048 }],
+				warnings: [{ level: 'warn', text: 'A large community: joining downloads at least 2.4 MB and this device keeps that much for the encrypted group, before any messages.' }]
+			};
+		},
 		upgrade_community: (a) => {
 			const c = get(a.conv);
 			if (c.owner !== me) throw 'not allowed: only the owner can upgrade the community';

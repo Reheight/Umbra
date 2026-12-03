@@ -62,6 +62,8 @@ export interface Prefs {
 	nodePort: number;
 	/** Use other communities' emojis in DMs (their pictures go to the DM). */
 	shareEmojisInDms: boolean;
+	/** Most disk space cached attachments may take, in MiB. */
+	fileCacheMb: number;
 }
 
 export type NotifyLevel = 'all' | 'mentions' | 'none';
@@ -256,6 +258,79 @@ export interface Community {
 	/** 0 until the owner upgrades the community, then 4 or later. */
 	proto: number;
 	policy: Policy;
+}
+
+/** Disk use of this profile. */
+export interface Storage {
+	totalBytes: number;
+	freeBytes: number;
+	mlsBytes: number;
+	fileBytes: number;
+	fileCacheMb: number;
+	/** Largest first. */
+	convs: {
+		conv: string;
+		name: string;
+		isDm: boolean;
+		gone: boolean;
+		messages: number;
+		messageBytes: number;
+		ledgerOps: number;
+		ledgerBytes: number;
+		fileBytes: number;
+		otherBytes: number;
+		totalBytes: number;
+	}[];
+}
+
+export interface RelayCaps {
+	url: string;
+	reachable: boolean;
+	files: boolean;
+	sfu: boolean;
+	turn: boolean;
+	ttlDays: number;
+	maxBlobKb: number;
+}
+
+export interface Warning {
+	level: 'info' | 'warn' | 'danger';
+	text: string;
+}
+
+/** What a community costs on every member's device and on this one. */
+export interface Footprint {
+	members: number;
+	devices: number;
+	tier: string;
+	upgraded: boolean;
+	treeBytes: number;
+	ledgerOps: number;
+	ledgerBytes: number;
+	joinBytes: number;
+	messages: number;
+	messageBytes: number;
+	fileBytes: number;
+	monthMessages: number;
+	monthBytes: number;
+	yearBytes: number;
+	retentionDays: number;
+	relays: RelayCaps[];
+	warnings: Warning[];
+}
+
+/** What an invite link leads to. All but the relay checks is the inviter's word. */
+export interface InvitePreview {
+	community: string;
+	name: string;
+	alreadyMember: boolean;
+	members: number | null;
+	retentionDays: number | null;
+	attachments: boolean | null;
+	upgraded: boolean | null;
+	syncBytes: number;
+	relays: RelayCaps[];
+	warnings: Warning[];
 }
 
 /** What a community keeps and which features it uses. */

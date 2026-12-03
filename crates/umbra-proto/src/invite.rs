@@ -23,7 +23,38 @@ pub struct Invite {
     pub name_hint: String,
 }
 
+/// What the inviter says about the community, after the invite itself in
+/// the link. Nothing checks it, and clients that do not know it skip it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteHint {
+    pub members: u32,
+    /// Days messages are kept; 0 = for good.
+    pub retention_days: u32,
+    pub attachments: bool,
+    pub upgraded: bool,
+}
+
 impl Invite {
+    /// The link with a hint about the community's size after the invite.
+    pub fn encode_with_hint(&self, hint: Option<&InviteHint>) -> String {
+        let mut b = postcard::to_stdvec(self).expect("serializable");
+        if let Some(h) = hint {
+            b.extend(postcard::to_stdvec(h).expect("serializable"));
+        }
+        format!("umbra://join/{}", B64.encode(b))
+    }
+
+    pub fn decode_with_hint(s: &str) -> Result<(Self, Option<InviteHint>), ProtoError> {
+        let s = s.trim();
+        let payload = s
+            .strip_prefix("umbra://join/")
+            .or_else(|| s.rsplit_once("/join/").map(|(_, p)| p))
+            .ok_or_else(|| ProtoError::Decode("not an umbra invite".into()))?;
+        let b = B64.decode(payload).map_err(|e| ProtoError::Decode(e.to_string()))?;
+        let (invite, rest) = postcard::take_from_bytes::<Self>(&b)?;
+        Ok((invite, postcard::from_bytes(rest).ok()))
+    }
+
     pub fn routing(&self) -> RoutingSecret {
         RoutingSecret::derive(&self.secret, "invite")
     }
@@ -79,6 +110,13 @@ mod tests {
         assert!(s.starts_with("umbra://join/"));
         let d = Invite::decode(&s).unwrap();
         assert_eq!(d.name_hint, "Cafe");
+        // A hint rides along; readers that do not know it still get the invite.
+        assert_eq!(Invite::decode_with_hint(&s).unwrap().1, None);
+        let hint = InviteHint { members: 1200, retention_days: 30, attachments: false, upgraded: true };
+        let s = i.encode_with_hint(Some(&hint));
+        assert_eq!(Invite::decode(&s).unwrap().name_hint, "Cafe");
+        let (d, h) = Invite::decode_with_hint(&s).unwrap();
+        assert_eq!((d.invite_id, h), ([3; 16], Some(hint)));
         assert!(Invite::decode("https://example.com").is_err());
     }
 }

@@ -45,6 +45,7 @@ mod devices;
 mod emoji;
 mod friends;
 mod backfill;
+mod footprint;
 mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -2641,7 +2642,7 @@ impl Core {
             relays: c.relays(),
             name_hint: c.ledger.state().map(|s| s.name.clone()).unwrap_or_default(),
         }
-        .encode()
+        .encode_with_hint(Self::invite_hint(c).as_ref())
     }
 
     /// Found a new community. Returns its ID.

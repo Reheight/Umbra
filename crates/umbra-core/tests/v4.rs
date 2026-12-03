@@ -281,3 +281,43 @@ async fn earlier_messages_come_from_other_members_and_are_checked() {
     eventually("dave has it", || async { !dave.community(&conv).await.unwrap().policy.backfill }).await;
     assert!(!dave.request_history(&conv, &general).await.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sizes_are_reported_and_an_invite_can_be_looked_at_first() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob, conv, general, _) = upgraded(&dir, &relay).await;
+    says(&alice, &bob, &conv, &general, "hello").await;
+
+    let fp = alice.footprint(&conv).await.unwrap();
+    assert_eq!((fp.members, fp.devices, fp.upgraded, fp.tier.as_str()), (2, 2, true, "small"));
+    assert!(fp.messages >= 1 && fp.message_bytes > 0 && fp.join_bytes > 0);
+    assert!(fp.relays.len() == 1 && fp.relays[0].reachable && fp.relays[0].files);
+    assert!(fp.warnings.is_empty(), "{:?}", fp.warnings);
+
+    let disk = bob.storage().await.unwrap();
+    let mine = disk.convs.iter().find(|c| c.conv == conv).unwrap();
+    assert!(disk.total_bytes > 0 && mine.messages >= 1 && mine.name == "Night Owls" && !mine.gone);
+
+    // Someone holding a link sees what it leads to before asking to join.
+    let link = alice.create_invite(&conv, 5, 24).await.unwrap();
+    let carol = client(&dir, "carol", &relay).await;
+    let p = carol.preview_invite(&link).await.unwrap();
+    assert_eq!((p.name.as_str(), p.already_member, p.members, p.upgraded, p.retention_days), ("Night Owls", false, Some(2), Some(true), Some(0)));
+    assert!(p.relays[0].reachable && p.sync_bytes > 0);
+    assert!(carol.conversations().await.0.is_empty(), "looking is not joining");
+    assert!(alice.preview_invite(&link).await.unwrap().already_member);
+    assert!(carol.preview_invite("umbra://join/nonsense").await.is_err());
+
+    // A relay that refuses attachments while the community has them on.
+    let lean = {
+        let relay = Relay::new(RelayConfig { pow_bits: 6, files: false, ..Default::default() }).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(relay)).await.unwrap() });
+        format!("http://{addr}")
+    };
+    alice.act(&conv, ActionInput::SetRelays { relays: vec![lean] }).await.unwrap();
+    let fp = alice.footprint(&conv).await.unwrap();
+    assert!(fp.warnings.iter().any(|w| w.level == "danger" && w.text.contains("none of this community's relays carries them")), "{:?}", fp.warnings);
+}

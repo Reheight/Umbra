@@ -869,6 +869,18 @@ impl Store {
         Ok(out)
     }
 
+    /// How many messages of a conversation are dated after `after_ts`, and
+    /// their stored size.
+    pub fn bytes_since(&self, conv: &[u8; 32], after_ts: u64) -> Result<(u64, u64)> {
+        let c = self.conn.lock();
+        let (n, b): (i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(v)), 0) FROM messages WHERE conv=?1 AND ts > ?2",
+            params![conv.to_vec(), after_ts.min(i64::MAX as u64) as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((n as u64, b as u64))
+    }
+
     /// The newest `limit` messages of a channel dated after `after_ts` and
     /// before `before_ts`, newest first.
     pub fn messages_between(
