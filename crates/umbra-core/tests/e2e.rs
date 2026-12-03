@@ -22,7 +22,7 @@ async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
         ..Default::default()
     };
     let (core, mnemonic) =
-        Core::create(&dir.path().join(name), "test-pass", name, settings, PassphraseParams::TEST).await.unwrap();
+        Core::create_with(&dir.path().join(name), "test-pass", name, settings, umbra_core::Prefs::direct(), PassphraseParams::TEST).await.unwrap();
     assert_eq!(mnemonic.split_whitespace().count(), 24);
     core
 }

@@ -32,7 +32,7 @@ async fn spawn_relay(media: bool) -> (String, umbra_relay::Shared) {
 
 async fn client(dir: &tempfile::TempDir, name: &str, relay: &str) -> Core {
     let settings = Settings { relays: vec![relay.to_owned()], anonymity: Anonymity::Standard, ..Default::default() };
-    Core::create(&dir.path().join(name), "test-pass", name, settings, P).await.unwrap().0
+    Core::create_with(&dir.path().join(name), "test-pass", name, settings, umbra_core::Prefs::direct(), P).await.unwrap().0
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -191,7 +191,7 @@ async fn high_anonymity_without_a_proxy_stays_offline() {
     let (url, _relay) = spawn_relay(false).await;
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings { relays: vec![url.clone()], anonymity: Anonymity::High, ..Default::default() };
-    let alice = Core::create(&dir.path().join("alice"), "test-pass", "alice", settings.clone(), P).await.unwrap().0;
+    let alice = Core::create_with(&dir.path().join("alice"), "test-pass", "alice", settings.clone(), umbra_core::Prefs::direct(), P).await.unwrap().0;
     let conv = alice.create_community("Quiet").await.unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(alice.status().await.relays.iter().all(|(_, up)| !up), "no relay connection without the proxy");

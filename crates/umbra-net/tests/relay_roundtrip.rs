@@ -62,3 +62,28 @@ async fn relay_rejects_missing_pow() {
     let resp = reqwest::Client::new().post(format!("{r}/v1/mbox/{}", hex::encode([1u8; 32]))).body("x").send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 428);
 }
+
+#[tokio::test]
+async fn the_node_directory_lists_renews_and_drops_nodes() {
+    use umbra_proto::relay_api::NodeEntry;
+    let url = spawn_relay(4).await;
+    let c = umbra_net::relay::RelayClient::new(&url, umbra_net::relay::http_client(None).unwrap(), None);
+    assert!(c.info().await.unwrap().nodes);
+    assert!(c.nodes().await.unwrap().is_empty());
+    let node = |addr: &str| NodeEntry { addr: addr.into(), onion: vec![7; 1216], exits: vec![[1; 32]] };
+    c.announce_node(node("tcp://203.0.113.9:7711"), false, 4).await.unwrap();
+    c.announce_node(node("tcp://203.0.113.9:7711"), false, 4).await.unwrap();
+    c.announce_node(node("tcp://198.51.100.2:7711"), false, 4).await.unwrap();
+    let mut listed = c.nodes().await.unwrap();
+    listed.sort_by(|a, b| a.addr.cmp(&b.addr));
+    assert_eq!(listed, vec![node("tcp://198.51.100.2:7711"), node("tcp://203.0.113.9:7711")], "one listing per address");
+    c.announce_node(node("tcp://203.0.113.9:7711"), true, 4).await.unwrap();
+    assert_eq!(c.nodes().await.unwrap(), vec![node("tcp://198.51.100.2:7711")]);
+
+    // Refused: no work, a name instead of an address, a key of the wrong size.
+    assert!(c.announce_node(node("tcp://203.0.113.9:1"), false, 0).await.is_err());
+    assert!(c.announce_node(node("tcp://node.example:7711"), false, 4).await.is_err());
+    assert!(c.announce_node(node("203.0.113.9:7711"), false, 4).await.is_err());
+    assert!(c.announce_node(NodeEntry { onion: vec![7; 32], ..node("tcp://203.0.113.9:1") }, false, 4).await.is_err());
+    assert_eq!(c.host_port().unwrap().0, "127.0.0.1");
+}

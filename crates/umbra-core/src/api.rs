@@ -100,6 +100,24 @@ pub struct Prefs {
     pub notify: BTreeMap<String, String>,
     /// Muted until this time (ms), per community or channel.
     pub mute_until: BTreeMap<String, u64>,
+    /// How many other members' devices every connection to a relay passes
+    /// through, 0 to 10. With 0 this device connects to relays directly and
+    /// they see its address.
+    pub hops: u8,
+    /// The same for calls.
+    pub call_hops: u8,
+    /// Carry other members' connections on this device.
+    pub relay_for_others: bool,
+    /// The port this device's node listens on.
+    pub node_port: u16,
+}
+
+impl Prefs {
+    /// Defaults, but connecting to relays directly and not relaying for
+    /// others: no part of the hop network runs.
+    pub fn direct() -> Self {
+        Self { hops: 0, relay_for_others: false, ..Default::default() }
+    }
 }
 
 impl Default for Prefs {
@@ -114,6 +132,10 @@ impl Default for Prefs {
             blocked: Vec::new(),
             notify: BTreeMap::new(),
             mute_until: BTreeMap::new(),
+            hops: 3,
+            call_hops: 2,
+            relay_for_others: true,
+            node_port: 7711,
         }
     }
 }
@@ -753,6 +775,29 @@ pub struct StatusDto {
     pub relays: Vec<(String, bool)>,
     pub peers: usize,
     pub anonymity: Anonymity,
+    /// How relay traffic leaves this device: "direct", "proxy", "hops", or
+    /// "blocked" when nothing may connect.
+    pub path: &'static str,
+    pub hops: Option<HopStatusDto>,
+}
+
+/// The hop network as this device sees it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HopStatusDto {
+    /// Hops per circuit in use (0 when only relaying for others).
+    pub hops: usize,
+    /// Other members' nodes known right now: the crowd to hide in.
+    pub nodes: usize,
+    pub circuits: usize,
+    /// This device is carrying connections for others.
+    pub relaying: bool,
+    /// The address this device's node is listed at, once a relay lists it.
+    pub listed_as: Option<String>,
+    /// Connections carried for others since the app started.
+    pub carried: u64,
+    /// Why no circuit could be built, if none could.
+    pub problem: Option<String>,
 }
 
 /// Events pushed to the UI.
@@ -775,6 +820,9 @@ pub enum CoreEvent {
     Peers { count: usize },
     DmRequest(DmRequestDto),
     Notice { level: &'static str, text: String },
+    /// The protected path to the relays was lost. Every connection that used
+    /// it is gone and calls must end now; nothing reconnects another way.
+    NetworkCut { reason: String },
     /// The list of linked devices changed.
     DevicesChanged,
     /// Display name or relays changed on another of our devices.

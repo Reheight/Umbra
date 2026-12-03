@@ -18,7 +18,7 @@ use tauri::{
 use tokio::sync::RwLock;
 use umbra_core::{
     ActionInput, CallKeyDto, CallSignalDto, CommunityDto, ConvSummary, Core, CoreEvent, DmRequestDto,
-    MessageDto, PendingJoinDto, ProfileDto, Settings, StatusDto,
+    MessageDto, PendingJoinDto, Prefs, ProfileDto, Settings, StatusDto,
 };
 use umbra_crypto::kdf::PassphraseParams;
 use zeroize::Zeroizing;
@@ -47,13 +47,21 @@ async fn profile_exists(s: State<'_, AppState>) -> R<bool> {
 }
 
 #[tauri::command]
-async fn create_profile(s: State<'_, AppState>, passphrase: String, display_name: String, settings: Settings) -> R<String> {
+async fn create_profile(
+    s: State<'_, AppState>,
+    passphrase: String,
+    display_name: String,
+    settings: Settings,
+    prefs: Option<Prefs>,
+) -> R<String> {
     let passphrase = Zeroizing::new(passphrase);
     if passphrase.chars().count() < 8 {
         return Err("passphrase must be at least 8 characters".into());
     }
     let (c, mnemonic) =
-        Core::create(&s.data_dir, &passphrase, &display_name, settings, PassphraseParams::INTERACTIVE).await.map_err(e)?;
+        Core::create_with(&s.data_dir, &passphrase, &display_name, settings, prefs.unwrap_or_default(), PassphraseParams::INTERACTIVE)
+            .await
+            .map_err(e)?;
     *s.core.write().await = Some(c);
     Ok(mnemonic)
 }
@@ -65,12 +73,13 @@ async fn restore_profile(
     mnemonic: String,
     display_name: String,
     settings: Settings,
+    prefs: Option<Prefs>,
 ) -> R<()> {
     let (passphrase, mnemonic) = (Zeroizing::new(passphrase), Zeroizing::new(mnemonic));
     if passphrase.chars().count() < 8 {
         return Err("passphrase must be at least 8 characters".into());
     }
-    let c = Core::restore(&s.data_dir, &passphrase, &mnemonic, &display_name, settings, PassphraseParams::INTERACTIVE)
+    let c = Core::restore(&s.data_dir, &passphrase, &mnemonic, &display_name, settings, prefs.unwrap_or_default(), PassphraseParams::INTERACTIVE)
         .await
         .map_err(e)?;
     *s.core.write().await = Some(c);

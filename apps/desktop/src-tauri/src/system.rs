@@ -106,7 +106,7 @@ pub async fn set_busy(s: State<'_, AppState>, busy: bool) -> R<()> {
 
 #[tauri::command]
 pub async fn update_prefs(s: State<'_, AppState>, prefs: Prefs) -> R<()> {
-    core(&s).await?.update_prefs(prefs).map_err(e)
+    core(&s).await?.update_prefs(prefs).await.map_err(e)
 }
 
 #[tauri::command]

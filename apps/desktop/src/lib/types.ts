@@ -54,6 +54,12 @@ export interface Prefs {
 	notify: Record<string, NotifyLevel>;
 	/** Muted until (ms), per community or channel. */
 	muteUntil: Record<string, number>;
+	/** Members' devices each relay connection passes through, 0 to 10. 0 = direct. */
+	hops: number;
+	callHops: number;
+	/** Carry other members' connections on this device. */
+	relayForOthers: boolean;
+	nodePort: number;
 }
 
 export type NotifyLevel = 'all' | 'mentions' | 'none';
@@ -297,6 +303,7 @@ export type CoreEvent =
 	| { type: 'peers'; count: number }
 	| ({ type: 'dmRequest' } & DmRequest)
 	| { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
+	| { type: 'networkCut'; reason: string }
 	| { type: 'devicesChanged' }
 	| { type: 'profileChanged' }
 	| { type: 'linkRequest'; name: string; digits: string }
@@ -308,6 +315,20 @@ export interface Status {
 	relays: [string, boolean][];
 	peers: number;
 	anonymity: Anonymity;
+	/** How relay traffic leaves this device. */
+	path: 'direct' | 'proxy' | 'hops' | 'blocked';
+	hops: HopStatus | null;
+}
+
+export interface HopStatus {
+	hops: number;
+	/** Other members relaying right now. */
+	nodes: number;
+	circuits: number;
+	relaying: boolean;
+	listedAs: string | null;
+	carried: number;
+	problem: string | null;
 }
 
 export interface CallServers {

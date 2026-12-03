@@ -18,7 +18,11 @@ use umbra_crypto::{
 use umbra_ledger::{
     ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, Perms, SignedOp,
 };
-use umbra_net::{NetConfig, NetEvent, NetHub, Source, hub::CursorFn};
+use umbra_net::{
+    NetConfig, NetEvent, NetHub, Source,
+    hop::{HopConfig, HopNet},
+    hub::CursorFn,
+};
 use umbra_proto::{
     AppBody, AppMessage, Attachment, CallKind, CallSignal, DirectBody, DmInvitePayload, Envelope, Invite, JoinAccept, JoinRequest, MailboxId,
     RoutingSecret, Wire, now_ms, period_of, relay_api::FetchRequest,
@@ -145,6 +149,8 @@ struct Inner {
     home: Persona,
     st: Mutex<St>,
     net: PMutex<Option<NetHub>>,
+    /// The hop network, with the settings it was started for.
+    hop: PMutex<Option<(HopKey, HopNet)>>,
     prefs: PMutex<Prefs>,
     muted: PMutex<HashSet<ConvId>>,
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
@@ -197,7 +203,20 @@ impl Core {
         settings: Settings,
         params: PassphraseParams,
     ) -> Result<(Self, String)> {
-        Self::create_from(data_dir, passphrase, display_name, settings, params, RootSecret::generate()).await
+        Self::create_with(data_dir, passphrase, display_name, settings, Prefs::default(), params).await
+    }
+
+    /// [`Core::create`] with this device's preferences set from the start,
+    /// so the first connection already follows them.
+    pub async fn create_with(
+        data_dir: &Path,
+        passphrase: &str,
+        display_name: &str,
+        settings: Settings,
+        prefs: Prefs,
+        params: PassphraseParams,
+    ) -> Result<(Self, String)> {
+        Self::create_from(data_dir, passphrase, display_name, settings, prefs, params, RootSecret::generate()).await
     }
 
     /// Restore a profile from its recovery phrase (group memberships are not
@@ -208,10 +227,11 @@ impl Core {
         mnemonic: &str,
         display_name: &str,
         settings: Settings,
+        prefs: Prefs,
         params: PassphraseParams,
     ) -> Result<Self> {
         let root = RootSecret::from_mnemonic(mnemonic)?;
-        Ok(Self::create_from(data_dir, passphrase, display_name, settings, params, root).await?.0)
+        Ok(Self::create_from(data_dir, passphrase, display_name, settings, prefs, params, root).await?.0)
     }
 
     async fn create_from(
@@ -219,6 +239,7 @@ impl Core {
         passphrase: &str,
         display_name: &str,
         settings: Settings,
+        prefs: Prefs,
         params: PassphraseParams,
         root: RootSecret,
     ) -> Result<(Self, String)> {
@@ -229,6 +250,7 @@ impl Core {
         let store = Store::open(&db_path(data_dir), passphrase, params)?;
         store.put_raw("root", root.as_bytes())?;
         store.put("profile", &Profile { display_name: clean_name(display_name), settings })?;
+        store.put_raw("prefs", &serde_json::to_vec(&clean_prefs(prefs)).map_err(|e| CoreError::BadInput(e.to_string()))?)?;
         let mnemonic = root.mnemonic().to_string();
         drop(store);
         Ok((Self::unlock(data_dir, passphrase, params).await?, mnemonic))
@@ -346,6 +368,7 @@ impl Core {
                     period: period_of(now_ms()),
                 }),
                 net: PMutex::new(None),
+                hop: PMutex::new(None),
                 prefs: PMutex::new(prefs),
                 muted: PMutex::new(muted),
                 blocklists: PMutex::new(blocklists),
@@ -383,8 +406,45 @@ impl Core {
         if let Some(old) = self.inner.net.lock().take() {
             old.shutdown();
         }
-        let socks5 = settings.socks5.clone().filter(|s| !s.trim().is_empty());
-        let blocked = net_blocked(&settings);
+        let mut socks5 = settings.socks5.clone().filter(|s| !s.trim().is_empty());
+        let mut blocked = net_blocked(&settings);
+        // The hop network. A proxy the user set takes its place: traffic
+        // goes through one or the other. With a proxy (or High anonymity)
+        // this device runs no node either, since listing a node tells the
+        // relays where it is.
+        let prefs = self.prefs();
+        let want = (blocked.is_none() && socks5.is_none() && settings.anonymity != Anonymity::High && (prefs.hops > 0 || prefs.relay_for_others))
+            .then_some(HopKey { hops: prefs.hops, relay_for_others: prefs.relay_for_others, port: prefs.node_port });
+        let stale = self.inner.hop.lock().take_if(|(key, _)| Some(&*key) != want.as_ref());
+        if let Some((key, old)) = stale {
+            old.shutdown();
+            if key.relay_for_others {
+                // Let the old node's port go before a new node asks for it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        if let Some(key) = want {
+            let running = self.inner.hop.lock().as_ref().map(|(_, h)| h.clone());
+            let started = match running {
+                Some(h) => Ok(h),
+                None => HopNet::start(HopConfig {
+                    hops: key.hops as usize,
+                    relay_for_others: key.relay_for_others,
+                    listen: std::net::SocketAddr::from(([0, 0, 0, 0], key.port)),
+                    ..Default::default()
+                })
+                .inspect(|h| {
+                    self.watch_hops(h);
+                    *self.inner.hop.lock() = Some((key.clone(), h.clone()));
+                }),
+            };
+            match started {
+                Ok(h) if key.hops > 0 => socks5 = Some(h.proxy_url()),
+                Ok(_) => {}
+                Err(e) if key.hops > 0 => blocked = Some(format!("the hop network could not start ({e})")),
+                Err(e) => tracing::warn!(error = %e, "not relaying for others"),
+            }
+        }
         if let Some(why) = &blocked {
             self.emit(CoreEvent::Notice { level: "error", text: format!("Umbra is offline: {why}") });
         }
@@ -401,6 +461,28 @@ impl Core {
         let mut st = self.inner.st.lock().await;
         self.refresh_subscriptions(&mut st);
         Ok(())
+    }
+
+    /// Tell the app the moment a circuit in use is lost, so calls end with it.
+    fn watch_hops(&self, hop: &HopNet) {
+        let (weak, mut lost) = (Arc::downgrade(&self.inner), hop.lost());
+        tokio::spawn(async move {
+            while lost.changed().await.is_ok() {
+                let Some(inner) = weak.upgrade() else { break };
+                Core { inner }.emit(CoreEvent::NetworkCut { reason: "a member carrying your connection went away".into() });
+            }
+        });
+    }
+
+    /// The hop network, when this device's relay traffic goes through it.
+    pub(crate) fn hops_in_use(&self) -> Option<HopNet> {
+        self.inner.hop.lock().as_ref().filter(|(k, _)| k.hops > 0).map(|(_, h)| h.clone())
+    }
+
+    /// The proxy relay traffic goes through right now: the user's, or the
+    /// hop network's.
+    fn proxy(&self) -> Option<String> {
+        self.net().and_then(|n| n.config().socks5.clone())
     }
 
     fn spawn_net_loop(&self, mut rx: mpsc::Receiver<NetEvent>) {
@@ -482,7 +564,7 @@ impl Core {
         if net_blocked(&st.profile.settings).is_some() {
             return;
         }
-        let socks5 = st.profile.settings.socks5.clone().filter(|s| !s.trim().is_empty());
+        let socks5 = self.proxy();
         let mut bl = self.inner.blocklists.lock();
         for (id, conv) in &st.convs {
             let lists: Vec<String> = match conv.ledger.state() {
@@ -637,6 +719,11 @@ impl Core {
         st.routes = routes;
         if let Some(net) = self.net() {
             let rl: Vec<String> = relays.into_iter().filter(|r| !r.trim().is_empty()).collect();
+            // First: the hop network has to know a relay before it will
+            // carry a connection to it.
+            if let Some((_, hop)) = self.inner.hop.lock().as_ref() {
+                hop.set_relays(&rl);
+            }
             net.set_relays(&rl);
             net.set_mailboxes(st.routes.keys().copied().collect());
         }
@@ -1651,11 +1738,22 @@ impl Core {
         self.inner.prefs.lock().clone()
     }
 
-    pub fn update_prefs(&self, mut p: Prefs) -> Result<()> {
-        p.auto_lock_minutes = p.auto_lock_minutes.min(24 * 60);
+    pub async fn update_prefs(&self, p: Prefs) -> Result<()> {
+        let p = clean_prefs(p);
         let bytes = serde_json::to_vec(&p).map_err(|e| CoreError::BadInput(e.to_string()))?;
         self.inner.store.put_raw("prefs", &bytes)?;
-        *self.inner.prefs.lock() = p;
+        let net = |p: &Prefs| (p.hops, p.relay_for_others, p.node_port);
+        let rewire = {
+            let mut cur = self.inner.prefs.lock();
+            let changed = net(&cur) != net(&p);
+            *cur = p;
+            changed
+        };
+        if rewire {
+            // Everything open used the old path: it all goes, and comes
+            // back on the new one.
+            self.restart_net().await?;
+        }
         Ok(())
     }
 
@@ -1814,7 +1912,24 @@ impl Core {
             }
             None => (vec![], 0),
         };
-        StatusDto { relays, peers, anonymity }
+        let hop = self.inner.hop.lock().as_ref().map(|(_, h)| h.status());
+        let net = self.net();
+        let path = match &net {
+            Some(n) if n.blocked().is_some() => "blocked",
+            _ if hop.as_ref().is_some_and(|h| h.hops > 0) => "hops",
+            Some(n) if n.config().socks5.is_some() => "proxy",
+            _ => "direct",
+        };
+        let hops = hop.map(|h| HopStatusDto {
+            hops: h.hops,
+            nodes: h.nodes,
+            circuits: h.circuits,
+            relaying: h.relaying,
+            listed_as: h.listed_as,
+            carried: h.carried.circuits,
+            problem: h.problem,
+        });
+        StatusDto { relays, peers, anonymity, path, hops }
     }
 
     pub async fn conversations(&self) -> (Vec<ConvSummary>, Vec<PendingJoinDto>, Vec<DmRequestDto>) {
@@ -2578,7 +2693,28 @@ impl Core {
         if let Some(n) = self.inner.net.lock().take() {
             n.shutdown();
         }
+        if let Some((_, h)) = self.inner.hop.lock().take() {
+            h.shutdown();
+        }
     }
+}
+
+/// What the hop network was started with: a change means a new one.
+#[derive(Clone, PartialEq, Eq)]
+struct HopKey {
+    hops: u8,
+    relay_for_others: bool,
+    port: u16,
+}
+
+fn clean_prefs(mut p: Prefs) -> Prefs {
+    p.auto_lock_minutes = p.auto_lock_minutes.min(24 * 60);
+    p.hops = p.hops.min(umbra_net::hop::MAX_HOPS as u8);
+    p.call_hops = p.call_hops.min(umbra_net::hop::MAX_HOPS as u8);
+    if p.node_port == 0 {
+        p.node_port = Prefs::default().node_port;
+    }
+    p
 }
 
 /// Why these settings allow no connections at all, if they do not: a proxy

@@ -4,6 +4,7 @@
 	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import Logo from './Logo.svelte';
+	import HopChoice from './HopChoice.svelte';
 
 	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'link' | 'mnemonic' | 'unlock';
 	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
@@ -14,6 +15,9 @@
 	let anonymity = $state<Anonymity>('standard');
 	let socks = $state('socks5h://127.0.0.1:9050');
 	let relays = $state('http://127.0.0.1:7700');
+	let hops = $state(3);
+	let relayForOthers = $state(true);
+	const hopPrefs = () => ({ hops, relayForOthers });
 	let mnemonic = $state('');
 	let saved = $state(false);
 	let backupPass = $state('');
@@ -63,7 +67,7 @@
 		e.preventDefault();
 		if (!canCreate) return;
 		run(async () => {
-			mnemonic = await app.createProfile(pass, name.trim(), settings());
+			mnemonic = await app.createProfile(pass, name.trim(), settings(), hopPrefs());
 			pass = pass2 = '';
 			step = 'mnemonic';
 		});
@@ -71,7 +75,7 @@
 
 	function restore(e: SubmitEvent) {
 		e.preventDefault();
-		run(() => app.restoreProfile(pass, phrase.trim().toLowerCase().replace(/\s+/g, ' '), name.trim() || 'anon', settings()));
+		run(() => app.restoreProfile(pass, phrase.trim().toLowerCase().replace(/\s+/g, ' '), name.trim() || 'anon', settings(), hopPrefs()));
 	}
 
 	const canImport = $derived(backupFile !== null && backupPass.length > 0 && pass.length >= 8 && pass === pass2);
@@ -88,7 +92,7 @@
 		linkDigits = '';
 		run(async () => {
 			try {
-				await app.linkDevice({ passphrase: pass, code: linkCode.trim(), name: deviceName.trim(), socks5: linkProxy.trim() || null }, (d) => (linkDigits = d));
+				await app.linkDevice({ passphrase: pass, code: linkCode.trim(), name: deviceName.trim(), socks5: linkProxy.trim() || null, prefs: hopPrefs() }, (d) => (linkDigits = d));
 				linkCode = pass = pass2 = '';
 			} finally {
 				linkDigits = '';
@@ -233,7 +237,7 @@
 				<fieldset>
 					<legend class="label">Network anonymity</legend>
 					<div class="grid grid-cols-2 gap-2">
-						{#each [['standard', 'Standard', 'Through relays. Members never see your IP; relays do.'], ['high', 'High', 'Also through Tor. Offline unless the proxy works.']] as [v, t, d] (v)}
+						{#each [['standard', 'Standard', 'Through relays, by way of other members. Nobody sees both you and your relay.'], ['high', 'High', 'Through Tor instead. Offline unless the proxy works.']] as [v, t, d] (v)}
 							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
 								<input type="radio" class="sr-only" bind:group={anonymity} value={v} />
 								<div class="font-semibold">{t}</div>
@@ -247,6 +251,8 @@
 						<label class="label" for="socks">Tor SOCKS5 proxy</label>
 						<input id="socks" class="input font-mono text-sm" bind:value={socks} />
 					</div>
+				{:else}
+					<HopChoice bind:hops bind:relayForOthers />
 				{/if}
 				<details class="text-sm">
 					<summary class="cursor-pointer text-muted hover:text-text">Advanced: relays</summary>
@@ -297,8 +303,11 @@
 					<div>
 						<label class="label" for="lproxy">SOCKS5 proxy (optional)</label>
 						<input id="lproxy" class="input font-mono text-sm" bind:value={linkProxy} placeholder="127.0.0.1:9050" />
-						<p class="mt-1 text-xs text-faint">Set this to link through Tor. Without it, the relay sees this device’s IP address while linking.</p>
+						<p class="mt-1 text-xs text-faint">Set this to link through Tor instead of hops.</p>
 					</div>
+					{#if !linkProxy.trim()}
+						<HopChoice bind:hops bind:relayForOthers />
+					{/if}
 					{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
 					<div class="flex gap-2">
 						<button type="button" class="btn btn-ghost" onclick={() => (step = 'welcome')}>Back</button>

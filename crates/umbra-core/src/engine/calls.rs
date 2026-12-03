@@ -217,6 +217,12 @@ impl Core {
     pub async fn call_servers(&self, conv: &str) -> Result<CallServersDto> {
         let (_, relays) = self.conv_relays(conv).await?;
         let Some(net) = self.net() else { return Ok(CallServersDto::default()) };
+        // Call media does not travel through hops yet. Offering the relay's
+        // media address here would have the app send to it directly, and
+        // show it this device's address: offer nothing instead.
+        if self.hops_in_use().is_some() {
+            return Ok(CallServersDto::default());
+        }
         let asks = relays.iter().take(MAX_RELAYS).map(|r| {
             let net = net.clone();
             async move { (r.clone(), tokio::time::timeout(Duration::from_secs(20), net.media_offer(r)).await) }
