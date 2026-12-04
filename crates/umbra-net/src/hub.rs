@@ -14,6 +14,8 @@ use umbra_proto::{
     relay_api::{FetchRequest, WsClientMsg, WsServerMsg},
 };
 
+use umbra_proto::pow::PowParams;
+
 use crate::relay::{RelayClient, RelayError, http_client, ws_recv, ws_send};
 
 #[derive(Clone, Debug, Default)]
@@ -53,8 +55,11 @@ pub type CursorFn = Arc<dyn Fn(&str, &MailboxId) -> u64 + Send + Sync>;
 struct RelayHandle {
     client: RelayClient,
     task: JoinHandle<()>,
-    pow_bits: Arc<Mutex<Option<u32>>>,
+    pow: PowCache,
 }
+
+/// A relay's proof-of-work parameters, once fetched.
+type PowCache = Arc<Mutex<Option<PowParams>>>;
 
 struct Inner {
     cfg: NetConfig,
@@ -170,10 +175,10 @@ impl NetHub {
         self.inner.mailboxes.send_replace(Arc::new(set));
     }
 
-    fn client(&self, url: &str) -> (RelayClient, Arc<Mutex<Option<u32>>>) {
+    fn client(&self, url: &str) -> (RelayClient, PowCache) {
         let url = url.trim_end_matches('/');
         if let Some(h) = self.inner.relays.lock().get(url) {
-            return (h.client.clone(), h.pow_bits.clone());
+            return (h.client.clone(), h.pow.clone());
         }
         (self.make_client(url), Arc::new(Mutex::new(None)))
     }
@@ -218,18 +223,36 @@ impl NetHub {
 
     fn spawn_relay(&self, relays: &mut HashMap<String, RelayHandle>, url: String) {
         let client = self.make_client(&url);
-        let pow_bits = Arc::new(Mutex::new(None));
-        let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow_bits.clone()));
-        relays.insert(url, RelayHandle { client, task, pow_bits });
+        let pow = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow.clone()));
+        relays.insert(url, RelayHandle { client, task, pow });
     }
 
-    async fn pow_bits(client: &RelayClient, cache: &Mutex<Option<u32>>) -> Result<u32, RelayError> {
-        if let Some(b) = *cache.lock() {
-            return Ok(b);
+    async fn pow_params(client: &RelayClient, cache: &Mutex<Option<PowParams>>) -> Result<PowParams, RelayError> {
+        if let Some(p) = *cache.lock() {
+            return Ok(p);
         }
-        let b = client.info().await?.pow_bits;
-        *cache.lock() = Some(b);
-        Ok(b)
+        let p = client.pow_params().await?;
+        *cache.lock() = Some(p);
+        Ok(p)
+    }
+
+    /// Run a proof-of-work request with the relay's cached parameters. If
+    /// the relay refuses the work (it restarted with a new id, or its clock
+    /// moved), fetch them again and try once more.
+    async fn with_pow<T, F, Fut>(client: &RelayClient, cache: &Mutex<Option<PowParams>>, f: F) -> Result<T, RelayError>
+    where
+        F: Fn(PowParams) -> Fut,
+        Fut: Future<Output = Result<T, RelayError>>,
+    {
+        let p = Self::pow_params(client, cache).await?;
+        match f(p).await {
+            Err(RelayError::Status(428)) => {
+                *cache.lock() = None;
+                f(Self::pow_params(client, cache).await?).await
+            }
+            r => r,
+        }
     }
 
     /// What a relay says about itself: limits, retention, what it carries.
@@ -237,7 +260,7 @@ impl NetHub {
         self.check_open()?;
         let (client, cache) = self.client(relay);
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits);
+        *cache.lock() = PowParams::from_info(&info).ok();
         Ok(info)
     }
 
@@ -248,8 +271,13 @@ impl NetHub {
         let (client, cache) = self.client(relay);
         let host = client.media_host().ok_or_else(|| RelayError::Url("not reachable for media".into()))?;
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits);
-        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits).await?) } else { None };
+        let creds = if info.turn {
+            let pow = PowParams::from_info(&info).map_err(RelayError::Pow)?;
+            *cache.lock() = Some(pow);
+            Some(client.turn_credentials(&pow).await?)
+        } else {
+            None
+        };
         Ok((host, creds, info.sfu))
     }
 
@@ -257,16 +285,22 @@ impl NetHub {
     pub async fn sfu_join(&self, relay: &str, room: &[u8; 32], sid: &str, offer: &str) -> Result<String, RelayError> {
         self.check_open()?;
         let (client, cache) = self.client(relay);
-        let bits = Self::pow_bits(&client, &cache).await?;
-        client.sfu_join(room, sid, offer, bits).await
+        Self::with_pow(&client, &cache, |p| {
+            let client = client.clone();
+            async move { client.sfu_join(room, sid, offer, &p).await }
+        })
+        .await
     }
 
     /// Write to one relay. Returns the relay-assigned sequence number.
     pub async fn post(&self, relay: &str, mailbox: MailboxId, blob: Vec<u8>) -> Result<u64, RelayError> {
         self.check_open()?;
         let (client, cache) = self.client(relay);
-        let bits = Self::pow_bits(&client, &cache).await?;
-        client.post(mailbox, blob, bits).await
+        Self::with_pow(&client, &cache, |p| {
+            let (client, blob) = (client.clone(), blob.clone());
+            async move { client.post(mailbox, blob, &p).await }
+        })
+        .await
     }
 
     /// Fan a blob out to all `relays` concurrently (and gossip, if `gossip`).
@@ -392,13 +426,15 @@ async fn set_status(inner: &Inner, url: &str, connected: bool, error: Option<Str
 
 /// Maintain one relay connection: subscribe, catch up, stream; reconnect with
 /// jittered exponential backoff.
-async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow_bits: Arc<Mutex<Option<u32>>>) {
+async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
     let mut backoff = Duration::from_millis(500);
     let mut mb_rx = inner.mailboxes.subscribe();
     loop {
         let result: Result<(), RelayError> = async {
-            if pow_bits.lock().is_none() {
-                *pow_bits.lock() = Some(client.info().await?.pow_bits);
+            if pow.lock().is_none() {
+                // A relay on another proof-of-work version can still be read
+                // from; writing to it fails with the reason when tried.
+                *pow.lock() = PowParams::from_info(&client.info().await?).ok();
             }
             let mut ws = client.connect_ws().await?;
             let mut subscribed: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();

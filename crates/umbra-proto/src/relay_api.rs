@@ -4,6 +4,7 @@
 //! |--------|-------------------------|----------------------------------------------|
 //! | GET    | `/v1/info`              | JSON [`RelayInfo`]                           |
 //! | POST   | `/v1/mbox/{hex}`        | raw blob, header `x-umbra-pow` → [`PostResponse`] |
+//! | POST   | `/v1/nodes`             | [`NodeAnnounce`], header `x-umbra-pow`       |
 //! | POST   | `/v1/fetch`             | [`FetchRequest`] → [`FetchResponse`]         |
 //! | GET    | `/v1/ws`                | WebSocket: [`WsClientMsg`] / [`WsServerMsg`] |
 //! | POST   | `/v1/turn`              | [`media_stamp`] body, header `x-umbra-pow` → JSON [`TurnCreds`] |
@@ -14,13 +15,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::MailboxId;
 
+/// Carries a [`crate::pow::Stamp`] as `<minute>:<nonce>`.
 pub const POW_HEADER: &str = "x-umbra-pow";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelayInfo {
     pub name: String,
     pub version: String,
+    /// Base proof-of-work difficulty; a body needs
+    /// [`crate::pow::required_bits`]`(pow_bits, len)`.
     pub pow_bits: u32,
+    /// Proof-of-work version ([`crate::pow::VERSION`]). Missing (0) on
+    /// relays from before stamps were bound to a relay and a time.
+    #[serde(default)]
+    pub pow_version: u32,
+    /// This relay's id (hex, 32 bytes): stamps made for it are refused
+    /// everywhere else.
+    #[serde(default)]
+    pub pow_id: String,
+    /// The relay's clock (Unix seconds), so a client whose clock is off
+    /// still makes stamps in the relay's window.
+    #[serde(default)]
+    pub time: u64,
     pub max_blob: usize,
     pub ttl_secs: u64,
     /// Operator's content policy / contact, shown to communities choosing relays.

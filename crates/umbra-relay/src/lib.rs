@@ -151,7 +151,17 @@ pub struct Relay {
     /// for as long as such a request is fresh: one solved stamp buys one
     /// set of credentials.
     turn_stamps: Mutex<HashMap<[u8; 16], u64>>,
+    /// This relay's id, which every proof of work it takes is bound to.
+    /// Kept in the database, so it survives restarts.
+    pow_id: [u8; 32],
+    /// Proof-of-work stamps already taken, with their minute, for as long
+    /// as they are within the window: a stamp is good once.
+    pow_seen: Mutex<HashMap<[u8; 32], u64>>,
 }
+
+/// Most proof-of-work stamps remembered at once. Each cost a solve, and
+/// leaves after at most twice the window. Past this, writes wait for room.
+const MAX_POW_STAMPS: usize = 250_000;
 
 /// Most TURN credential stamps remembered at once (each is fresh for
 /// `MEDIA_STAMP_WINDOW_SECS`). Past this, requests wait for room.
@@ -201,8 +211,12 @@ impl Relay {
                 ts INTEGER NOT NULL, blob BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS blobs_mb ON blobs (mailbox, seq);
              CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);
-             CREATE TABLE IF NOT EXISTS taken_down (env_id BLOB PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS taken_down (env_id BLOB PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL);",
         )?;
+        conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('pow_id', ?1)", params![umbra_crypto::random_bytes::<32>().to_vec()])?;
+        let pow_id: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k = 'pow_id'", [], |r| r.get(0))?;
+        let pow_id: [u8; 32] = pow_id.try_into().map_err(|_| anyhow::anyhow!("bad pow_id in the relay database"))?;
         let (tx, _) = broadcast::channel(4096);
         let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(blob)), 0) FROM blobs", [], |r| r.get(0))?;
         let (stop, _) = watch::channel(false);
@@ -217,11 +231,19 @@ impl Relay {
             stop,
             nodes: Mutex::new(HashMap::new()),
             turn_stamps: Mutex::new(HashMap::new()),
+            pow_id,
+            pow_seen: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn config(&self) -> &RelayConfig {
         &self.cfg
+    }
+
+    /// The id proof of work for this relay is bound to (`pow_id` in
+    /// `/v1/info`).
+    pub fn pow_id(&self) -> [u8; 32] {
+        self.pow_id
     }
 
     /// End live connections and stop the TURN server. The forwarder thread
@@ -463,6 +485,9 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
         name: r.cfg.name.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         pow_bits: r.cfg.pow_bits,
+        pow_version: pow::VERSION,
+        pow_id: hex::encode(r.pow_id),
+        time: Relay::now() as u64,
         max_blob: r.cfg.blob_cap(),
         ttl_secs: r.cfg.ttl_secs,
         policy_url: r.cfg.policy_url.clone(),
@@ -490,18 +515,8 @@ async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: Hea
     if body.len() > r.cfg.blob_cap() {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
-    let nonce = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-    let pow_ok = match nonce {
-        Some(n) => {
-            let body = body.clone();
-            let bits = r.cfg.pow_bits;
-            tokio::task::spawn_blocking(move || pow::verify(&mailbox, &body, n, bits)).await.unwrap_or(false)
-        }
-        None => false,
-    };
-    if !pow_ok {
-        r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
-        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    if let Err(refused) = check_pow(&r, &headers, mailbox, &body).await {
+        return refused;
     }
     let rr = r.clone();
     match tokio::task::spawn_blocking(move || rr.store(mailbox, body.to_vec())).await {
@@ -514,15 +529,39 @@ async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: Hea
     }
 }
 
-/// Proof of work for a media endpoint, over the request body.
-async fn media_pow(r: &Shared, headers: &HeaderMap, body: &Bytes) -> bool {
-    let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else { return false };
-    let (body, bits) = (body.clone(), r.cfg.pow_bits);
-    let ok = tokio::task::spawn_blocking(move || pow::verify(&MEDIA_POW_TAG, &body, nonce, bits)).await.unwrap_or(false);
-    if !ok {
+/// Check the proof of work on a write: a stamp for this tag, this relay and
+/// this body, at the bits the body's size needs, within the time window, and
+/// not seen before. The error is the answer to send.
+async fn check_pow(r: &Shared, headers: &HeaderMap, tag: [u8; 32], body: &Bytes) -> Result<(), Response> {
+    let refuse = |why: &'static str| {
         r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
+        Err((StatusCode::PRECONDITION_REQUIRED, why).into_response())
+    };
+    let Some(stamp) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(pow::Stamp::parse) else {
+        return refuse("proof of work required (version 2: <minute>:<nonce>, see /v1/info)");
+    };
+    let now = pow::minute_now(0);
+    if !stamp.fresh(now) {
+        return refuse("proof of work made for another time; check the clock against /v1/info");
     }
-    ok
+    let (body, bits, relay) = (body.clone(), pow::required_bits(r.cfg.pow_bits, body.len()), r.pow_id);
+    let checked = tokio::task::spawn_blocking(move || {
+        let bh = pow::body_hash(&body);
+        (pow::leading_zero_bits(&pow::work(&tag, &relay, stamp.minute, &bh, stamp.nonce)) >= bits).then_some(bh)
+    });
+    let Some(bh) = checked.await.ok().flatten() else { return refuse("proof of work required") };
+    let mut seen = r.pow_seen.lock();
+    if seen.len() >= MAX_POW_STAMPS / 2 {
+        seen.retain(|_, m| m.abs_diff(now) <= pow::WINDOW_MINUTES);
+    }
+    if seen.len() >= MAX_POW_STAMPS {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    if seen.insert(stamp.replay_key(&tag, &bh), stamp.minute).is_some() {
+        r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::CONFLICT, "proof of work already used").into_response());
+    }
+    Ok(())
 }
 
 /// Whether `caller` may list (or unlist) a node at `ip`.
@@ -619,13 +658,8 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     if let Err(why) = may_list(caller, ip) {
         return (StatusCode::FORBIDDEN, why).into_response();
     }
-    let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
-        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
-    };
-    let (b2, bits) = (body.clone(), r.cfg.pow_bits);
-    if !tokio::task::spawn_blocking(move || pow::verify(&NODES_POW_TAG, &b2, nonce, bits)).await.unwrap_or(false) {
-        r.metrics.rejected_pow.fetch_add(1, Ordering::Relaxed);
-        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    if let Err(refused) = check_pow(&r, &headers, NODES_POW_TAG, &body).await {
+        return refused;
     }
     // A node nobody can reach (behind a router that does not forward the
     // port) would break every circuit that picks it: check before listing,
@@ -678,8 +712,8 @@ async fn turn_creds(State(r): State<Shared>, headers: HeaderMap, body: Bytes) ->
     if !fresh(ts) {
         return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
     }
-    if !media_pow(&r, &headers, &body).await {
-        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    if let Err(refused) = check_pow(&r, &headers, MEDIA_POW_TAG, &body).await {
+        return refused;
     }
     // The same solved stamp, sent again within its window, is refused.
     {
@@ -716,8 +750,8 @@ async fn sfu_join(State(r): State<Shared>, Path(room): Path<String>, headers: He
     if !fresh(req.ts) || req.sid.is_empty() || req.sid.len() > 64 || !req.sid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if !media_pow(&r, &headers, &body).await {
-        return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    if let Err(refused) = check_pow(&r, &headers, MEDIA_POW_TAG, &body).await {
+        return refused;
     }
     match sfu.join(room, req.sid, &req.offer) {
         Ok(answer) => {

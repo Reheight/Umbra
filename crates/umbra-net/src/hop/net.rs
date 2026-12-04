@@ -28,6 +28,7 @@ use tokio::{
     sync::watch,
     task::JoinHandle,
 };
+use umbra_proto::pow::PowParams;
 
 use super::{
     Circuit, Dialer, ExitPolicy, HopError, MAX_HOPS, MIN_HOPS, Node, NodeConfig, NodeDescriptor, TcpDialer,
@@ -401,8 +402,8 @@ impl HopNet {
             tokio::spawn(async move {
                 for r in relays {
                     let c = RelayClient::new(&r, http.clone(), None);
-                    if let Ok(info) = c.info().await {
-                        let _ = c.announce_node(node.descriptor(&addr).into(), true, info.pow_bits).await;
+                    if let Ok(pow) = c.pow_params().await {
+                        let _ = c.announce_node(node.descriptor(&addr).into(), true, &pow).await;
                     }
                 }
             });
@@ -639,7 +640,7 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
                     }
                 };
                 tried = Some(addr.clone());
-                client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits).await?;
+                client.announce_node(node.descriptor(&addr).into(), false, &PowParams::from_info(&info).map_err(RelayError::Pow)?).await?;
                 Ok(addr)
             }
             .await;

@@ -24,7 +24,8 @@ struct Args {
     /// Public name shown to clients.
     #[arg(long, env = "UMBRA_RELAY_NAME", default_value = "umbra-relay")]
     name: String,
-    /// Proof-of-work difficulty in leading zero bits per write.
+    /// Base proof-of-work difficulty in leading zero bits per write. A body
+    /// over 4 KiB needs one more bit each time its size doubles (at most 24).
     #[arg(long, env = "UMBRA_RELAY_POW_BITS", default_value_t = 14)]
     pow_bits: u32,
     /// Blob retention in days.

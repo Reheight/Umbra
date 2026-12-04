@@ -1016,8 +1016,8 @@ impl Core {
         let env = code.offer().seal(0, &Wire::Pair(postcard::to_stdvec(&offer).expect("serializable")));
         let mut posted = 0;
         for c in &clients {
-            if let Ok(info) = c.info().await
-                && c.post(env.mailbox, env.blob.clone(), info.pow_bits.min(28)).await.is_ok()
+            if let Ok(pow) = c.pow_params().await
+                && c.post(env.mailbox, env.blob.clone(), &pow).await.is_ok()
             {
                 posted += 1;
             }
