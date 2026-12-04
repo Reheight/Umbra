@@ -230,3 +230,48 @@ fn free_text_relays_and_blocklists_are_capped_by_the_ledger() {
         assert_eq!(c.act(None, a), None, "rejected: {n}");
     }
 }
+
+// ================================================================ C-DM-03, B-04, B-12
+
+#[test]
+fn a_dm_keeps_its_two_people_and_the_ops_dm_flows_use() {
+    let mut c = C::make(1, true);
+    let peer = C::id(Some(0));
+    // What the DM flows author still works: profile, invites, closing and
+    // coming back, from either side.
+    assert_eq!(c.op(Some(0), OpKind::SetProfile { display_name: "bob".into() }), None);
+    assert_eq!(c.op(Some(0), OpKind::CreateInvite { id: [50; 16], secret: [1; 32], max_uses: 1, expires_ts: T0 + DAY }), None);
+    assert_eq!(c.op(Some(0), OpKind::RevokeInvite { id: [50; 16] }), None);
+    assert_eq!(c.op(Some(0), OpKind::Leave), None);
+    assert!(!c.st().members.contains_key(&peer));
+    assert_eq!(
+        c.op(None, OpKind::Join { member: C::key(Some(0)).verifying_key().clone(), display_name: "bob".into(), invite: INV }),
+        None,
+        "the peer who closed the DM could not come back"
+    );
+    assert_eq!(c.op(None, OpKind::Leave), None, "the opener closes it");
+    assert_eq!(
+        c.op(Some(0), OpKind::CreateInvite { id: [51; 16], secret: [1; 32], max_uses: 1, expires_ts: T0 + DAY }),
+        None
+    );
+    assert_eq!(
+        c.op(Some(0), OpKind::Join { member: C::key(None).verifying_key().clone(), display_name: "owner".into(), invite: [51; 16] }),
+        None,
+        "the opener who closed the DM could not come back"
+    );
+    assert_eq!(c.st().members.len(), 2);
+    // Nobody else, even with both seats momentarily empty.
+    assert_eq!(c.op(Some(0), OpKind::Leave), None);
+    let stranger = C::key(Some(3)).verifying_key().clone();
+    assert!(c.op(None, OpKind::Join { member: stranger, display_name: "x".into(), invite: INV }).is_some());
+    // No actions at all, from either side.
+    let g = c.general();
+    for (who, a) in [
+        (None, Action::DeleteChannel { id: g }),
+        (None, Action::SetRelays { relays: vec!["https://relay.example".into()] }),
+        (None, Action::SetIcon { icon: vec![] }),
+        (None, Action::Pin { channel: g, message: [1; 16] }),
+    ] {
+        assert!(c.act(who, a).is_some());
+    }
+}

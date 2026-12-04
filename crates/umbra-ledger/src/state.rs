@@ -552,6 +552,13 @@ impl State {
     }
 
     fn may_act_directly(&self, author: &MemberId, action: &Action) -> Result<(), Reject> {
+        // A DM has no moderators and nothing to configure: whoever opened it
+        // is its owner only so the ledger has one, not so they can police
+        // or reshape the other side's conversation. The app never authors
+        // an action in a DM.
+        if self.is_dm {
+            return Err(Reject::Invalid("a direct message has no settings or moderation"));
+        }
         match action {
             Action::SetGovernance { .. } => return Err(Reject::VotingRemoved),
             Action::TransferOwnership { .. } => {
@@ -564,18 +571,6 @@ impl State {
                 } else {
                     Err(Reject::MissingPerm(Perms::CHANGE_NICKNAME))
                 };
-            }
-            // A DM has no moderators: whoever opened it is its owner only so
-            // the ledger has one, not so they can police the other side.
-            Action::DeleteMessage { .. }
-            | Action::RestoreMessage { .. }
-            | Action::Kick { .. }
-            | Action::Ban { .. }
-            | Action::Unban { .. }
-            | Action::Timeout { .. }
-                if self.is_dm =>
-            {
-                return Err(Reject::Invalid("no moderation in a direct message"));
             }
             _ => {}
         }
@@ -712,6 +707,11 @@ impl State {
                 }
                 if self.members.contains_key(&mid) {
                     return Err(Reject::Duplicate);
+                }
+                // A DM is for two people, ever: either may come back after
+                // closing it, nobody else may come in.
+                if self.is_dm && !self.departed.contains(&mid) && self.members.len() + self.departed.len() >= 2 {
+                    return Err(Reject::Invalid("a direct message has two people"));
                 }
                 let inv = self.invites.get_mut(invite).ok_or(Reject::BadInvite)?;
                 if inv.uses >= inv.max_uses || ts > inv.expires_ts {
