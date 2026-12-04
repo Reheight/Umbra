@@ -263,6 +263,21 @@ impl Policy {
 
 /// Largest community icon, in bytes.
 pub const MAX_ICON: usize = 64 * 1024;
+/// Longest timeout, in milliseconds after the op that sets it (28 days).
+pub const MAX_TIMEOUT_MS: u64 = 28 * 86_400_000;
+
+/// Whether `icon` is a PNG, JPEG, GIF or WebP image within the size limit.
+/// Empty removes the icon and is always fine.
+pub fn valid_icon(icon: &[u8]) -> Result<(), &'static str> {
+    if icon.len() > MAX_ICON {
+        return Err("the icon is larger than 64 KB");
+    }
+    let png = icon.starts_with(b"\x89PNG");
+    let jpeg = icon.starts_with(&[0xff, 0xd8]);
+    let gif = icon.starts_with(b"GIF8");
+    let webp = icon.len() > 12 && &icon[..4] == b"RIFF" && &icon[8..12] == b"WEBP";
+    if icon.is_empty() || png || jpeg || gif || webp { Ok(()) } else { Err("the icon must be a PNG, JPEG, GIF or WebP image") }
+}
 /// Largest still custom emoji, in bytes.
 pub const MAX_EMOJI_STATIC: usize = 64 * 1024;
 /// Largest animated custom emoji, in bytes.

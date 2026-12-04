@@ -5,7 +5,7 @@ use thiserror::Error;
 use umbra_crypto::sig::HybridVerifyingKey;
 
 use crate::{
-    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MAX_ICON, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, Perms,
+    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, Perms,
     RoleId, Scope, SignedOp, Target,
 };
 
@@ -1107,6 +1107,10 @@ impl State {
                 self.banned.remove(member).ok_or(Reject::NotFound)?;
             }
             Action::Timeout { member, until_ts, .. } => {
+                // Judged against the op's own time, so every member agrees.
+                if *until_ts > ts.saturating_add(crate::MAX_TIMEOUT_MS) {
+                    return Err(Reject::Invalid("a timeout lasts at most 28 days"));
+                }
                 self.members.get_mut(member).ok_or(Reject::NotFound)?.timeout_until = *until_ts;
             }
             Action::DeleteMessage { channel, message, .. } => {
@@ -1157,9 +1161,7 @@ impl State {
                 if !icon.is_empty() && !self.policy.icon {
                     return Err(Reject::Invalid("the community icon is switched off"));
                 }
-                if icon.len() > MAX_ICON {
-                    return Err(Reject::Invalid("the icon is larger than 64 KB"));
-                }
+                crate::valid_icon(icon).map_err(Reject::Invalid)?;
                 self.icon = icon.clone();
             }
             Action::AddEmoji { name, image, animated } => {

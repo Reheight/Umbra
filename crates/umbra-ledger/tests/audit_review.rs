@@ -156,3 +156,25 @@ fn b03_moderator_still_manages_channels_they_can_see() {
     assert_eq!(c.act(Some(0), Action::MoveChannel { id: g, category: None, position: 0, sync: false }), None);
     assert_eq!(c.act(Some(0), Action::DeleteChannel { id: g }), None);
 }
+
+// ================================================================ C-LEDGER-15 (timeout cap, icon format)
+
+#[test]
+fn timeout_cap_and_icon_format_are_enforced_by_the_ledger() {
+    let mut c = C::new(1);
+    let m = C::id(Some(0));
+    // Exactly 28 days from the op's own time is fine; a millisecond more is not.
+    let ts = c.t + 1;
+    assert_eq!(c.act(None, Action::Timeout { member: m, until_ts: ts + MAX_TIMEOUT_MS, reason: String::new() }), None);
+    let ts = c.t + 1;
+    assert!(c.act(None, Action::Timeout { member: m, until_ts: ts + MAX_TIMEOUT_MS + 1, reason: String::new() }).is_some());
+    assert!(c.act(None, Action::Timeout { member: m, until_ts: u64::MAX, reason: String::new() }).is_some());
+    assert_eq!(c.act(None, Action::Timeout { member: m, until_ts: 0, reason: String::new() }), None, "lifting a timeout");
+    // Raster images only.
+    for bad in [&b"<svg onload=alert(1)></svg>"[..], b"<html></html>", b"plain text"] {
+        assert!(c.act(None, Action::SetIcon { icon: bad.to_vec() }).is_some(), "accepted {bad:?}");
+    }
+    for good in [&b"\x89PNG\r\n\x1a\nxx"[..], &[0xff, 0xd8, 0xff, 0xe0], b"GIF89a..", b"RIFF\0\0\0\0WEBPVP8 ", b""] {
+        assert_eq!(c.act(None, Action::SetIcon { icon: good.to_vec() }), None, "rejected {good:?}");
+    }
+}
