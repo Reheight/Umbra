@@ -146,7 +146,14 @@
 								</button>
 							{/each}
 						</div>
-						<p class="mt-5 text-xs text-faint">Press <span class="kbd">Ctrl</span> <span class="kbd">K</span> any time to jump around.</p>
+						<button class="mt-3 flex w-full items-center gap-3 rounded-xl border border-line p-4 text-left transition hover:border-accent hover:bg-accent/5" onclick={() => (app.modal = 'settings')} data-testid="empty-settings">
+								<Icon name="settings" size={20} class="shrink-0 text-accent" />
+								<span class="min-w-0">
+									<span class="block font-semibold">Settings</span>
+									<span class="block text-xs text-muted">Your contact card to share, devices, backups, relays and security.</span>
+								</span>
+							</button>
+							<p class="mt-5 text-xs text-faint">Press <span class="kbd">Ctrl</span> <span class="kbd">K</span> any time to jump around, <span class="kbd">Ctrl</span> <span class="kbd">,</span> for Settings.</p>
 					</div>
 				</div>
 			{:else}
