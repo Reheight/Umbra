@@ -330,7 +330,9 @@ impl Relay {
     pub fn fetch(&self, req: &FetchRequest) -> anyhow::Result<FetchResponse> {
         let limit = req.limit.clamp(1, 2000) as usize;
         let db = self.db.lock();
-        let mut st = db.prepare_cached("SELECT seq, blob FROM blobs WHERE mailbox=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
+        // Blobs past their time are gone, whether or not gc has run yet.
+        let cutoff = Self::now() - self.cfg.ttl_secs as i64;
+        let mut st = db.prepare_cached("SELECT seq, blob FROM blobs WHERE mailbox=?1 AND seq>?2 AND ts>=?4 ORDER BY seq LIMIT ?3")?;
         let mut blobs = Vec::new();
         let mut bytes = 0usize;
         let mut more = false;
@@ -340,7 +342,7 @@ impl Relay {
                 more = true;
                 break;
             }
-            let rows = st.query_map(params![mb.to_vec(), *after as i64, remaining as i64 + 1], |r| {
+            let rows = st.query_map(params![mb.to_vec(), *after as i64, remaining as i64 + 1, cutoff], |r| {
                 Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
             })?;
             let mut n = 0;
