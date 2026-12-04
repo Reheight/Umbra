@@ -1874,7 +1874,11 @@ impl Core {
                             }
                             None
                         }
-                        CallKind::Sealed(sealed) if sig.to == Some(me) => session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)),
+                        // What a modified client sends is cleaned here too:
+                        // its own addresses are not for the UI either.
+                        CallKind::Sealed(sealed) if sig.to == Some(me) => {
+                            session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)).and_then(calls::sanitize)
+                        }
                         // Only someone allowed to move members, in both channels.
                         CallKind::Move { to } => {
                             let may = |c: &ChannelId| state.channel_perms(&sender, c).contains(Perms::MOVE_MEMBERS);
