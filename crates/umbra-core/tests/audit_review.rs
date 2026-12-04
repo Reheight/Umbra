@@ -347,6 +347,42 @@ async fn b06_ledger_sync_does_not_make_everyone_resend_the_ledger() {
     assert!(answers < ASKS, "{ASKS} empty LedgerSync messages from one member drew {answers} posts from the others");
 }
 
+// ================================================================= B-07
+
+/// A member plants a routing secret for next period before being kicked.
+/// After the kick, everyone must use the remover's new secret, not theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b07_planted_future_routing_secret_dropped_after_removal() {
+    let r = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &r.url).await;
+    let bob = client(&dir, "bob", &r.url).await;
+    let mallory = client(&dir, "mallory", &r.url).await;
+    let (conv, general) = found(&alice, &[&bob, &mallory]).await;
+    let mallory_id = my_id(&mallory, &conv).await;
+    let next = period_of(now()) + 1;
+    let planted = AppBody::RotateRouting { secret: umbra_crypto::random_bytes(), from_period: next };
+    mallory.debug_send_app(&conv, planted, None, None).await.unwrap();
+    flush(&mallory, &[&alice, &bob], &conv, &general).await;
+    assert!(
+        bob.debug_group(&conv).await.unwrap().routing_from.contains(&next),
+        "INCONCLUSIVE: the planted secret was not taken in before the removal"
+    );
+
+    alice.act(&conv, ActionInput::Kick { member: mallory_id.clone(), reason: String::new() }).await.unwrap();
+    for c in [&alice, &bob] {
+        eventually("mallory is gone", || async { !c.community(&conv).await.unwrap().members.iter().any(|m| m.id == mallory_id) }).await;
+    }
+    eventually("mallory is out of the group", || async { bob.debug_group(&conv).await.is_ok_and(|g| g.members == 2) }).await;
+    // The remover's new secret went out before this.
+    flush(&alice, &[&bob], &conv, &general).await;
+    for (name, c) in [("alice", &alice), ("bob", &bob)] {
+        let from = c.debug_group(&conv).await.unwrap().routing_from;
+        assert!(!from.contains(&next), "{name} still holds the secret mallory planted for period {next}: {from:?}");
+    }
+    says(&alice, &[&bob], &conv, &general, "after the kick").await;
+}
+
 // ================================================================= C-DM-03 (encrypted group)
 
 /// One party of a DM forces a third person's device into the DM's encrypted

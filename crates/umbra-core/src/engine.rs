@@ -1410,7 +1410,7 @@ impl Core {
                     outs.push(o);
                 }
                 let conv = st.convs.get_mut(id).expect("exists");
-                conv.rec.routing.push((from, secret));
+                conv.rec.add_routing(from, secret, true);
                 self.save_conv(conv);
                 self.refresh_subscriptions(st);
             }
@@ -1833,16 +1833,18 @@ impl Core {
                 if !known {
                     return Handled::Defer;
                 }
-                // After the upgrade the new secret comes from whoever just
-                // removed someone, and never for a period far ahead.
-                if state.proto >= PROTO_V4
-                    && (conv.last_remover.is_some_and(|r| r != sender) || from_period > period_of(now_ms()) + 1)
+                // Never for a period further ahead than the next one. After
+                // the upgrade the new secret comes from whoever just removed
+                // someone.
+                if from_period > period_of(now_ms()) + 1
+                    || (state.proto >= PROTO_V4 && conv.last_remover.is_some_and(|r| r != sender))
                 {
                     return Handled::Done;
                 }
-                if !conv.rec.routing.iter().any(|(_, s)| *s == secret) {
-                    conv.rec.routing.push((from_period, secret));
-                    conv.rec.routing.sort_by_key(|(f, _)| *f);
+                let after_removal = conv.last_remover == Some(sender);
+                let before = conv.rec.routing.clone();
+                conv.rec.add_routing(from_period, secret, after_removal);
+                if conv.rec.routing != before {
                     self.save_conv(conv);
                     self.refresh_subscriptions(st);
                 }
