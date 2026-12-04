@@ -15,6 +15,20 @@
 //!
 //! Nonces are cell counters. Cells of a circuit travel in order over reliable
 //! links, so both ends count the same, and a (key, counter) pair is used once.
+//!
+//! ## Handshake
+//!
+//! The sender seals a random seed to the hop's X-Wing onion key (CREATE). The
+//! hop opens it, draws a fresh random nonce of its own, and derives the layer
+//! keys from seed, CREATE and that nonce. It answers with the nonce and a key
+//! confirmation over the whole transcript ([`Created`]). The sender derives
+//! the same keys from the nonce and checks the confirmation before using
+//! them ([`Handshake::finish`]).
+//!
+//! The hop's nonce is what keeps a (key, counter) pair from ever being used
+//! twice: a CREATE recorded and replayed to the hop gets a new nonce, so new
+//! keys, and the replayer (who does not know the seed) can neither read nor
+//! forge anything on the new layer.
 
 use chacha20::{
     ChaCha20,
@@ -24,6 +38,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
@@ -34,7 +49,36 @@ use crate::{
 
 /// Bytes the seal adds to a cell.
 pub const TAG_LEN: usize = 16;
-const CREATE_AAD: &[u8] = b"umbra-hop-create-v1";
+/// Version 2 adds the hop's nonce. A version 1 CREATE does not open under
+/// this label, so an old sender fails at the handshake instead of building a
+/// layer whose keys a replay could repeat.
+const CREATE_AAD: &[u8] = b"umbra-hop-create-v2";
+/// Bytes of a [`Created`] on the wire.
+pub const CREATED_LEN: usize = 64;
+
+/// The hop's answer to a CREATE: its fresh nonce, and proof that it derived
+/// the keys (so holds the onion key) and saw this CREATE and this nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Created {
+    pub nonce: [u8; 32],
+    pub confirm: [u8; 32],
+}
+
+impl Created {
+    pub fn to_bytes(&self) -> [u8; CREATED_LEN] {
+        let mut out = [0u8; CREATED_LEN];
+        out[..32].copy_from_slice(&self.nonce);
+        out[32..].copy_from_slice(&self.confirm);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != CREATED_LEN {
+            return None;
+        }
+        Some(Self { nonce: raw[..32].try_into().ok()?, confirm: raw[32..].try_into().ok()? })
+    }
+}
 
 /// The keys shared with one hop of a circuit.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -49,41 +93,68 @@ pub struct LayerKeys {
 }
 
 impl LayerKeys {
-    fn derive(seed: &[u8; 32], create: &[u8]) -> Self {
-        let salt = crate::hash(&[b"umbra-hop-layer", create]);
+    fn derive(seed: &[u8; 32], create_hash: &[u8; 32], hop_nonce: &[u8; 32]) -> Self {
+        let salt = crate::hash(&[b"umbra-hop-layer-v2", create_hash, hop_nonce]);
         let k = |info: &[u8]| *kdf::derive::<32>(seed, &salt, info);
-        Self {
-            fwd_stream: k(b"fwd-stream"),
-            fwd_seal: k(b"fwd-seal"),
-            bwd_stream: k(b"bwd-stream"),
-            bwd_seal: k(b"bwd-seal"),
-            confirm: k(b"confirm"),
-        }
+        let mut confirm_key = k(b"confirm");
+        let confirm = crate::hash(&[b"umbra-hop-created-v2", &confirm_key, create_hash, hop_nonce]);
+        confirm_key.zeroize();
+        Self { fwd_stream: k(b"fwd-stream"), fwd_seal: k(b"fwd-seal"), bwd_stream: k(b"bwd-stream"), bwd_seal: k(b"bwd-seal"), confirm }
     }
 
+    /// The key confirmation both ends compute for this layer.
     pub fn confirm(&self) -> &[u8; 32] {
         &self.confirm
     }
 }
 
-/// Start a layer with the hop that holds `onion`: the bytes to send it and
-/// the keys they will produce there.
-pub fn create(onion: &XWingPublicKey) -> Result<(Vec<u8>, LayerKeys), CryptoError> {
-    let mut seed: [u8; 32] = random_bytes();
-    let sealed = onion.seal(CREATE_AAD, &seed)?;
-    let bytes = postcard::to_stdvec(&sealed).map_err(|_| CryptoError::InvalidKey)?;
-    let keys = LayerKeys::derive(&seed, &bytes);
-    seed.zeroize();
-    Ok((bytes, keys))
+fn create_hash(create: &[u8]) -> [u8; 32] {
+    crate::hash(&[b"umbra-hop-create-hash", create])
 }
 
-/// The hop's side of [`create`].
-pub fn accept(onion: &XWingKeypair, create: &[u8]) -> Result<LayerKeys, CryptoError> {
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The sender's half of a handshake in flight: what it needs to finish it
+/// once the hop's [`Created`] arrives.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct Handshake {
+    seed: [u8; 32],
+    create_hash: [u8; 32],
+}
+
+impl Handshake {
+    /// Derive the layer's keys from the hop's answer. Fails if the answer
+    /// does not confirm: it was altered, or made by someone without the onion
+    /// key, or for a different CREATE.
+    pub fn finish(self, created: &Created) -> Result<LayerKeys, CryptoError> {
+        let keys = LayerKeys::derive(&self.seed, &self.create_hash, &created.nonce);
+        if ct_eq(&keys.confirm, &created.confirm) { Ok(keys) } else { Err(CryptoError::Decrypt) }
+    }
+}
+
+/// Start a layer with the hop that holds `onion`: the bytes to send it, and
+/// the handshake to [`finish`](Handshake::finish) with its answer.
+pub fn create(onion: &XWingPublicKey) -> Result<(Vec<u8>, Handshake), CryptoError> {
+    // Held in the handshake from the start, so it is wiped on every path.
+    let mut hs = Handshake { seed: random_bytes(), create_hash: [0; 32] };
+    let sealed = onion.seal(CREATE_AAD, &hs.seed)?;
+    let bytes = postcard::to_stdvec(&sealed).map_err(|_| CryptoError::InvalidKey)?;
+    hs.create_hash = create_hash(&bytes);
+    Ok((bytes, hs))
+}
+
+/// The hop's side of [`create`]: the answer to send back, and this hop's
+/// keys. Every call draws a fresh nonce, so the same CREATE accepted twice
+/// gives two unrelated sets of keys.
+pub fn accept(onion: &XWingKeypair, create: &[u8]) -> Result<(Created, LayerKeys), CryptoError> {
     let sealed: SealedBox = postcard::from_bytes(create).map_err(|_| CryptoError::Decrypt)?;
     let mut seed: [u8; 32] = onion.open(CREATE_AAD, &sealed)?.try_into().map_err(|_| CryptoError::Decrypt)?;
-    let keys = LayerKeys::derive(&seed, create);
+    let nonce: [u8; 32] = random_bytes();
+    let keys = LayerKeys::derive(&seed, &create_hash(create), &nonce);
     seed.zeroize();
-    Ok(keys)
+    Ok((Created { nonce, confirm: keys.confirm }, keys))
 }
 
 fn nonce(counter: u64) -> [u8; 12] {
@@ -208,8 +279,9 @@ mod tests {
         let mut hops = Vec::new();
         for _ in 0..n {
             let kp = XWingKeypair::generate();
-            let (bytes, keys) = create(kp.public()).unwrap();
-            let theirs = accept(&kp, &bytes).unwrap();
+            let (bytes, hs) = create(kp.public()).unwrap();
+            let (created, theirs) = accept(&kp, &bytes).unwrap();
+            let keys = hs.finish(&created).unwrap();
             assert_eq!(keys.confirm(), theirs.confirm());
             onion.push(keys);
             hops.push(Layer::new(theirs));
@@ -276,10 +348,12 @@ mod tests {
     #[test]
     fn only_the_holder_of_the_key_gets_the_layer() {
         let (kp, other) = (XWingKeypair::generate(), XWingKeypair::generate());
-        let (bytes, keys) = create(kp.public()).unwrap();
+        let (bytes, hs) = create(kp.public()).unwrap();
         assert!(accept(&other, &bytes).is_err());
         assert!(accept(&kp, &bytes[..bytes.len() - 1]).is_err());
         assert!(accept(&kp, b"junk").is_err());
-        assert_eq!(accept(&kp, &bytes).unwrap().confirm(), keys.confirm());
+        let (created, theirs) = accept(&kp, &bytes).unwrap();
+        assert_eq!(Created::from_bytes(&created.to_bytes()), Some(created));
+        assert_eq!(hs.finish(&created).unwrap().confirm(), theirs.confirm());
     }
 }

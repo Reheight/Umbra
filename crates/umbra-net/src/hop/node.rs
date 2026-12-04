@@ -351,8 +351,11 @@ impl Node {
         if !self.seen.lock().insert(umbra_crypto::hash(&[b"umbra-hop-create-seen", &create])) {
             return Err(HopError::Refused("circuit opening replayed"));
         }
-        let keys = onion::accept(&self.onion, &create).map_err(|_| HopError::Handshake)?;
-        write_cell(&mut w, &Cell::Created(*keys.confirm())).await?;
+        // The node's fresh nonce in `created` makes these keys new even if
+        // `create` was seen before; the replay check above is kept as well,
+        // so a recorded opening cannot even make the node do the work.
+        let (created, keys) = onion::accept(&self.onion, &create).map_err(|_| HopError::Handshake)?;
+        write_cell(&mut w, &Cell::Created(created)).await?;
         self.circuits.fetch_add(1, Ordering::Relaxed);
 
         let mut layer = Layer::new(keys);
@@ -385,7 +388,7 @@ impl Node {
                             };
                             let reply = match msg.body {
                                 Relay::Extend { addr, create } => Some(match self.extend(&mut next, &addr, create).await {
-                                    Ok(confirm) => Relay::Extended(confirm),
+                                    Ok(created) => Relay::Extended(created),
                                     Err(reason) => Relay::End(reason),
                                 }),
                                 Relay::Begin { host, port } => {
@@ -491,7 +494,7 @@ impl Node {
 
     /// Connect to the next node and hand it the sender's `create`. This node
     /// cannot read it, and passes the answer back without learning the keys.
-    async fn extend(&self, next: &mut Next, addr: &str, create: Vec<u8>) -> Result<[u8; 32], EndReason> {
+    async fn extend(&self, next: &mut Next, addr: &str, create: Vec<u8>) -> Result<onion::Created, EndReason> {
         if next.is_some() {
             return Err(EndReason::Failed);
         }
@@ -503,15 +506,15 @@ impl Node {
             let (mut r, mut w) = tokio::io::split(io);
             write_cell(&mut w, &Cell::Create(create)).await?;
             match read_cell(&mut r).await? {
-                Cell::Created(confirm) => Ok::<_, HopError>((confirm, w, r)),
+                Cell::Created(created) => Ok::<_, HopError>((created, w, r)),
                 _ => Err(HopError::Protocol),
             }
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
-            Ok(Ok((confirm, w, r))) => {
+            Ok(Ok((created, w, r))) => {
                 *next = Some((w, cell_reader(r)));
                 self.extended.fetch_add(1, Ordering::Relaxed);
-                Ok(confirm)
+                Ok(created)
             }
             _ => Err(EndReason::Unreachable),
         }

@@ -5,7 +5,7 @@
 //! [`RelayMsg`], padded to the same length whatever it says.
 
 use serde::{Deserialize, Serialize};
-use umbra_crypto::onion::TAG_LEN;
+use umbra_crypto::onion::{CREATED_LEN, Created, TAG_LEN};
 
 use super::HopError;
 
@@ -29,8 +29,9 @@ const DESTROY: u8 = 4;
 pub enum Cell {
     /// Start a circuit segment: a seed sealed to the node's key.
     Create(Vec<u8>),
-    /// The node's proof that it opened it.
-    Created([u8; 32]),
+    /// The node's fresh nonce and its proof that it opened the seed (and
+    /// derived the keys from it, the CREATE and that nonce).
+    Created(Created),
     /// An onion-encrypted body of exactly [`BODY`] bytes.
     Relay(Vec<u8>),
     /// The circuit is over.
@@ -53,9 +54,9 @@ impl Cell {
                 out[1..3].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
                 out[3..3 + bytes.len()].copy_from_slice(bytes);
             }
-            Cell::Created(confirm) => {
+            Cell::Created(created) => {
                 out[0] = CREATED;
-                out[1..33].copy_from_slice(confirm);
+                out[1..1 + CREATED_LEN].copy_from_slice(&created.to_bytes());
             }
             Cell::Relay(body) => {
                 if body.len() != BODY {
@@ -75,7 +76,10 @@ impl Cell {
                 let len = u16::from_le_bytes([raw[1], raw[2]]) as usize;
                 Cell::Create(raw.get(3..3 + len).ok_or(HopError::Protocol)?.to_vec())
             }
-            CREATED => Cell::Created(raw[1..33].try_into().expect("32 bytes")),
+            CREATED => {
+                let body = raw.get(1..1 + CREATED_LEN).ok_or(HopError::Protocol)?;
+                Cell::Created(Created::from_bytes(body).ok_or(HopError::Protocol)?)
+            }
             RELAY => Cell::Relay(raw[1..].to_vec()),
             DESTROY => Cell::Destroy,
             _ => return Err(HopError::Protocol),
@@ -88,8 +92,8 @@ impl Cell {
 pub enum Relay {
     /// Lengthen the circuit: connect to `addr` and pass it `create`.
     Extend { addr: String, create: Vec<u8> },
-    /// The next node's proof, passed back.
-    Extended([u8; 32]),
+    /// The next node's answer to the CREATE, passed back.
+    Extended(Created),
     /// Open a connection from this hop to a relay.
     Begin { host: String, port: u16 },
     Connected,
@@ -215,7 +219,7 @@ mod tests {
     #[test]
     fn cells_round_trip_at_one_size() {
         let create = vec![7u8; 1300];
-        for c in [Cell::Create(create), Cell::Created([9; 32]), Cell::Relay(vec![3; BODY]), Cell::Destroy] {
+        for c in [Cell::Create(create), Cell::Created(Created { nonce: [8; 32], confirm: [9; 32] }), Cell::Relay(vec![3; BODY]), Cell::Destroy] {
             let raw = c.encode().unwrap();
             assert_eq!(raw.len(), CELL_SIZE);
             assert_eq!(Cell::decode(&raw).unwrap(), c);
@@ -234,7 +238,7 @@ mod tests {
     fn relay_messages_are_all_the_same_length() {
         let msgs = [
             Relay::Extend { addr: "tcp://203.0.113.9:7711".into(), create: vec![1; 1300] },
-            Relay::Extended([4; 32]),
+            Relay::Extended(Created { nonce: [3; 32], confirm: [4; 32] }),
             Relay::Begin { host: "relay.example".into(), port: 443 },
             Relay::Connected,
             Relay::Data(vec![5; MAX_DATA]),

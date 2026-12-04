@@ -113,3 +113,65 @@ fn a05_a_refused_welcome_leaves_no_group_behind() {
     let gx = x.mls.join_expecting(out.welcome.as_ref().unwrap(), gid).expect("honest welcome");
     assert!(x.mls.member_ids(&gx).contains(&h.id.member_id));
 }
+
+/// A-02: a hop's layer keys must not be a function of the CREATE alone. If
+/// they were, a CREATE recorded off the wire and replayed would rebuild the
+/// same stream and sealing keys with the counters back at zero: the hop's
+/// replies would reuse ChaCha20 keystream (XOR of two replies is the XOR of
+/// their plaintexts) and ChaCha20-Poly1305 nonces.
+#[test]
+fn a02_the_same_create_accepted_twice_gives_unrelated_keys() {
+    use umbra_crypto::{kem::XWingKeypair, onion};
+    let node = XWingKeypair::generate();
+    let (create, hs) = onion::create(node.public()).unwrap();
+    let (first, k1) = onion::accept(&node, &create).unwrap();
+    let (again, k2) = onion::accept(&node, &create).unwrap();
+    assert_ne!(first.nonce, again.nonce, "the hop added no randomness of its own");
+    assert_ne!(k1.confirm(), k2.confirm());
+
+    // The same plaintext answered on both layers looks unrelated...
+    let (mut a, mut b) = (onion::Layer::new(k1.clone()), onion::Layer::new(k2.clone()));
+    assert_ne!(a.reply(b"same plaintext"), b.reply(b"same plaintext"), "replies to the same plaintext matched");
+    // ...and two different plaintexts do not XOR through.
+    let (mut a, mut b) = (onion::Layer::new(k1), onion::Layer::new(k2));
+    let (p, q) = ([0x00u8; 64], [0x5au8; 64]);
+    let (ra, rb) = (a.reply(&p), b.reply(&q));
+    let x: Vec<u8> = ra.iter().zip(&rb).map(|(m, n)| m ^ n).take(64).collect();
+    let pq: Vec<u8> = p.iter().zip(&q).map(|(m, n)| m ^ n).collect();
+    assert_ne!(x, pq, "two-time pad: the XOR of the replies is the XOR of the plaintexts");
+
+    // The sender ends up on the layer of the CREATED it was sent, only.
+    let keys = hs.finish(&first).unwrap();
+    let mut o = onion::Onion::default();
+    o.push(keys);
+    let mut hop = onion::Layer::new(onion::accept(&node, &create).unwrap().1);
+    assert_eq!(o.unwrap(hop.reply(b"x")), None, "a replayed opening's layer must not talk to the real sender");
+}
+
+/// A-02: the sender checks the hop's answer before using the keys. Any change
+/// to the nonce or the confirmation, an answer made for a different CREATE,
+/// or one from a node without the onion key, is refused.
+#[test]
+fn a02_a_tampered_created_fails_confirmation() {
+    use umbra_crypto::{kem::XWingKeypair, onion};
+    let node = XWingKeypair::generate();
+    for i in (0..onion::CREATED_LEN).step_by(5) {
+        let (create, hs) = onion::create(node.public()).unwrap();
+        let (created, _) = onion::accept(&node, &create).unwrap();
+        let mut raw = created.to_bytes();
+        raw[i] ^= 1 << (i % 8);
+        assert!(hs.finish(&onion::Created::from_bytes(&raw).unwrap()).is_err(), "byte {i} changed and still confirmed");
+    }
+    // An answer to another CREATE to the same node.
+    let (_, hs) = onion::create(node.public()).unwrap();
+    let (other_create, _) = onion::create(node.public()).unwrap();
+    let (other, _) = onion::accept(&node, &other_create).unwrap();
+    assert!(hs.finish(&other).is_err());
+    // Not the right length.
+    assert!(onion::Created::from_bytes(&[0; onion::CREATED_LEN - 1]).is_none());
+    assert!(onion::Created::from_bytes(&[0; onion::CREATED_LEN + 1]).is_none());
+    // Control: untouched, it confirms.
+    let (create, hs) = onion::create(node.public()).unwrap();
+    let (created, theirs) = onion::accept(&node, &create).unwrap();
+    assert_eq!(hs.finish(&created).unwrap().confirm(), theirs.confirm());
+}

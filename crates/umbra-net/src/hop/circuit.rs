@@ -52,11 +52,10 @@ impl Circuit {
             let io = step(async { Ok(dialer.dial(&path[0].addr).await?) }).await?;
             let (mut r, mut w) = tokio::io::split(io);
             let mut onion = Onion::default();
-            let (create, keys) = onion::create(&path[0].onion).map_err(|_| HopError::Handshake)?;
+            let (create, hs) = onion::create(&path[0].onion).map_err(|_| HopError::Handshake)?;
             write_cell(&mut w, &Cell::Create(create)).await?;
             match step(read_cell(&mut r)).await? {
-                Cell::Created(confirm) if &confirm == keys.confirm() => onion.push(keys),
-                Cell::Created(_) => return Err(HopError::Handshake),
+                Cell::Created(created) => onion.push(hs.finish(&created).map_err(|_| HopError::Handshake)?),
                 _ => return Err(HopError::Protocol),
             }
             Ok((r, w, onion))
@@ -67,7 +66,7 @@ impl Circuit {
         for (i, node) in path.iter().enumerate().skip(1) {
             let last = onion.len() - 1;
             let keys = async {
-                let (create, keys) = onion::create(&node.onion).map_err(|_| HopError::Handshake)?;
+                let (create, hs) = onion::create(&node.onion).map_err(|_| HopError::Handshake)?;
                 send(&mut w, &mut onion, last, 0, Relay::Extend { addr: node.addr.clone(), create }).await?;
                 let Cell::Relay(body) = step(read_cell(&mut r)).await? else { return Err(HopError::Protocol) };
                 let (from, plain) = onion.unwrap(body).ok_or(HopError::Protocol)?;
@@ -77,8 +76,7 @@ impl Circuit {
                 match RelayMsg::decode(&plain)?.body {
                     // Only the node holding the key could have produced this,
                     // so the node in between cannot swap in one of its own.
-                    Relay::Extended(confirm) if &confirm == keys.confirm() => Ok(keys),
-                    Relay::Extended(_) => Err(HopError::Handshake),
+                    Relay::Extended(created) => hs.finish(&created).map_err(|_| HopError::Handshake),
                     Relay::End(reason) => Err(HopError::Refused(reason.as_str())),
                     _ => Err(HopError::Protocol),
                 }
