@@ -562,20 +562,33 @@ impl Ledger {
             // Candidates for the next place on the spine, lowest first. Each
             // is judged on the fold of its own ancestors only, so the verdict
             // does not depend on what else has arrived.
+            let candidates: Vec<Key> = cur.iter().filter(|k| is_candidate(&ops[k].op.kind, v4)).copied().collect();
             let mut accepted = None;
-            for c in cur.iter().filter(|k| is_candidate(&ops[k].op.kind, v4)) {
-                let before = ancestors(ops, &cur, *c);
-                let mut s = state.clone();
-                let mut fold = Fold::default();
-                fold.run(ops, &mut s, &before);
-                let Some(mut s) = s else { continue };
-                if let Ok(fx) = apply_last(&mut s, &ops[c], c.1, tip) {
-                    fold.effects.push((c.1, fx));
-                    accepted = Some((*c, before, s, fold));
+            for (i, c) in candidates.iter().enumerate() {
+                if let Some(a) = try_candidate(ops, &cur, &state, tip, *c) {
+                    accepted = Some((i, a));
                     break;
                 }
             }
-            let Some((c, before, s, fold)) = accepted else { break };
+            let Some((i, lowest)) = accepted else { break };
+            // The lowest valid candidate takes the place, unless it is not
+            // final and a rival beside it is (see `is_final`).
+            let mut accepted = lowest;
+            let rivals: Vec<Key> = {
+                let after = descendants(ops, &cur, accepted.0);
+                candidates[i + 1..].iter().filter(|k| !after.contains(k)).copied().collect()
+            };
+            if !rivals.is_empty() && !is_final(ops, &cur, &accepted) {
+                for r in rivals {
+                    if let Some(a) = try_candidate(ops, &cur, &state, tip, r)
+                        && is_final(ops, &cur, &a)
+                    {
+                        accepted = a;
+                        break;
+                    }
+                }
+            }
+            let (c, before, s, fold) = accepted;
             self.rejected.extend(fold.rejected);
             effects.extend(fold.effects);
             self.chain.extend(fold.links);
@@ -583,18 +596,10 @@ impl Ledger {
             self.chain.push(Link { hash: c.1, op: ops[&c].clone(), state: signed });
             state = Some(s);
             tip = Some(c.1);
-            // What builds on the new tip carries on. What stood beside it is
-            // void, and so is anything built on that.
-            let mut next = BTreeSet::new();
-            let mut on_tip = HashSet::new();
-            for k in cur.iter().filter(|k| **k != c && !before.contains(k)) {
-                if ops[k].op.parents.iter().all(|p| *p == c.1 || on_tip.contains(p)) {
-                    next.insert(*k);
-                    on_tip.insert(k.1);
-                } else {
-                    self.void.insert(k.1);
-                    self.rejected.insert(k.1, Reject::Void);
-                }
+            let (next, beside) = split_after(ops, &cur, c, &before);
+            for h in beside {
+                self.void.insert(h);
+                self.rejected.insert(h, Reject::Void);
             }
             cur = next;
         }
@@ -630,6 +635,8 @@ impl Ledger {
     /// Once a second checkpoint stands on the spine, start from the one
     /// before it and drop everything older. One whole interval is kept so
     /// that a rival for the latest place on the spine can still be judged.
+    /// A rival for the base's place or an earlier one cannot win anywhere:
+    /// `resolve` counts those places as settled (see `is_final`).
     fn rebase(&mut self, out: &mut InsertOutcome) {
         let mut signed = self.chain.iter().enumerate().filter(|(_, l)| l.state.is_some()).map(|(i, _)| i).rev();
         let (Some(_), Some(at)) = (signed.next(), signed.next()) else { return };
@@ -668,6 +675,88 @@ impl Ledger {
 
 fn is_candidate(kind: &OpKind, v4: bool) -> bool {
     if v4 { kind.is_spine(true) } else { matches!(kind, OpKind::Upgrade { .. }) }
+}
+
+/// A candidate accepted for the next place on the spine: its key, the ops it
+/// builds on, the state after it and the fold that got there.
+type Tried = (Key, BTreeSet<Key>, State, Fold);
+
+/// Judge candidate `c` for the place after `tip`, on the fold of its own
+/// ancestors in `cur` only.
+fn try_candidate(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &Option<State>, tip: Option<OpHash>, c: Key) -> Option<Tried> {
+    let before = ancestors(ops, cur, c);
+    let mut s = state.clone();
+    let mut fold = Fold::default();
+    fold.run(ops, &mut s, &before);
+    let mut s = s?;
+    let fx = apply_last(&mut s, &ops[&c], c.1, tip).ok()?;
+    fold.effects.push((c.1, fx));
+    Some((c, before, s, fold))
+}
+
+/// Once `c` is on the spine: the ops in `cur` that build on it and carry on,
+/// and the ones that stood beside it, which are void (as is anything built on
+/// them).
+fn split_after(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, c: Key, before: &BTreeSet<Key>) -> (BTreeSet<Key>, Vec<OpHash>) {
+    let mut next = BTreeSet::new();
+    let mut beside = Vec::new();
+    let mut on_tip = HashSet::new();
+    for k in cur.iter().filter(|k| **k != c && !before.contains(k)) {
+        if ops[k].op.parents.iter().all(|p| *p == c.1 || on_tip.contains(p)) {
+            next.insert(*k);
+            on_tip.insert(k.1);
+        } else {
+            beside.push(k.1);
+        }
+    }
+    (next, beside)
+}
+
+/// The ops in `cur` that build on `of`, directly or not.
+fn descendants(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, of: Key) -> BTreeSet<Key> {
+    let mut seen = HashSet::from([of.1]);
+    let mut out = BTreeSet::new();
+    // Parents have lower lamports, so one pass in key order finds them all.
+    for k in cur.range((of.0 + 1, [0; 32])..) {
+        if ops[k].op.parents.iter().any(|p| seen.contains(p)) {
+            seen.insert(k.1);
+            out.insert(*k);
+        }
+    }
+    out
+}
+
+fn is_checkpoint(ops: &BTreeMap<Key, SignedOp>, k: &Key) -> bool {
+    matches!(ops[k].op.kind, OpKind::Checkpoint { .. })
+}
+
+/// Whether the spine can run on from the accepted candidate through at least
+/// two checkpoints, the candidate itself counting. A ledger whose spine does
+/// that drops everything from before the first of those checkpoints (see
+/// [`Ledger::rebase`]), so it can never again judge a rival for that place
+/// or an earlier one: such a place is settled. A final candidate therefore
+/// beats a rival that is not, so that a ledger that has already let go of
+/// the rival's history and one that holds everything agree.
+fn is_final(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, t: &Tried) -> bool {
+    let (c, before, s, _) = t;
+    let (next, _) = split_after(ops, cur, *c, before);
+    reaches(ops, &next, s, c.1, 2 - usize::from(is_checkpoint(ops, c)))
+}
+
+/// Whether some run of valid spine ops in `cur`, starting after `tip`, holds
+/// at least `need` checkpoints.
+fn reaches(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &State, tip: OpHash, need: usize) -> bool {
+    if need == 0 {
+        return true;
+    }
+    let v4 = state.proto >= PROTO_V4;
+    let st = Some(state.clone());
+    cur.iter().filter(|k| is_candidate(&ops[k].op.kind, v4)).any(|k| {
+        try_candidate(ops, cur, &st, Some(tip), *k).is_some_and(|(c, before, s, _)| {
+            let (next, _) = split_after(ops, cur, c, &before);
+            reaches(ops, &next, &s, c.1, need - usize::from(is_checkpoint(ops, &c)))
+        })
+    })
 }
 
 /// Apply an op that folds after everything it builds on: an ordinary op, or

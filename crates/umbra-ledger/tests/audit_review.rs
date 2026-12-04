@@ -378,3 +378,57 @@ fn b01_an_op_at_the_lamport_limit_is_refused() {
     // The ledger is still usable.
     assert_eq!(c.act(None, Action::SetRules { rules: "ok".into() }), None);
 }
+
+// ================================================================ C-LEDGER-06 (stale-view checkpoint)
+
+/// A fresh ledger that receives `ops` in the given order.
+fn fresh(genesis: OpHash, ops: &[SignedOp]) -> Ledger {
+    let mut l = Ledger::new(COMM, genesis);
+    for op in ops {
+        let _ = l.insert(op.clone());
+    }
+    l
+}
+
+#[test]
+fn c06_a_device_that_checkpointed_on_a_stale_view_does_not_fork() {
+    // Which of the two rivals for the place after the upgrade sorts first
+    // depends on their hashes, so try a few clocks to cover both cases.
+    for skew in 0..8u64 {
+        let mut c = C::new(2);
+        assert_eq!(c.op(None, OpKind::Upgrade { proto: PROTO_V4 }), None, "upgrade");
+        let base: Vec<SignedOp> = c.l.ops().cloned().collect();
+        let g = c.l.genesis_hash();
+        let mut a = c.l;
+        let mut b = fresh(g, &base);
+        let owner = &keys()[0];
+        let t = c.t + 10 + skew;
+        // One of the owner's devices hands the community over...
+        let (transfer, _) = a.author(owner, OpKind::Act(Action::TransferOwnership { to: C::id(Some(0)) }), t);
+        let (kick, _) = a.author(owner, OpKind::Act(Action::Kick { member: C::id(None), reason: String::new() }), t + 1);
+        // ...while the other, not having seen that, checkpoints twice and
+        // so drops what came before its first checkpoint.
+        let (cp1, _) = b.checkpoint(owner, t + 2).unwrap();
+        let (cp2, out) = b.checkpoint(owner, t + 3).unwrap();
+        assert!(out.rebased, "second checkpoint rebases");
+        for op in [&cp1, &cp2] {
+            let _ = a.insert(op.clone());
+        }
+        for op in base.iter().chain([&transfer, &kick]) {
+            let _ = b.insert(op.clone());
+        }
+        let mut all = base.clone();
+        all.extend([transfer.clone(), kick.clone(), cp1.clone(), cp2.clone()]);
+        let f1 = fresh(g, &all);
+        let mut late = base.clone();
+        late.extend([cp1.clone(), cp2.clone(), transfer.clone(), kick.clone()]);
+        let f2 = fresh(g, &late);
+        let d = |l: &Ledger| l.state().unwrap().digest();
+        assert_eq!(d(&f1), d(&f2), "fresh replays in two orders diverged (skew {skew})");
+        assert_eq!(f1.tip(), f2.tip(), "fresh replays' tips diverged (skew {skew})");
+        assert_eq!(d(&a), d(&f1), "the transferring device diverged (skew {skew})");
+        assert_eq!(d(&b), d(&f1), "the checkpointing device diverged (skew {skew})");
+        assert_eq!(a.tip(), f1.tip(), "tips diverged (skew {skew})");
+        assert_eq!(b.tip(), f1.tip(), "tips diverged (skew {skew})");
+    }
+}
