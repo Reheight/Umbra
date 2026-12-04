@@ -107,6 +107,11 @@ async fn private_channel_membership_follows_the_ledger() {
     // --- Carol gets the role: she can read what is posted from now on -------------
     alice.act(&conv, ActionInput::AssignRole { member: carol_id.clone(), role: inner.clone() }).await.unwrap();
     eventually("carol is let in", || async { has_keys(&carol, &conv, &secret).await }).await;
+    // Carol can join from the Welcome before Alice has seen her own commit come
+    // back; until then Alice still writes at the old epoch, which Carol was
+    // never part of. A post from Carol that Alice reads shows Alice has moved on.
+    carol.send_message(&conv, &secret, "hi all", None).await.unwrap();
+    eventually("alice reads carol", || async { texts(&alice, &conv, &secret).await.contains(&"hi all".to_string()) }).await;
     alice.send_message(&conv, &secret, "welcome carol", None).await.unwrap();
     eventually("carol reads new posts", || async { texts(&carol, &conv, &secret).await.contains(&"welcome carol".to_string()) })
         .await;
@@ -128,6 +133,8 @@ async fn private_channel_membership_follows_the_ledger() {
     // Bob is let back in later: he gets new posts, never the one in between.
     alice.act(&conv, ActionInput::AssignRole { member: bob_id.clone(), role: inner.clone() }).await.unwrap();
     eventually("bob is let back in", || async { has_keys(&bob, &conv, &secret).await }).await;
+    bob.send_message(&conv, &secret, "back again", None).await.unwrap();
+    eventually("alice reads bob again", || async { texts(&alice, &conv, &secret).await.contains(&"back again".to_string()) }).await;
     alice.send_message(&conv, &secret, "bob is back", None).await.unwrap();
     eventually("bob reads it", || async { texts(&bob, &conv, &secret).await.contains(&"bob is back".to_string()) }).await;
     let seen = texts(&bob, &conv, &secret).await;
