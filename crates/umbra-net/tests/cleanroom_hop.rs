@@ -272,7 +272,7 @@ async fn c_hop_onion_layering_hides_payload_and_destination() {
         let b = tap.lock().clone();
         assert_eq!(b.len() % CELL_SIZE, 0, "{addr}: {} bytes is not whole cells", b.len());
         assert!(!contains(&b, secret) && !contains(&b, &secret.to_ascii_lowercase()), "payload visible on link {i}");
-        assert!(!contains(&b, &relay.0.as_bytes()[..]) || !contains(&b, dest.as_bytes()), "destination visible on link {i}");
+        assert!(!contains(&b, relay.0.as_bytes()) || !contains(&b, dest.as_bytes()), "destination visible on link {i}");
         // The address of node 3 must not appear on the link to node 1.
         if i == 0 {
             assert!(!contains(&b, path[2].addr.as_bytes()), "hop 1's link names hop 3");
@@ -397,10 +397,10 @@ fn c_hop_06_lying_length_field_rejected() {
         for v in [0xffu8, 0x7f, 0xf0] {
             let mut m = a.clone();
             m[i] = v;
-            if let Ok(msg) = no_panic(|| RelayMsg::decode(&m)) {
-                if let Relay::Data(d) = &msg.body {
-                    assert!(d.len() <= RELAY_PLAIN, "decoded {} bytes from a {}-byte message", d.len(), m.len());
-                }
+            if let Ok(msg) = no_panic(|| RelayMsg::decode(&m))
+                && let Relay::Data(d) = &msg.body
+            {
+                assert!(d.len() <= RELAY_PLAIN, "decoded {} bytes from a {}-byte message", d.len(), m.len());
             }
         }
         // Make a two-byte field around i read 0xffff: more than any body.
@@ -823,10 +823,10 @@ async fn c_hop_09_session_guard_constant_across_rebuilds() {
         if round == 6 {
             me.drop_circuits().await;
         }
-        let before: Vec<u64> = members.iter().map(|m| m.status().carried.extended as u64).collect();
+        let before: Vec<u64> = members.iter().map(|m| m.status().carried.extended).collect();
         let r = tokio::time::timeout(Duration::from_secs(30), through.get(format!("{relay}/v1/info")).send()).await;
         assert!(matches!(r, Ok(Ok(_))), "request through 2 hops failed: {r:?}");
-        let after: Vec<u64> = members.iter().map(|m| m.status().carried.extended as u64).collect();
+        let after: Vec<u64> = members.iter().map(|m| m.status().carried.extended).collect();
         firsts.push((round, (0..members.len()).filter(|&i| after[i] > before[i]).collect::<Vec<_>>()));
     }
     for m in &members {

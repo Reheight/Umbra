@@ -147,11 +147,23 @@ pub struct Relay {
     /// Hop-network nodes by address, with when each listing runs out. Never
     /// written to disk: the list is rebuilt by the nodes within minutes.
     nodes: Mutex<HashMap<String, (NodeEntry, u64)>>,
+    /// TURN credential requests already answered, with their timestamps,
+    /// for as long as such a request is fresh: one solved stamp buys one
+    /// set of credentials.
+    turn_stamps: Mutex<HashMap<[u8; 16], u64>>,
 }
+
+/// Most TURN credential stamps remembered at once (each is fresh for
+/// `MEDIA_STAMP_WINDOW_SECS`). Past this, requests wait for room.
+const MAX_TURN_STAMPS: usize = 100_000;
 
 /// Most nodes listed at once, and most handed out in one answer.
 const MAX_NODES: usize = 5000;
 const MAX_NODES_LISTED: usize = 2000;
+/// Blob bytes in one fetch answer. Past it the answer stops early with
+/// `more` set, so one request cannot make the relay build (and hold the
+/// database for) gigabytes.
+pub const FETCH_BUDGET: usize = 16 * 1024 * 1024;
 
 /// The IP address in a node address, which must be `tcp://<ip>:<port>`.
 fn node_ip(addr: &str) -> Option<IpAddr> {
@@ -170,6 +182,11 @@ fn on_own_network(ip: IpAddr) -> bool {
 
 pub type Shared = Arc<Relay>;
 
+/// [`Relay::store`] refused a blob the operator took down.
+#[derive(Debug, thiserror::Error)]
+#[error("this blob was taken down")]
+pub struct TakenDown;
+
 impl Relay {
     pub fn new(cfg: RelayConfig) -> anyhow::Result<Shared> {
         let conn = match &cfg.db_path {
@@ -183,7 +200,8 @@ impl Relay {
                 mailbox BLOB NOT NULL, env_id BLOB NOT NULL UNIQUE,
                 ts INTEGER NOT NULL, blob BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS blobs_mb ON blobs (mailbox, seq);
-             CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);",
+             CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);
+             CREATE TABLE IF NOT EXISTS taken_down (env_id BLOB PRIMARY KEY);",
         )?;
         let (tx, _) = broadcast::channel(4096);
         let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(blob)), 0) FROM blobs", [], |r| r.get(0))?;
@@ -198,6 +216,7 @@ impl Relay {
             bytes: AtomicU64::new(bytes as u64),
             stop,
             nodes: Mutex::new(HashMap::new()),
+            turn_stamps: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -288,6 +307,9 @@ impl Relay {
         if let Ok(seq) = db.query_row("SELECT seq FROM blobs WHERE env_id=?1", params![env_id.to_vec()], |r| r.get::<_, i64>(0)) {
             return Ok((seq as u64, false));
         }
+        if db.query_row("SELECT 1 FROM taken_down WHERE env_id=?1", params![env_id.to_vec()], |_| Ok(())).is_ok() {
+            return Err(TakenDown.into());
+        }
         let cap = self.cfg.max_total_bytes;
         if cap > 0 && blob.len() as u64 > cap {
             anyhow::bail!("blob larger than the storage cap");
@@ -326,16 +348,19 @@ impl Relay {
     pub fn fetch(&self, req: &FetchRequest) -> anyhow::Result<FetchResponse> {
         let limit = req.limit.clamp(1, 2000) as usize;
         let db = self.db.lock();
-        let mut st = db.prepare_cached("SELECT seq, blob FROM blobs WHERE mailbox=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
+        // Blobs past their time are gone, whether or not gc has run yet.
+        let cutoff = Self::now() - self.cfg.ttl_secs as i64;
+        let mut st = db.prepare_cached("SELECT seq, blob FROM blobs WHERE mailbox=?1 AND seq>?2 AND ts>=?4 ORDER BY seq LIMIT ?3")?;
         let mut blobs = Vec::new();
+        let mut bytes = 0usize;
         let mut more = false;
-        for (mb, after) in req.wants.iter().take(512) {
+        'wants: for (mb, after) in req.wants.iter().take(512) {
             let remaining = limit.saturating_sub(blobs.len());
             if remaining == 0 {
                 more = true;
                 break;
             }
-            let rows = st.query_map(params![mb.to_vec(), *after as i64, remaining as i64 + 1], |r| {
+            let rows = st.query_map(params![mb.to_vec(), *after as i64, remaining as i64 + 1, cutoff], |r| {
                 Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
             })?;
             let mut n = 0;
@@ -346,14 +371,24 @@ impl Relay {
                     more = true;
                     break;
                 }
+                // One answer carries at most FETCH_BUDGET bytes (but always
+                // at least one blob); the client asks again for the rest.
+                if !blobs.is_empty() && bytes + blob.len() > FETCH_BUDGET {
+                    more = true;
+                    break 'wants;
+                }
+                bytes += blob.len();
                 blobs.push(StoredBlob { mailbox: *mb, seq, blob });
             }
         }
         Ok(FetchResponse { blobs, more })
     }
 
+    /// Delete a blob and refuse it from now on: the same envelope posted
+    /// again is not stored. Returns whether a stored blob was deleted.
     pub fn takedown(&self, env_id: &[u8; 32]) -> anyhow::Result<bool> {
         let db = self.db.lock();
+        db.execute("INSERT OR IGNORE INTO taken_down (env_id) VALUES (?1)", params![env_id.to_vec()])?;
         let n = db.execute("DELETE FROM blobs WHERE env_id=?1", params![env_id.to_vec()])?;
         if n > 0 {
             self.metrics.takedowns.fetch_add(1, Ordering::Relaxed);
@@ -474,6 +509,7 @@ async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: Hea
             r.metrics.posts.fetch_add(1, Ordering::Relaxed);
             bin(&PostResponse { seq })
         }
+        Ok(Err(e)) if e.is::<TakenDown>() => (StatusCode::GONE, "taken down").into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -489,13 +525,83 @@ async fn media_pow(r: &Shared, headers: &HeaderMap, body: &Bytes) -> bool {
     ok
 }
 
+/// Whether `caller` may list (or unlist) a node at `ip`.
+///
+/// * Never loopback (except by a caller on this same machine, which is
+///   several clients on one computer or a test), unspecified, link-local
+///   (169.254.169.254 among them), multicast or reserved addresses.
+/// * A node lists the address it calls from.
+/// * A caller on the relay's own network (the computer hosting it, or one
+///   beside it, or a reverse proxy in front) reaches the relay without
+///   passing the router, so may list a public address instead: the router's,
+///   which is where others will reach it. Never another private address,
+///   which would point every client at a machine on the relay's network.
+///
+/// Every listing is then checked by connecting to it.
+fn may_list(caller: Option<IpAddr>, ip: IpAddr) -> Result<(), &'static str> {
+    let ip = ip.to_canonical();
+    let caller = caller.map(|c| c.to_canonical());
+    let never = match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_unspecified() || v.is_link_local() || v.is_multicast() || v.is_broadcast() || o[0] == 0 || o[0] >= 240
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_unspecified() || v.is_multicast() || (s[0] & 0xffc0) == 0xfe80 || (s[..6].iter().all(|x| *x == 0) && !v.is_loopback())
+        }
+    };
+    if never {
+        return Err("that address cannot be listed");
+    }
+    if ip.is_loopback() {
+        return if caller.is_some_and(|c| c.is_loopback()) { Ok(()) } else { Err("a loopback address cannot be listed") };
+    }
+    match caller {
+        Some(c) if c == ip => Ok(()),
+        Some(c) if on_own_network(c) && public(ip) => Ok(()),
+        Some(_) => Err("a node can only list its own address"),
+        // No caller address (embedded without connection info): only public
+        // addresses, and only those that answer.
+        None if public(ip) => Ok(()),
+        None => Err("a node can only list its own address"),
+    }
+}
+
+/// An address on the public internet: not private, shared, loopback,
+/// link-local, documentation or otherwise reserved.
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(on_own_network(ip)
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18))
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            !(on_own_network(ip)
+                || v.is_multicast()
+                || s[..6].iter().all(|x| *x == 0)
+                || (s[0] == 0x2001 && s[1] == 0xdb8)
+                || (s[0] == 0x64 && s[1] == 0xff9b)
+                || s[0] == 0x2002)
+        }
+    }
+}
+
 /// List a hop-network node, renew its listing, or take it off.
 ///
-/// A listing costs proof of work and lasts ten minutes. Where the relay can
-/// see who is calling, a node may only list the address it is calling from,
-/// so nobody can list someone else's machine or fill the list with addresses
-/// they do not hold. (Behind a reverse proxy the relay sees only the proxy,
-/// and this check is skipped.)
+/// A listing costs proof of work and lasts ten minutes. A node may only list
+/// the address it is calling from (see [`may_list`] for a relay's own
+/// network), so nobody can list someone else's machine or fill the list with
+/// addresses they do not hold, and the relay checks the node answers there.
 async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request) -> Response {
     if !r.cfg.nodes {
         return StatusCode::NOT_FOUND.into_response();
@@ -510,15 +616,8 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     if !fresh(a.ts) {
         return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
     }
-    // A caller on the relay's own network (the computer hosting it, or one
-    // beside it) reaches it without passing the router, so its own address
-    // says nothing about the public one others will dial: take its word.
-    let local = caller.is_some_and(on_own_network);
-    if let Some(c) = caller
-        && !local
-        && c != ip
-    {
-        return (StatusCode::FORBIDDEN, "a node can only list its own address").into_response();
+    if let Err(why) = may_list(caller, ip) {
+        return (StatusCode::FORBIDDEN, why).into_response();
     }
     let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
@@ -529,12 +628,14 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
     }
     // A node nobody can reach (behind a router that does not forward the
-    // port) would break every circuit that picks it: check before listing.
+    // port) would break every circuit that picks it: check before listing,
+    // whoever is asking.
     if !a.leave
-        && caller.is_some()
-        && !local
         && let Some(Ok(sock)) = a.node.addr.strip_prefix("tcp://").map(str::parse::<SocketAddr>)
-        && !matches!(tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(sock)).await, Ok(Ok(_)))
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(SocketAddr::new(ip, sock.port()))).await,
+            Ok(Ok(_))
+        )
     {
         return (StatusCode::UNPROCESSABLE_ENTITY, "this node cannot be reached from outside").into_response();
     }
@@ -579,6 +680,21 @@ async fn turn_creds(State(r): State<Shared>, headers: HeaderMap, body: Bytes) ->
     }
     if !media_pow(&r, &headers, &body).await {
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    }
+    // The same solved stamp, sent again within its window, is refused.
+    {
+        let mut seen = r.turn_stamps.lock();
+        let now = Relay::now() as u64;
+        if seen.len() >= MAX_TURN_STAMPS / 2 {
+            seen.retain(|_, t| now.abs_diff(*t) <= MEDIA_STAMP_WINDOW_SECS);
+        }
+        if seen.len() >= MAX_TURN_STAMPS {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let key: [u8; 16] = body[..16].try_into().unwrap_or_default();
+        if seen.insert(key, ts).is_some() {
+            return (StatusCode::CONFLICT, "request already answered").into_response();
+        }
     }
     match turn.credentials() {
         Ok(c) => {
@@ -627,7 +743,9 @@ async fn fetch(State(r): State<Shared>, body: Bytes) -> Response {
 }
 
 async fn takedown(State(r): State<Shared>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let Some(token) = &r.cfg.admin_token else { return StatusCode::NOT_FOUND.into_response() };
+    // A blank token (an empty flag or config field) is no token: takedown
+    // stays off rather than open to "Bearer ".
+    let Some(token) = r.cfg.admin_token.as_deref().filter(|t| !t.trim().is_empty()) else { return StatusCode::NOT_FOUND.into_response() };
     let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -669,8 +787,24 @@ async fn metrics(State(r): State<Shared>) -> String {
     )
 }
 
+/// Live connections at once. Each holds a place in the stream of new blobs.
+pub const MAX_WS_SESSIONS: u64 = 10_000;
+/// How long one message to a live connection may take. A client that reads
+/// slower than this is cut off (it catches up with /v1/fetch): otherwise it
+/// would hold every blob posted meanwhile in memory.
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn ws(State(r): State<Shared>, up: WebSocketUpgrade) -> Response {
+    if r.metrics.ws_clients.load(Ordering::Relaxed) >= MAX_WS_SESSIONS {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     up.max_message_size(64 * 1024).on_upgrade(move |sock| ws_session(r, sock))
+}
+
+/// Send one message, or give up on a client that does not take it in time.
+async fn ws_send<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, msg: &WsServerMsg) -> bool {
+    let out = postcard::to_stdvec(msg).unwrap_or_default();
+    matches!(tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(Message::Binary(out.into()))).await, Ok(Ok(())))
 }
 
 async fn ws_session(r: Shared, sock: WebSocket) {
@@ -697,8 +831,7 @@ async fn ws_session(r: Shared, sock: WebSocket) {
                     }
                     Ok(WsClientMsg::Unsubscribe(m)) => { for x in m { subs.remove(&x); } }
                     Ok(WsClientMsg::Ping(n)) => {
-                        let out = postcard::to_stdvec(&WsServerMsg::Pong(n)).unwrap_or_default();
-                        if sink.send(Message::Binary(out.into())).await.is_err() { break; }
+                        if !ws_send(&mut sink, &WsServerMsg::Pong(n)).await { break; }
                     }
                     Err(_) => break,
                 }
@@ -706,8 +839,7 @@ async fn ws_session(r: Shared, sock: WebSocket) {
             blob = rx.recv() => {
                 match blob {
                     Ok(b) if subs.contains(&b.mailbox) => {
-                        let out = postcard::to_stdvec(&WsServerMsg::Blob((*b).clone())).unwrap_or_default();
-                        if sink.send(Message::Binary(out.into())).await.is_err() { break; }
+                        if !ws_send(&mut sink, &WsServerMsg::Blob((*b).clone())).await { break; }
                     }
                     Ok(_) => {}
                     // Slow consumer: it will catch up via /v1/fetch using its cursors.
@@ -727,4 +859,50 @@ pub fn quiet_media_logs(filter: tracing_subscriber::EnvFilter) -> tracing_subscr
     ["turn", "stun", "str0m", "str0m_proto", "webrtc_util", "webrtc"]
         .into_iter()
         .fold(filter, |f, target| f.add_directive(format!("{target}=warn").parse().expect("valid directive")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn who_may_list_which_node_address() {
+        let lan = Some(ip("192.168.1.20"));
+        let lo = Some(ip("127.0.0.1"));
+        let outside = Some(ip("8.8.4.4"));
+        // Its own address, from anywhere.
+        for (c, a) in [(lan, "192.168.1.20"), (outside, "8.8.4.4"), (lo, "127.0.0.1"), (Some(ip("::ffff:192.168.1.20")), "192.168.1.20")] {
+            assert!(may_list(c, ip(a)).is_ok(), "{c:?} {a}");
+        }
+        // From the relay's own network, the router's public address (a
+        // relay hosted at home, its owner's node behind the same router).
+        assert!(may_list(lan, ip("8.8.8.8")).is_ok());
+        assert!(may_list(lo, ip("8.8.8.8")).is_ok());
+        // Never: someone else's address, other machines on the relay's
+        // network, loopback from elsewhere, metadata, any, reserved.
+        for (c, a) in [
+            (outside, "8.8.8.8"),
+            (outside, "192.168.1.20"),
+            (lan, "192.168.1.1"),
+            (lan, "10.0.0.1"),
+            (lan, "127.0.0.1"),
+            (lan, "::1"),
+            (outside, "127.0.0.1"),
+            (lan, "169.254.169.254"),
+            (lo, "169.254.169.254"),
+            (lo, "0.0.0.0"),
+            (lan, "::"),
+            (lan, "198.51.100.7"),
+            (lan, "224.0.0.1"),
+            (None, "127.0.0.1"),
+            (None, "10.0.0.1"),
+        ] {
+            assert!(may_list(c, ip(a)).is_err(), "{c:?} may list {a}");
+        }
+        assert!(may_list(None, ip("8.8.8.8")).is_ok());
+    }
 }

@@ -227,7 +227,7 @@ impl NetHub {
         if let Some(b) = *cache.lock() {
             return Ok(b);
         }
-        let b = client.info().await?.pow_bits.min(28);
+        let b = client.info().await?.pow_bits;
         *cache.lock() = Some(b);
         Ok(b)
     }
@@ -237,7 +237,7 @@ impl NetHub {
         self.check_open()?;
         let (client, cache) = self.client(relay);
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits.min(28));
+        *cache.lock() = Some(info.pow_bits);
         Ok(info)
     }
 
@@ -248,8 +248,8 @@ impl NetHub {
         let (client, cache) = self.client(relay);
         let host = client.media_host().ok_or_else(|| RelayError::Url("not reachable for media".into()))?;
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits.min(28));
-        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits.min(28)).await?) } else { None };
+        *cache.lock() = Some(info.pow_bits);
+        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits).await?) } else { None };
         Ok((host, creds, info.sfu))
     }
 
@@ -353,10 +353,20 @@ impl Drop for Inner {
 async fn catch_up(inner: &Inner, client: &RelayClient, mailboxes: &[MailboxId]) -> Result<(), RelayError> {
     let mut cursors: HashMap<MailboxId, u64> =
         mailboxes.iter().map(|m| (*m, (inner.cursors)(&client.base, m))).collect();
+    // Fewer blobs per answer if a relay's answers run past what this client
+    // reads (an older relay that does not stop at a byte budget).
+    let mut limit = 1000;
     for chunk in mailboxes.chunks(256) {
         loop {
-            let req = FetchRequest { wants: chunk.iter().map(|m| (*m, cursors[m])).collect(), limit: 1000 };
-            let resp = client.fetch(&req).await?;
+            let req = FetchRequest { wants: chunk.iter().map(|m| (*m, cursors[m])).collect(), limit };
+            let resp = match client.fetch(&req).await {
+                Ok(r) => r,
+                Err(RelayError::TooLarge(_)) if limit > 1 => {
+                    limit = (limit / 8).max(1);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             for b in resp.blobs {
                 let c = cursors.get_mut(&b.mailbox).expect("requested");
                 *c = (*c).max(b.seq);
@@ -388,7 +398,7 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow_bits: Arc<Mutex<
     loop {
         let result: Result<(), RelayError> = async {
             if pow_bits.lock().is_none() {
-                *pow_bits.lock() = Some(client.info().await?.pow_bits.min(28));
+                *pow_bits.lock() = Some(client.info().await?.pow_bits);
             }
             let mut ws = client.connect_ws().await?;
             let mut subscribed: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();

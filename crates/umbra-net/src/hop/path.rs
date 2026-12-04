@@ -13,7 +13,8 @@ fn network(addr: &str) -> Option<Vec<u8>> {
         Some(rest) => rest.split(']').next()?,
         None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
     };
-    match host.parse::<IpAddr>().ok()? {
+    // An IPv4 address written as IPv4-mapped IPv6 is the same network.
+    match host.parse::<IpAddr>().ok()?.to_canonical() {
         // Loopback addresses (tests, several nodes on one machine) are told
         // apart by the whole address.
         IpAddr::V4(a) if a.is_loopback() => None,
@@ -81,13 +82,28 @@ pub fn select_path(
     if exits.is_empty() {
         return Err(HopError::NoExit);
     }
-    // Try each exit in turn; fill the rest of the path greedily around it.
+    let mut best = 0;
+    // Through the guard if any path can be made with it first; only if none
+    // can, without it.
+    if let Some(g) = guard {
+        match build(&pool, &exits, hops, Some(g)) {
+            Ok(p) => return Ok(p),
+            Err(n) => best = n,
+        }
+    }
+    build(&pool, &exits, hops, None).map_err(|n| short(n.max(best)))
+}
+
+/// Try each exit in turn and fill the rest of the path greedily around it.
+/// With `entry`, the path must start there (with one hop, the entry has to
+/// be the exit). Returns the longest partial path's length on failure.
+fn build(pool: &[&NodeDescriptor], exits: &[&NodeDescriptor], hops: usize, entry: Option<&NodeDescriptor>) -> Result<Vec<NodeDescriptor>, usize> {
     let mut best = 0;
     for exit in exits {
         let mut path: Vec<&NodeDescriptor> = Vec::with_capacity(hops);
         let mut nets: HashSet<Vec<u8>> = HashSet::new();
         let mut used: HashSet<[u8; 32]> = HashSet::new();
-        let take = |n: &'_ &NodeDescriptor, nets: &mut HashSet<Vec<u8>>, used: &mut HashSet<[u8; 32]>| {
+        let take = |n: &NodeDescriptor, nets: &mut HashSet<Vec<u8>>, used: &mut HashSet<[u8; 32]>| {
             if used.contains(&n.id()) {
                 return false;
             }
@@ -98,18 +114,25 @@ pub fn select_path(
             }
             used.insert(n.id())
         };
-        if !take(&exit, &mut nets, &mut used) {
+        if let Some(g) = entry {
+            // With one hop the exit is also the entry; with more, the guard
+            // cannot also be the exit.
+            if (hops == 1) != (g.id() == exit.id()) {
+                continue;
+            }
+        }
+        if !take(exit, &mut nets, &mut used) {
             continue;
         }
-        // With one hop the exit is also the entry.
         if hops > 1
-            && let Some(g) = guard
-            && g.id() != exit.id()
-            && take(&g, &mut nets, &mut used)
+            && let Some(g) = entry
         {
+            if !take(g, &mut nets, &mut used) {
+                continue;
+            }
             path.push(g);
         }
-        for n in &pool {
+        for n in pool {
             if path.len() + 1 >= hops {
                 break;
             }
@@ -123,7 +146,7 @@ pub fn select_path(
         }
         best = best.max(path.len());
     }
-    Err(short(best))
+    Err(best)
 }
 
 #[cfg(test)]

@@ -84,13 +84,48 @@ fn is_internal(ip: IpAddr) -> bool {
                 || v.is_documentation()
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
                 || o[0] == 0
+                // IETF protocol assignments, benchmarking, reserved.
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
         }
         IpAddr::V6(v) => {
             if let Some(m) = v.to_ipv4_mapped() {
                 return is_internal(IpAddr::V4(m));
             }
             let s = v.segments();
-            v.is_loopback() || v.is_unspecified() || v.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+            // ::, ::1 and IPv4-compatible addresses; NAT64 and 6to4, which
+            // lead to IPv4 addresses (the operator's own among them).
+            s[..6].iter().all(|x| *x == 0)
+                || (s[0] == 0x64 && s[1] == 0xff9b)
+                || s[0] == 0x2002
+                || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Loopback and "any" addresses, however written: never a relay target.
+fn is_self(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => v.is_loopback() || v.octets()[0] == 0,
+        IpAddr::V6(v) => v.segments()[..6].iter().all(|x| *x == 0),
+    }
+}
+
+/// An address on a private network (a relay serving a LAN, or a test on
+/// loopback), as opposed to the public internet. Documentation and
+/// reserved ranges are not LAN addresses.
+fn is_lan(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_loopback() || v.is_private() || v.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -99,6 +134,20 @@ fn is_internal(ip: IpAddr) -> bool {
 struct GuardConn {
     inner: tokio::net::UdpSocket,
     allow_internal: bool,
+    public_ip: IpAddr,
+    ports: (u16, u16),
+}
+
+impl GuardConn {
+    fn blocked(&self, target: SocketAddr) -> bool {
+        let ip = target.ip().to_canonical();
+        // This machine: only another allocation of this server (two people
+        // who both need TURN), never its other services.
+        if ip == self.public_ip.to_canonical() {
+            return !(self.ports.0..=self.ports.1).contains(&target.port());
+        }
+        is_self(ip) || (!self.allow_internal && is_internal(ip))
+    }
 }
 
 #[async_trait]
@@ -116,7 +165,7 @@ impl Conn for GuardConn {
         Conn::send(&self.inner, buf).await
     }
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
-        if !self.allow_internal && is_internal(target.ip()) {
+        if self.blocked(target) {
             return Ok(buf.len());
         }
         Conn::send_to(&self.inner, buf, target).await
@@ -171,7 +220,7 @@ impl RelayAddressGenerator for GuardedRelay {
             };
             let Ok(sock) = tokio::net::UdpSocket::bind(SocketAddr::new(any, port)).await else { continue };
             let addr = SocketAddr::new(self.public_ip, port);
-            return Ok((Arc::new(GuardConn { inner: sock, allow_internal: self.allow_internal }), addr));
+            return Ok((Arc::new(GuardConn { inner: sock, allow_internal: self.allow_internal, public_ip: self.public_ip, ports: self.ports }), addr));
         }
         Err(turn::Error::ErrMaxRetriesExceeded)
     }
@@ -190,8 +239,9 @@ impl Turn {
         let port = conn.local_addr()?.port();
         let secret = hex::encode(umbra_crypto::random_bytes::<32>());
         // A relay on a private or loopback address (a LAN or a test) has to
-        // forward to such addresses; a public one never does.
-        let allow_internal = is_internal(cfg.public_ip);
+        // forward to such addresses; a public one never does. Only the
+        // operator's configured address decides this, never a caller's.
+        let allow_internal = is_lan(cfg.public_ip);
         let server = Server::new(ServerConfig {
             conn_configs: vec![ConnConfig {
                 conn,
@@ -722,11 +772,21 @@ mod tests {
 
     #[test]
     fn internal_addresses_are_recognised() {
-        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.9", "172.16.5.5", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"] {
+        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.9", "172.16.5.5", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "198.18.0.1", "198.19.255.1", "240.0.0.1", "192.0.0.8", "64:ff9b::a00:1", "2002:7f00:1::1", "::127.0.0.1", "::ffff:127.0.0.2"] {
             assert!(is_internal(a.parse().unwrap()), "{a}");
         }
-        for a in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "2606:4700::1111"] {
+        for a in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "2606:4700::1111", "198.20.0.1"] {
             assert!(!is_internal(a.parse().unwrap()), "{a}");
+        }
+        // Which public addresses make a LAN relay (one allowed to reach private peers).
+        for a in ["127.0.0.1", "192.168.1.5", "10.0.0.2", "fd00::5"] {
+            assert!(is_lan(a.parse().unwrap()), "{a}");
+        }
+        for a in ["203.0.113.5", "198.51.100.1", "8.8.8.8", "240.0.0.1", "2606:4700::1111"] {
+            assert!(!is_lan(a.parse().unwrap()), "{a}");
+        }
+        for a in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] {
+            assert!(is_self(a.parse().unwrap()), "{a}");
         }
     }
 }

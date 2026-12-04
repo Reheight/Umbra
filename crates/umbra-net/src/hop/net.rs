@@ -175,6 +175,29 @@ fn host_port(relay: &str) -> Option<(String, u16)> {
     RelayClient::new(relay, reqwest::Client::new(), None).host_port()
 }
 
+/// What a relay URL adds to this node's exit list: only web relays, and
+/// (outside tests) none on loopback or a private network. A community could
+/// otherwise name a member's own machine or router as one of its relays.
+/// The node checks again, on the resolved address, before connecting.
+fn exit_target(relay: &str, allow_internal: bool) -> Option<(String, u16)> {
+    let u = url::Url::parse(relay).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let internal = match u.host()? {
+        url::Host::Ipv4(ip) => super::node::is_internal(ip.into()),
+        url::Host::Ipv6(ip) => super::node::is_internal(ip.into()),
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+    };
+    if internal && !allow_internal {
+        return None;
+    }
+    host_port(relay)
+}
+
 impl HopNet {
     /// Start the local proxy and, if asked to, this device's node. Must be
     /// called inside a Tokio runtime.
@@ -263,7 +286,8 @@ impl HopNet {
         let mut relays: Vec<String> = urls.iter().map(|u| u.trim_end_matches('/').to_owned()).collect();
         relays.sort();
         relays.dedup();
-        self.inner.exit.set(relays.iter().filter_map(|r| host_port(r)));
+        let allow_internal = self.inner.cfg.allow_internal;
+        self.inner.exit.set(relays.iter().filter_map(|r| exit_target(r, allow_internal)));
         let mut cur = self.inner.relays.lock();
         if *cur != relays {
             *cur = relays;
@@ -378,7 +402,7 @@ impl HopNet {
                 for r in relays {
                     let c = RelayClient::new(&r, http.clone(), None);
                     if let Ok(info) = c.info().await {
-                        let _ = c.announce_node(node.descriptor(&addr).into(), true, info.pow_bits.min(28)).await;
+                        let _ = c.announce_node(node.descriptor(&addr).into(), true, info.pow_bits).await;
                     }
                 }
             });
@@ -579,7 +603,7 @@ async fn public_ip(http: &reqwest::Client, relay: &str) -> Result<IpAddr, RelayE
     if !r.status().is_success() {
         return Err(RelayError::Status(r.status().as_u16()));
     }
-    r.json::<Ip>().await?.ip.parse().map_err(|_| RelayError::Url("the relay gave no address".into()))
+    crate::relay::json_capped::<Ip>(r, 4096).await?.ip.parse().map_err(|_| RelayError::Url("the relay gave no address".into()))
 }
 
 /// List this device's node with every relay in use, and keep it listed.
@@ -615,7 +639,7 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
                     }
                 };
                 tried = Some(addr.clone());
-                client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits.min(28)).await?;
+                client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits).await?;
                 Ok(addr)
             }
             .await;

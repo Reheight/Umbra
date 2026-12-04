@@ -54,12 +54,23 @@ struct Args {
     /// Last UDP port TURN may relay from.
     #[arg(long, env = "UMBRA_RELAY_TURN_MAX_PORT", default_value_t = 49999)]
     turn_max_port: u16,
-    /// Storage cap in megabytes; the oldest blobs are dropped to make room. 0 = none.
+    /// Storage cap in megabytes; the oldest blobs are dropped to make room.
+    /// 0 = none with --db; without --db (blobs in memory) 0 means the
+    /// default of 2048, since memory cannot be left unbounded.
     #[arg(long, env = "UMBRA_RELAY_MAX_MB", default_value_t = 0)]
     max_mb: u64,
     /// Refuse attachment chunks. Messages, joins and calls still work.
     #[arg(long, env = "UMBRA_RELAY_NO_FILES")]
     no_files: bool,
+}
+
+/// The storage cap for an in-memory relay when none is given (as the desktop
+/// app's hosted relay uses).
+const IN_MEMORY_DEFAULT_MB: u64 = 2048;
+
+/// The storage cap to run with: blobs kept in memory always have one.
+fn storage_cap_mb(db: Option<&std::path::Path>, max_mb: u64) -> u64 {
+    if db.is_none() && max_mb == 0 { IN_MEMORY_DEFAULT_MB } else { max_mb }
 }
 
 #[tokio::main]
@@ -75,6 +86,10 @@ async fn main() -> anyhow::Result<()> {
         Some(listen) => Some(SfuConfig { listen, public_ip: need_ip()? }),
         None => None,
     };
+    let max_mb = storage_cap_mb(a.db.as_deref(), a.max_mb);
+    if max_mb != a.max_mb {
+        tracing::info!(max_mb, "no --db: blobs are kept in memory, capped at {max_mb} MB (set --max-mb to change)");
+    }
     let relay = Relay::new(RelayConfig {
         name: a.name,
         db_path: a.db,
@@ -84,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
         policy_url: a.policy_url,
         turn,
         sfu,
-        max_total_bytes: a.max_mb * 1024 * 1024,
+        max_total_bytes: max_mb.saturating_mul(1024 * 1024),
         files: !a.no_files,
         ..Default::default()
     })?;
@@ -99,4 +114,17 @@ async fn main() -> anyhow::Result<()> {
     });
     serve(listener, relay).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blobs_in_memory_always_have_a_cap() {
+        assert_eq!(storage_cap_mb(None, 0), IN_MEMORY_DEFAULT_MB);
+        assert_eq!(storage_cap_mb(None, 100), 100);
+        assert_eq!(storage_cap_mb(Some(std::path::Path::new("relay.db")), 0), 0, "on disk, 0 still means no cap");
+        assert_eq!(storage_cap_mb(Some(std::path::Path::new("relay.db")), 500), 500);
+    }
 }

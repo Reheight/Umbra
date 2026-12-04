@@ -86,7 +86,13 @@ impl ExitPolicy {
 
     /// Where an exit to `host` really connects.
     pub fn target(&self, host: &str) -> String {
-        if self.local.read().contains(&host.trim().to_ascii_lowercase()) { "127.0.0.1".into() } else { host.to_owned() }
+        if self.is_local(host) { "127.0.0.1".into() } else { host.to_owned() }
+    }
+
+    /// Whether `host` is this computer by the owner's own say-so (a relay it
+    /// hosts): the one case where an exit may connect to loopback.
+    pub fn is_local(&self, host: &str) -> bool {
+        self.local.read().contains(&host.trim().to_ascii_lowercase())
     }
 
     pub fn keys(&self) -> Vec<[u8; 32]> {
@@ -131,6 +137,36 @@ pub struct Node {
     extended: AtomicU64,
     exits: AtomicU64,
     cells: AtomicU64,
+    /// Circuit openings already seen under this node's key.
+    seen: parking_lot::Mutex<SeenCreates>,
+}
+
+/// Most circuit openings remembered. The layer keys come from the opening
+/// alone, so a recorded one sent again would rebuild a circuit with the same
+/// keys and counters: it is refused while remembered. The oldest are
+/// forgotten first; the key itself lasts only until the node stops.
+const SEEN_CREATES: usize = 1 << 18;
+
+#[derive(Default)]
+struct SeenCreates {
+    set: HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl SeenCreates {
+    /// Remember `h`; false if it was already remembered.
+    fn insert(&mut self, h: [u8; 32]) -> bool {
+        if !self.set.insert(h) {
+            return false;
+        }
+        self.order.push_back(h);
+        if self.order.len() > SEEN_CREATES
+            && let Some(old) = self.order.pop_front()
+        {
+            self.set.remove(&old);
+        }
+        true
+    }
 }
 
 enum ExitEvent {
@@ -165,6 +201,8 @@ fn dialable(addr: &str, allow_internal: bool) -> bool {
     allow_internal || !is_internal(ip)
 }
 
+/// Addresses a node must never connect to on someone else's say-so: this
+/// machine, its owner's networks, and ranges that are not the public internet.
 pub(crate) fn is_internal(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -175,16 +213,54 @@ pub(crate) fn is_internal(ip: IpAddr) -> bool {
                 || v.is_unspecified()
                 || v.is_broadcast()
                 || v.is_multicast()
+                || o[0] == 0
+                // Shared address space (carrier-grade NAT).
                 || (o[0] == 100 && (64..128).contains(&o[1]))
+                // IETF protocol assignments, benchmarking, reserved.
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
         }
-        IpAddr::V6(v) => match v.to_ipv4_mapped() {
-            Some(m) => is_internal(IpAddr::V4(m)),
-            None => {
-                let s = v.segments();
-                v.is_loopback() || v.is_unspecified() || v.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        IpAddr::V6(v) => {
+            if let Some(m) = v.to_ipv4_mapped() {
+                return is_internal(IpAddr::V4(m));
             }
-        },
+            let s = v.segments();
+            let embedded = |hi: u16, lo: u16| is_internal(IpAddr::V4(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo))));
+            // ::, ::1 and the old IPv4-compatible form.
+            if s[..6].iter().all(|x| *x == 0) {
+                return true;
+            }
+            // NAT64 (well-known prefix): the IPv4 address it stands for.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return embedded(s[6], s[7]);
+            }
+            // 6to4: the IPv4 address in bits 16..48.
+            if s[0] == 0x2002 {
+                return embedded(s[1], s[2]);
+            }
+            v.is_multicast()
+                // Unique local, link-local, local-use NAT64.
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+        }
     }
+}
+
+/// Where an exit may connect for `host:port`. Every address the name
+/// resolves to is checked, and the connection goes to one of those checked
+/// addresses: never a second lookup, which a hostile name server could
+/// answer differently.
+async fn exit_addr(host: &str, port: u16, allow_internal: bool) -> Result<std::net::SocketAddr, EndReason> {
+    let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+        Ok(Ok(a)) => a.collect(),
+        _ => return Err(EndReason::Unreachable),
+    };
+    if !allow_internal && addrs.iter().any(|a| is_internal(a.ip())) {
+        return Err(EndReason::NotAllowed);
+    }
+    addrs.first().copied().ok_or(EndReason::Unreachable)
 }
 
 impl Node {
@@ -201,6 +277,7 @@ impl Node {
             extended: AtomicU64::new(0),
             exits: AtomicU64::new(0),
             cells: AtomicU64::new(0),
+            seen: parking_lot::Mutex::new(SeenCreates::default()),
         })
     }
 
@@ -271,6 +348,9 @@ impl Node {
         let (mut r, mut w) = tokio::io::split(io);
         let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_cell(&mut r)).await.map_err(|_| HopError::Timeout)??;
         let Cell::Create(create) = first else { return Err(HopError::Protocol) };
+        if !self.seen.lock().insert(umbra_crypto::hash(&[b"umbra-hop-create-seen", &create])) {
+            return Err(HopError::Refused("circuit opening replayed"));
+        }
         let keys = onion::accept(&self.onion, &create).map_err(|_| HopError::Handshake)?;
         write_cell(&mut w, &Cell::Created(*keys.confirm())).await?;
         self.circuits.fetch_add(1, Ordering::Relaxed);
@@ -316,7 +396,8 @@ impl Node {
                                         Some(Relay::End(EndReason::NotAllowed))
                                     } else {
                                         self.exits.fetch_add(1, Ordering::Relaxed);
-                                        tokio::spawn(exit_stream(msg.stream, self.cfg.exit.target(&host), port, ev_tx.clone()));
+                                        let inside = self.cfg.allow_internal || self.cfg.exit.is_local(&host);
+                                        tokio::spawn(exit_stream(msg.stream, self.cfg.exit.target(&host), port, inside, ev_tx.clone()));
                                         None
                                     }
                                 }
@@ -328,7 +409,8 @@ impl Node {
                                         Some(Relay::End(EndReason::NotAllowed))
                                     } else {
                                         self.exits.fetch_add(1, Ordering::Relaxed);
-                                        tokio::spawn(exit_datagrams(msg.stream, self.cfg.exit.target(&host), port, ev_tx.clone()));
+                                        let inside = self.cfg.allow_internal || self.cfg.exit.is_local(&host);
+                                        tokio::spawn(exit_datagrams(msg.stream, self.cfg.exit.target(&host), port, inside, ev_tx.clone()));
                                         None
                                     }
                                 }
@@ -437,8 +519,15 @@ impl Node {
 }
 
 /// One connection out to a relay, for the last hop of a circuit.
-async fn exit_stream(stream: u16, host: String, port: u16, ev: mpsc::Sender<ExitEvent>) {
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await;
+async fn exit_stream(stream: u16, host: String, port: u16, allow_internal: bool, ev: mpsc::Sender<ExitEvent>) {
+    let addr = match exit_addr(&host, port, allow_internal).await {
+        Ok(a) => a,
+        Err(reason) => {
+            let _ = ev.send(ExitEvent::Closed { stream, reason }).await;
+            return;
+        }
+    };
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await;
     let Ok(Ok(s)) = conn else {
         let _ = ev.send(ExitEvent::Closed { stream, reason: EndReason::Unreachable }).await;
         return;
@@ -478,9 +567,15 @@ async fn exit_stream(stream: u16, host: String, port: u16, ev: mpsc::Sender<Exit
 
 /// One datagram path out to a relay's media port, for the last hop of a
 /// circuit. The socket only ever talks to that one address.
-async fn exit_datagrams(stream: u16, host: String, port: u16, ev: mpsc::Sender<ExitEvent>) {
+async fn exit_datagrams(stream: u16, host: String, port: u16, allow_internal: bool, ev: mpsc::Sender<ExitEvent>) {
+    let addr = match exit_addr(&host, port, allow_internal).await {
+        Ok(a) => a,
+        Err(reason) => {
+            let _ = ev.send(ExitEvent::Closed { stream, reason }).await;
+            return;
+        }
+    };
     let open = async {
-        let addr = tokio::net::lookup_host((host.as_str(), port)).await.ok()?.next()?;
         let local: std::net::SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
         let s = tokio::net::UdpSocket::bind(local).await.ok()?;
         s.connect(addr).await.ok()?;
@@ -541,11 +636,11 @@ mod tests {
 
     #[test]
     fn nodes_are_not_a_way_into_private_networks() {
-        for a in ["tcp://127.0.0.1:1", "tcp://10.0.0.5:22", "tcp://192.168.1.1:80", "tcp://169.254.169.254:80", "tcp://100.64.0.1:1", "tcp://[::1]:1", "tcp://[fd00::1]:1", "tcp://[::ffff:10.0.0.1]:1", "tcp://0.0.0.0:1"] {
+        for a in ["tcp://127.0.0.1:1", "tcp://10.0.0.5:22", "tcp://192.168.1.1:80", "tcp://169.254.169.254:80", "tcp://100.64.0.1:1", "tcp://[::1]:1", "tcp://[fd00::1]:1", "tcp://[::ffff:10.0.0.1]:1", "tcp://0.0.0.0:1", "tcp://[64:ff9b::7f00:1]:1", "tcp://[2002:c0a8:101::1]:1", "tcp://[::127.0.0.1]:1", "tcp://198.18.0.1:1", "tcp://240.0.0.1:1", "tcp://192.0.0.8:1"] {
             assert!(!dialable(a, false), "{a}");
             assert!(dialable(a, true), "{a}");
         }
-        for a in ["tcp://203.0.113.9:7711", "tcp://[2001:db8::1]:7711"] {
+        for a in ["tcp://203.0.113.9:7711", "tcp://[2001:db8::1]:7711", "tcp://[64:ff9b::808:808]:1", "tcp://[2002:808:808::1]:1"] {
             assert!(dialable(a, false), "{a}");
         }
         // Names could resolve to anything.

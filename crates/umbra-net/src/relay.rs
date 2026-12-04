@@ -27,6 +27,114 @@ pub enum RelayError {
     Url(String),
     #[error("networking is off: {0}")]
     Blocked(String),
+    #[error("proof of work: {0}")]
+    Pow(String),
+    #[error("decode: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The relay's answer ran past what this kind of answer can honestly be.
+    #[error("the relay's answer is larger than {0} bytes")]
+    TooLarge(usize),
+}
+
+/// Largest answers read from a relay, by kind. A relay is not trusted to
+/// keep its answers small: past these the answer is dropped unread.
+const INFO_MAX: usize = 64 * 1024;
+const SMALL_MAX: usize = 16 * 1024;
+const SFU_ANSWER_MAX: usize = 256 * 1024;
+/// A full node list: the most a relay hands out, each at its largest.
+const NODES_MAX: usize = 2000 * (1216 + 96 + 32 * umbra_proto::relay_api::NODE_MAX_EXITS + 64) + 64;
+/// One stored blob in a fetch answer, at the largest a relay takes (2 MiB
+/// of chunk plus padding), with its mailbox, sequence number and lengths.
+const FETCH_PER_BLOB: usize = 2 * 1024 * 1024 + 4096 + 64;
+/// However many blobs were asked for, no fetch answer is read past this.
+/// Current relays stop well short of it and say there is more.
+const FETCH_MAX: usize = 64 * 1024 * 1024;
+
+/// How much of a fetch answer to read for `limit` blobs.
+pub fn fetch_cap(limit: u32) -> usize {
+    (limit.clamp(1, 2000) as usize * FETCH_PER_BLOB + 1024).min(FETCH_MAX)
+}
+
+/// Read a response body, but no more than `max` bytes of it.
+pub(crate) async fn body_capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, RelayError> {
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return Err(RelayError::TooLarge(max));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        if out.len() + chunk.len() > max {
+            return Err(RelayError::TooLarge(max));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn json_capped<T: serde::de::DeserializeOwned>(r: reqwest::Response, max: usize) -> Result<T, RelayError> {
+    Ok(serde_json::from_slice(&body_capped(r, max).await?)?)
+}
+
+/// The most proof of work this client does for one request. A relay can
+/// advertise any difficulty; past this it is refused rather than attempted
+/// (each bit doubles the work, and 64 would never finish). Relays hosted
+/// from the app allow at most this many.
+pub const MAX_POW_BITS: u32 = 24;
+/// Longest one proof of work may run before it is abandoned.
+const POW_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// Stops the solver when the request that wanted it goes away.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The same search as [`pow::solve`], but it gives up when `stop` is set or
+/// `deadline` passes.
+fn solve_bounded(tag: &[u8; 32], body: &[u8], bits: u32, stop: &std::sync::atomic::AtomicBool, deadline: std::time::Instant) -> Option<u64> {
+    let bh = pow::body_hash(body);
+    let mut nonce = u64::from_le_bytes(umbra_crypto::random_bytes());
+    loop {
+        for _ in 0..4096 {
+            let h = umbra_crypto::hash(&[b"umbra-pow-v1", tag, &bh, &nonce.to_le_bytes()]);
+            if leading_zero_bits(&h) >= bits {
+                return Some(nonce);
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
+fn leading_zero_bits(h: &[u8; 32]) -> u32 {
+    let mut n = 0;
+    for b in h {
+        if *b != 0 {
+            return n + b.leading_zeros();
+        }
+        n += 8;
+    }
+    n
+}
+
+/// Solve a relay's proof of work off the async runtime: refused above
+/// [`MAX_POW_BITS`], abandoned after [`POW_TIME_LIMIT`] or as soon as the
+/// caller stops waiting.
+pub async fn solve_pow(tag: [u8; 32], body: std::sync::Arc<Vec<u8>>, bits: u32) -> Result<u64, RelayError> {
+    if bits > MAX_POW_BITS {
+        return Err(RelayError::Pow(format!("the relay asks for {bits} bits, more than the {MAX_POW_BITS} this client will do")));
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel = CancelOnDrop(stop.clone());
+    let deadline = std::time::Instant::now() + POW_TIME_LIMIT;
+    let nonce = tokio::task::spawn_blocking(move || solve_bounded(&tag, &body, bits, &stop, deadline))
+        .await
+        .map_err(|e| RelayError::Pow(e.to_string()))?;
+    nonce.ok_or_else(|| RelayError::Pow("gave up: it took too long".into()))
 }
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -99,16 +207,13 @@ impl RelayClient {
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
-        Ok(r.json().await?)
+        json_capped(r, INFO_MAX).await
     }
 
     /// Write a blob, solving the relay's proof of work off the async runtime.
     pub async fn post(&self, mailbox: MailboxId, blob: Vec<u8>, pow_bits: u32) -> Result<u64, RelayError> {
         let blob = std::sync::Arc::new(blob);
-        let b2 = blob.clone();
-        let nonce = tokio::task::spawn_blocking(move || pow::solve(&mailbox, &b2, pow_bits))
-            .await
-            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let nonce = solve_pow(mailbox, blob.clone(), pow_bits).await?;
         let r = self
             .http
             .post(format!("{}/v1/mbox/{}", self.dial, hex::encode(mailbox)))
@@ -119,7 +224,7 @@ impl RelayClient {
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
-        let resp: PostResponse = postcard::from_bytes(&r.bytes().await?)?;
+        let resp: PostResponse = postcard::from_bytes(&body_capped(r, SMALL_MAX).await?)?;
         Ok(resp.seq)
     }
 
@@ -133,16 +238,13 @@ impl RelayClient {
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
-        Ok(postcard::from_bytes(&r.bytes().await?)?)
+        Ok(postcard::from_bytes(&body_capped(r, fetch_cap(req.limit)).await?)?)
     }
 
     /// POST to a media endpoint with proof of work over the body.
     async fn media_post(&self, path: &str, body: Vec<u8>, pow_bits: u32) -> Result<reqwest::Response, RelayError> {
         let body = std::sync::Arc::new(body);
-        let b2 = body.clone();
-        let nonce = tokio::task::spawn_blocking(move || pow::solve(&MEDIA_POW_TAG, &b2, pow_bits))
-            .await
-            .map_err(|e| RelayError::Proxy(e.to_string()))?;
+        let nonce = solve_pow(MEDIA_POW_TAG, body.clone(), pow_bits).await?;
         let r = self.http.post(format!("{}{path}", self.dial)).header(POW_HEADER, nonce.to_string()).body(body.as_ref().clone()).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
@@ -153,14 +255,14 @@ impl RelayClient {
     /// Time-limited credentials for the relay's TURN server.
     pub async fn turn_credentials(&self, pow_bits: u32) -> Result<TurnCreds, RelayError> {
         let stamp = media_stamp(umbra_proto::now_ms() / 1000, umbra_crypto::random_bytes::<8>());
-        Ok(self.media_post("/v1/turn", stamp.to_vec(), pow_bits).await?.json().await?)
+        json_capped(self.media_post("/v1/turn", stamp.to_vec(), pow_bits).await?, SMALL_MAX).await
     }
 
     /// Join a forwarding room with an SDP offer. Returns the SDP answer.
     pub async fn sfu_join(&self, room: &[u8; 32], sid: &str, offer: &str, pow_bits: u32) -> Result<String, RelayError> {
         let body = serde_json::to_vec(&SfuJoin { sid: sid.to_owned(), offer: offer.to_owned(), ts: umbra_proto::now_ms() / 1000 })
             .map_err(|e| RelayError::Proxy(e.to_string()))?;
-        let a: SfuAnswer = self.media_post(&format!("/v1/sfu/{}", hex::encode(room)), body, pow_bits).await?.json().await?;
+        let a: SfuAnswer = json_capped(self.media_post(&format!("/v1/sfu/{}", hex::encode(room)), body, pow_bits).await?, SFU_ANSWER_MAX).await?;
         Ok(a.answer)
     }
 
@@ -168,11 +270,9 @@ impl RelayClient {
     /// next ten minutes, or (`leave`) take it off.
     pub async fn announce_node(&self, node: NodeEntry, leave: bool, pow_bits: u32) -> Result<(), RelayError> {
         let body = postcard::to_stdvec(&NodeAnnounce { ts: umbra_proto::now_ms() / 1000, node, leave }).expect("serializable");
-        let b2 = body.clone();
-        let nonce = tokio::task::spawn_blocking(move || pow::solve(&NODES_POW_TAG, &b2, pow_bits))
-            .await
-            .map_err(|e| RelayError::Proxy(e.to_string()))?;
-        let r = self.http.post(format!("{}/v1/nodes", self.dial)).header(POW_HEADER, nonce.to_string()).body(body).send().await?;
+        let body = std::sync::Arc::new(body);
+        let nonce = solve_pow(NODES_POW_TAG, body.clone(), pow_bits).await?;
+        let r = self.http.post(format!("{}/v1/nodes", self.dial)).header(POW_HEADER, nonce.to_string()).body(body.as_ref().clone()).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
@@ -185,7 +285,7 @@ impl RelayClient {
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
-        Ok(postcard::from_bytes(&r.bytes().await?)?)
+        Ok(postcard::from_bytes(&body_capped(r, NODES_MAX).await?)?)
     }
 
     /// Host and port of the relay, as a hop-network exit is asked for it.
@@ -276,6 +376,18 @@ pub async fn fetch_text(socks5: Option<&str>, url: &str, max: usize) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_solver_matches_the_relay_and_stops() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let far = std::time::Instant::now() + Duration::from_secs(60);
+        let n = solve_bounded(&[7; 32], b"body", 10, &stop, far).unwrap();
+        assert!(pow::verify(&[7; 32], b"body", n, 10), "a nonce the relay accepts");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(solve_bounded(&[7; 32], b"body", 64, &stop, far), None, "stops when told");
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(solve_bounded(&[7; 32], b"body", 64, &gone, std::time::Instant::now()), None, "stops at the deadline");
+    }
 
     #[test]
     fn proxy_addresses_are_normalised_or_refused() {
