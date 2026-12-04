@@ -525,12 +525,13 @@ impl Mls {
         {
             return Err(CryptoError::Mls("welcome is for another group".into()));
         }
-        let group = staged.into_group(&self.provider).map_err(mls_err)?;
-        // Verify every member's identity binding before trusting the group.
-        for m in group.members() {
+        // Verify every member's identity binding before trusting the group,
+        // and before anything is written: a refused Welcome must leave no
+        // group behind, or a later honest Welcome for the same id would fail.
+        for m in staged.members() {
             LeafBinding::check_leaf(&m.credential, m.signature_key.as_slice())?;
         }
-        Ok(group)
+        staged.into_group(&self.provider).map_err(mls_err)
     }
 
     pub fn encrypt(&self, group: &mut MlsGroup, id: &MlsIdentity, data: &[u8]) -> Result<Vec<u8>, CryptoError> {

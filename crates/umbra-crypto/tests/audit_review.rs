@@ -56,3 +56,40 @@ fn a01_a_members_proposal_does_not_ride_along_in_anothers_commit() {
     assert_eq!(ga.epoch(), gb.epoch());
     assert_eq!(ga.epoch(), gc.epoch());
 }
+
+/// A-05: a Welcome into a group that holds a leaf with a bad identity binding
+/// is refused, and leaves nothing behind: a later, honest Welcome for the
+/// same group id still works.
+#[test]
+fn a05_a_refused_welcome_leaves_no_group_behind() {
+    use openmls::prelude::*;
+    use umbra_crypto::mls::CIPHERSUITE;
+    let gid = b"group-a05";
+    let (a, x) = (client(), client());
+    // a's leaf carries someone else's credential: its binding does not match
+    // a's leaf key. OpenMLS itself does not care.
+    let other = client();
+    let forged = CredentialWithKey {
+        credential: other.id.credential.credential.clone(),
+        signature_key: a.id.credential.signature_key.clone(),
+    };
+    let cfg = MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .build();
+    let mut bad =
+        MlsGroup::new_with_group_id(&a.mls.provider, &a.id.signer, &cfg, GroupId::from_slice(gid), forged).unwrap();
+    let kp = a.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0;
+    let out = a.mls.add_members(&mut bad, &a.id, &[kp]).unwrap();
+    assert!(x.mls.join_expecting(out.welcome.as_ref().unwrap(), gid).is_err(), "bad binding accepted");
+    assert!(x.mls.load_group(gid).unwrap().is_none(), "a refused Welcome left the group in storage");
+
+    // An honest Welcome for the same group id still goes through.
+    let h = client();
+    let mut good = h.mls.create_group(&h.id, gid).unwrap();
+    let kp = h.mls.parse_key_package(&x.mls.key_package(&x.id).unwrap()).unwrap().0;
+    let out = h.mls.add_members(&mut good, &h.id, &[kp]).unwrap();
+    let gx = x.mls.join_expecting(out.welcome.as_ref().unwrap(), gid).expect("honest welcome");
+    assert!(x.mls.member_ids(&gx).contains(&h.id.member_id));
+}
