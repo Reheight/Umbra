@@ -664,6 +664,8 @@ impl State {
             return Err(Reject::Outranked);
         }
         let granted = match action {
+            // @everyone stores what an older client's role becomes, so judge that.
+            Action::EditRole { id, perms, .. } if *id == EVERYONE_ROLE => perms.upgrade_legacy(),
             Action::CreateRole { perms, .. } | Action::EditRole { perms, .. } => *perms,
             _ => Perms::empty(),
         };

@@ -301,3 +301,23 @@ fn b09_a_low_moderator_cannot_ban_a_departed_higher_member() {
     assert_eq!(c.act(None, Action::Ban { member: boss, reason: String::new() }), None);
     assert_eq!(c.act(None, Action::Ban { member: peer, reason: String::new() }), None);
 }
+
+// ================================================================ B-10
+
+#[test]
+fn b10_editing_everyone_cannot_grant_bits_added_after_the_check() {
+    let mut c = C::new(1);
+    // The owner takes VIDEO and SPEAK away from everyone.
+    let base = Perms::default_everyone() - Perms::VIDEO - Perms::SPEAK;
+    assert_eq!(c.act(None, Action::EditRole { id: EVERYONE_ROLE, name: String::new(), color: 0, perms: base }), None);
+    let r = c.role(40, Perms::MANAGE_ROLES);
+    c.give(0, r);
+    // A role manager writes @everyone without any v3 bit: stored, it
+    // would be upgraded to include VIDEO and SPEAK, which they lack.
+    let legacy = Perms::SEND_MESSAGES | Perms::INVITE;
+    let res = c.act(Some(0), Action::EditRole { id: EVERYONE_ROLE, name: String::new(), color: 0, perms: legacy });
+    assert!(matches!(res, Some(Reject::MissingPerm(_))), "{res:?}");
+    assert!(!c.st().roles[&EVERYONE_ROLE].perms.intersects(Perms::VIDEO | Perms::SPEAK));
+    // Within what they hold, still fine.
+    assert_eq!(c.act(Some(0), Action::EditRole { id: EVERYONE_ROLE, name: String::new(), color: 0, perms: base - Perms::INVITE }), None);
+}
