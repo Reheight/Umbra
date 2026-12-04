@@ -175,6 +175,29 @@ fn host_port(relay: &str) -> Option<(String, u16)> {
     RelayClient::new(relay, reqwest::Client::new(), None).host_port()
 }
 
+/// What a relay URL adds to this node's exit list: only web relays, and
+/// (outside tests) none on loopback or a private network. A community could
+/// otherwise name a member's own machine or router as one of its relays.
+/// The node checks again, on the resolved address, before connecting.
+fn exit_target(relay: &str, allow_internal: bool) -> Option<(String, u16)> {
+    let u = url::Url::parse(relay).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let internal = match u.host()? {
+        url::Host::Ipv4(ip) => super::node::is_internal(ip.into()),
+        url::Host::Ipv6(ip) => super::node::is_internal(ip.into()),
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+    };
+    if internal && !allow_internal {
+        return None;
+    }
+    host_port(relay)
+}
+
 impl HopNet {
     /// Start the local proxy and, if asked to, this device's node. Must be
     /// called inside a Tokio runtime.
@@ -263,7 +286,8 @@ impl HopNet {
         let mut relays: Vec<String> = urls.iter().map(|u| u.trim_end_matches('/').to_owned()).collect();
         relays.sort();
         relays.dedup();
-        self.inner.exit.set(relays.iter().filter_map(|r| host_port(r)));
+        let allow_internal = self.inner.cfg.allow_internal;
+        self.inner.exit.set(relays.iter().filter_map(|r| exit_target(r, allow_internal)));
         let mut cur = self.inner.relays.lock();
         if *cur != relays {
             *cur = relays;
