@@ -146,9 +146,17 @@ fn random_name(prefix: &str) -> String {
     format!("{prefix}-{}", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// Enroll another way to unlock this profile on this machine.
+/// Enroll another way to unlock this profile on this machine. `passphrase`
+/// is the current passphrase: an unlocked session alone cannot add one.
 #[tauri::command]
-pub async fn enroll_method(s: State<'_, AppState>, window: WebviewWindow, kind: SlotKind, label: String) -> R<MethodDto> {
+pub async fn enroll_method(
+    s: State<'_, AppState>,
+    window: WebviewWindow,
+    kind: SlotKind,
+    label: String,
+    passphrase: String,
+) -> R<MethodDto> {
+    let passphrase = Zeroizing::new(passphrase);
     let c = core(&s).await?;
     if c.required_key().map_err(e)?.is_some() {
         return Err("a hardware key is required for every unlock, so other methods are disabled".into());
@@ -186,7 +194,7 @@ pub async fn enroll_method(s: State<'_, AppState>, window: WebviewWindow, kind: 
         SlotKind::Passphrase => return Err("the passphrase is always enrolled".into()),
     };
     let cleanup = params.clone();
-    match c.add_slot(&label, params, &secret) {
+    match c.add_slot(&passphrase, &label, params, &secret) {
         Ok(id) => {
             let slots = c.slots().map_err(e)?;
             Ok(dto(find(&slots, id)?))
@@ -251,8 +259,15 @@ pub async fn set_key_required(
     Ok(())
 }
 
+/// `current` is the current passphrase, `passphrase` the new one.
 #[tauri::command]
-pub async fn change_passphrase(s: State<'_, AppState>, window: WebviewWindow, passphrase: String) -> R<()> {
+pub async fn change_passphrase(
+    s: State<'_, AppState>,
+    window: WebviewWindow,
+    current: String,
+    passphrase: String,
+) -> R<()> {
+    let current = Zeroizing::new(current);
     let passphrase = Zeroizing::new(passphrase);
     let c = core(&s).await?;
     let slots = c.slots().map_err(e)?;
@@ -260,5 +275,5 @@ pub async fn change_passphrase(s: State<'_, AppState>, window: WebviewWindow, pa
         Some(id) => Some(slot_secret(&window, find(&slots, id)?).await?),
         None => None,
     };
-    c.change_passphrase(&passphrase, second.as_deref()).await.map_err(e)
+    c.change_passphrase(&current, &passphrase, second.as_deref()).await.map_err(e)
 }

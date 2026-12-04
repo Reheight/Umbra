@@ -79,7 +79,17 @@ impl Persona {
         let inbox_secret = *kdf::derive::<32>(seed, b"umbra", b"persona/inbox");
         Self { seed: Zeroizing::new(*seed), sig, kem, inbox_secret }
     }
+}
 
+impl Drop for Persona {
+    fn drop(&mut self) {
+        // The seed is already `Zeroizing`; the inbox secret stays a plain
+        // public array so existing callers keep working.
+        zeroize::Zeroize::zeroize(&mut self.inbox_secret);
+    }
+}
+
+impl Persona {
     pub fn id(&self) -> [u8; 32] {
         self.sig.verifying_key().id()
     }

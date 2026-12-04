@@ -22,7 +22,7 @@ pub fn clear_if_unchanged(token: u32) -> bool {
 mod imp {
     use windows::{
         Win32::{
-            Foundation::{HANDLE, HGLOBAL},
+            Foundation::{GlobalFree, HANDLE, HGLOBAL},
             System::{
                 DataExchange::{
                     CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
@@ -72,14 +72,25 @@ mod imp {
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             let _ = GlobalUnlock(h);
-            SetClipboardData(format, Some(HANDLE(h.0))).map_err(|e| AuthError::Failed(e.to_string()))?;
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(h.0))) {
+                // Still ours: wipe and free it rather than leak a copy.
+                let p = GlobalLock(h) as *mut u8;
+                if !p.is_null() {
+                    std::ptr::write_bytes(p, 0, bytes.len());
+                    let _ = GlobalUnlock(h);
+                }
+                let _ = GlobalFree(Some(h));
+                return Err(AuthError::Failed(e.to_string()));
+            }
             Ok(())
         }
     }
 
     pub fn copy_secret(text: &str) -> Result<u32> {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut bytes: Vec<u8> = Vec::with_capacity(wide.len() * 2);
+        bytes.extend(wide.iter().flat_map(|u| u.to_le_bytes()));
+        zeroize::Zeroize::zeroize(&mut wide);
         let _cb = Clipboard::open()?;
         // SAFETY: the clipboard is open for this thread until `_cb` drops.
         let res = unsafe {

@@ -250,7 +250,8 @@ pub enum Incoming {
     /// A commit the caller refused for now. It can be merged later with
     /// [`Mls::merge_held`] as long as no other commit was merged meanwhile.
     Held(HeldCommit),
-    /// A proposal was stored for a later commit.
+    /// A standalone proposal. Umbra never uses them, so it is dropped: it
+    /// is not stored, and no later commit of ours can carry it.
     Proposal,
     /// A message we sent, echoed back to us. Skip it.
     Own,
@@ -357,6 +358,7 @@ impl Mls {
         id: &MlsIdentity,
         key_packages: &[KeyPackage],
     ) -> Result<CommitOut, CryptoError> {
+        self.drop_proposals(group)?;
         let (commit, welcome, _) = group.add_members(&self.provider, &id.signer, key_packages).map_err(mls_err)?;
         Ok(CommitOut {
             commit: commit.to_bytes().map_err(mls_err)?,
@@ -374,8 +376,10 @@ impl Mls {
         id: &MlsIdentity,
         key_packages: &[KeyPackage],
     ) -> Result<CommitOut, CryptoError> {
+        self.drop_proposals(group)?;
         let bundle = group
             .commit_builder()
+            .consume_proposal_store(false)
             .propose_adds(key_packages.iter().cloned())
             .load_psks(self.provider.storage())
             .map_err(mls_err)?
@@ -414,6 +418,7 @@ impl Mls {
         if leaves.is_empty() {
             return Err(CryptoError::Mls("no such member".into()));
         }
+        self.drop_proposals(group)?;
         let (commit, welcome, _) = group.remove_members(&self.provider, &id.signer, &leaves).map_err(mls_err)?;
         Ok(CommitOut {
             commit: commit.to_bytes().map_err(mls_err)?,
@@ -439,6 +444,7 @@ impl Mls {
         if leaves.is_empty() {
             return Err(CryptoError::Mls("no such leaf".into()));
         }
+        self.drop_proposals(group)?;
         let (commit, welcome, _) = group.remove_members(&self.provider, &id.signer, &leaves).map_err(mls_err)?;
         Ok(CommitOut {
             commit: commit.to_bytes().map_err(mls_err)?,
@@ -448,10 +454,18 @@ impl Mls {
 
     /// Key rotation for post-compromise security.
     pub fn self_update(&self, group: &mut MlsGroup, id: &MlsIdentity) -> Result<CommitOut, CryptoError> {
+        self.drop_proposals(group)?;
         let bundle = group
             .self_update(&self.provider, &id.signer, LeafNodeParameters::default())
             .map_err(mls_err)?;
         Ok(CommitOut { commit: bundle.commit().to_bytes().map_err(mls_err)?, welcome: None })
+    }
+
+    /// Forget any queued proposals (a store written before proposals were
+    /// refused may still hold some), so OpenMLS, whose commits take in the
+    /// whole proposal store by default, cannot fold them into our commit.
+    fn drop_proposals(&self, group: &mut MlsGroup) -> Result<(), CryptoError> {
+        group.clear_pending_proposals(self.provider.storage()).map_err(mls_err)
     }
 
     pub fn merge_pending(&self, group: &mut MlsGroup) -> Result<(), CryptoError> {
@@ -511,12 +525,13 @@ impl Mls {
         {
             return Err(CryptoError::Mls("welcome is for another group".into()));
         }
-        let group = staged.into_group(&self.provider).map_err(mls_err)?;
-        // Verify every member's identity binding before trusting the group.
-        for m in group.members() {
+        // Verify every member's identity binding before trusting the group,
+        // and before anything is written: a refused Welcome must leave no
+        // group behind, or a later honest Welcome for the same id would fail.
+        for m in staged.members() {
             LeafBinding::check_leaf(&m.credential, m.signature_key.as_slice())?;
         }
-        Ok(group)
+        staged.into_group(&self.provider).map_err(mls_err)
     }
 
     pub fn encrypt(&self, group: &mut MlsGroup, id: &MlsIdentity, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
@@ -590,10 +605,9 @@ impl Mls {
                 let _ = before;
                 self.merge_held(group, held)
             }
-            ProcessedMessageContent::ProposalMessage(p) => {
-                group.store_pending_proposal(self.provider.storage(), *p).map_err(mls_err)?;
-                Ok(Incoming::Proposal)
-            }
+            // Never stored: a stored proposal would ride along in our next
+            // commit, under our authority, without any of the checks above.
+            ProcessedMessageContent::ProposalMessage(_) => Ok(Incoming::Proposal),
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => Ok(Incoming::Proposal),
             // Our own commit, echoed back by the ordering relay: it won the
             // race for this epoch, so merge it now.

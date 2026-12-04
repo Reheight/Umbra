@@ -14,7 +14,7 @@ use tauri::{
     ipc::{InvokeBody, Request, Response},
 };
 use tauri_plugin_notification::NotificationExt;
-use umbra_core::{Core, Prefs};
+use umbra_core::{Core, NotifyMode, Prefs};
 use umbra_crypto::kdf::PassphraseParams;
 use zeroize::Zeroizing;
 
@@ -168,12 +168,37 @@ pub async fn copy_secret(text: String) -> R<u64> {
 
 // ---------------------------------------------------------------- notifications
 
-/// Show a desktop notification. The UI decides what may be shown (see the
-/// notification preference); `attention` also flashes the taskbar button.
+/// The one body text Private mode may use besides "New message".
+const DIRECT_TEXT: &str = "You have a new mention or direct message";
+
+/// What a notification may show under `mode` (`None`: locked). The webview
+/// composes the text, but the notification preference is enforced here:
+/// in Private mode no name or message text gets through whatever it sends.
+fn notification(mode: Option<NotifyMode>, title: String, body: String) -> Option<(String, String)> {
+    match mode? {
+        NotifyMode::Off => None,
+        NotifyMode::Private => {
+            let body = if body == DIRECT_TEXT { DIRECT_TEXT } else { "New message" };
+            Some(("Umbra".into(), body.into()))
+        }
+        NotifyMode::Full => Some((title.chars().take(80).collect(), body.chars().take(200).collect())),
+    }
+}
+
+/// Show a desktop notification. The UI decides when to notify, but what the
+/// notification may say follows the profile's preference (see
+/// [`notification`]); `attention` also flashes the taskbar button.
 #[tauri::command]
-pub async fn notify(app: AppHandle, window: WebviewWindow, title: String, body: String, attention: bool) -> R<()> {
-    let title: String = title.chars().take(80).collect();
-    let body: String = body.chars().take(200).collect();
+pub async fn notify(
+    app: AppHandle,
+    window: WebviewWindow,
+    s: State<'_, AppState>,
+    title: String,
+    body: String,
+    attention: bool,
+) -> R<()> {
+    let mode = s.core.read().await.as_ref().map(|c| c.prefs().notifications);
+    let Some((title, body)) = notification(mode, title, body) else { return Ok(()) };
     app.notification().builder().title(title).body(body).show().map_err(e)?;
     if attention && !window.is_focused().unwrap_or(true) {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
@@ -278,6 +303,21 @@ mod tests {
         assert_eq!(lock_reason(&prefs(0, true), 0, false, true, false), Some("system"));
         assert_eq!(lock_reason(&prefs(0, true), 0, true, false, false), Some("system"));
         assert_eq!(lock_reason(&prefs(0, false), 0, true, true, false), None);
+    }
+
+    /// Manual check: in Private mode nothing the webview passes (names,
+    /// message text) reaches the notification; Off and locked show nothing.
+    #[test]
+    fn private_notifications_never_carry_content() {
+        let leak = ("Mallory in Secret Club".to_string(), "the launch code is 1234".to_string());
+        let (t, b) = notification(Some(NotifyMode::Private), leak.0.clone(), leak.1.clone()).unwrap();
+        assert_eq!(t, "Umbra");
+        assert_eq!(b, "New message");
+        let (_, b) = notification(Some(NotifyMode::Private), "x".into(), DIRECT_TEXT.into()).unwrap();
+        assert_eq!(b, DIRECT_TEXT);
+        assert!(notification(Some(NotifyMode::Off), leak.0.clone(), leak.1.clone()).is_none());
+        assert!(notification(None, leak.0.clone(), leak.1.clone()).is_none(), "locked");
+        assert_eq!(notification(Some(NotifyMode::Full), leak.0.clone(), leak.1.clone()), Some(leak));
     }
 
     #[test]

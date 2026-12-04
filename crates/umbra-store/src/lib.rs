@@ -389,6 +389,18 @@ impl Store {
             if !create {
                 return Err(StoreError::Corrupt);
             }
+            // A store that was ever created has a `schema` row in `meta` (and
+            // usually data). With its key slots gone it must not be "created"
+            // again under whatever passphrase is typed.
+            let used: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta) OR EXISTS(SELECT 1 FROM kv) OR EXISTS(SELECT 1 FROM messages)
+                     OR EXISTS(SELECT 1 FROM ops) OR EXISTS(SELECT 1 FROM mls) OR EXISTS(SELECT 1 FROM files)",
+                [],
+                |r| r.get(0),
+            )?;
+            if used {
+                return Err(StoreError::Corrupt);
+            }
             let p = new_passphrase_params(params, None);
             let dek = SymKey::random();
             let wrapped = passphrase_kek(passphrase, &p, None)?.seal(b"umbra-dek", dek.as_bytes());
@@ -576,8 +588,17 @@ impl Store {
         Ok(false)
     }
 
+    /// Fail with [`StoreError::WrongKey`] unless `passphrase` (plus the
+    /// hardware-key secret when one is required) opens the passphrase slot.
+    /// Every change to the unlock methods goes through this first, so an
+    /// unlocked session alone cannot re-wrap the data key.
+    fn check_current(&self, passphrase: &str, second: Option<&[u8; 32]>) -> Result<()> {
+        if self.verify_passphrase(passphrase, second)? { Ok(()) } else { Err(StoreError::WrongKey) }
+    }
+
     /// Enroll another unlock method whose provider released `secret`.
-    pub fn add_slot(&self, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
+    /// `passphrase` is the current passphrase.
+    pub fn add_slot(&self, passphrase: &str, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
         if params.kind() == SlotKind::Passphrase {
             return Err(StoreError::Policy("use change_passphrase for the passphrase".into()));
         }
@@ -586,6 +607,7 @@ impl Store {
                 "a hardware key is required for every unlock, so other methods are disabled".into(),
             ));
         }
+        self.check_current(passphrase, None)?;
         let wrapped = secret_kek(secret).seal(b"umbra-dek", self.key.as_bytes());
         insert_slot(&self.conn.lock(), label, &params, &wrapped)
     }
@@ -603,19 +625,23 @@ impl Store {
         Ok(())
     }
 
-    /// Re-wrap the data key under a new passphrase.
-    pub fn change_passphrase(&self, new: &str, params: kdf::PassphraseParams) -> Result<()> {
-        self.change_passphrase_with(new, params, None)
+    /// Re-wrap the data key under a new passphrase. `current` must open the
+    /// passphrase slot.
+    pub fn change_passphrase(&self, current: &str, new: &str, params: kdf::PassphraseParams) -> Result<()> {
+        self.change_passphrase_with(current, new, params, None)
     }
 
     /// As [`Self::change_passphrase`]; `second` must be the hardware-key
-    /// secret when a key is required.
+    /// secret when a key is required. Both are checked against the current
+    /// passphrase slot before anything is re-wrapped.
     pub fn change_passphrase_with(
         &self,
+        current: &str,
         new: &str,
         params: kdf::PassphraseParams,
         second: Option<&[u8; 32]>,
     ) -> Result<()> {
+        self.check_current(current, second)?;
         let p = new_passphrase_params(params, self.required_key()?);
         let wrapped = passphrase_kek(new, &p, second)?.seal(b"umbra-dek", self.key.as_bytes());
         let c = self.conn.lock();
@@ -628,6 +654,8 @@ impl Store {
 
     /// Require hardware key `slot` together with the passphrase for every
     /// unlock. Removes every other method, and the key alone stops working.
+    /// `passphrase` must be the current passphrase (it is checked with
+    /// `secret`, which only matters if a key is already required).
     pub fn require_key(
         &self,
         passphrase: &str,
@@ -635,6 +663,7 @@ impl Store {
         slot: i64,
         secret: &[u8; 32],
     ) -> Result<()> {
+        self.check_current(passphrase, Some(secret))?;
         let c = self.conn.lock();
         let slots = load_slots(&c)?;
         let Some((_, wrapped)) = slots.iter().find(|(s, _)| s.id == slot && s.params.kind() == SlotKind::Fido2) else {
@@ -654,26 +683,24 @@ impl Store {
         Ok(())
     }
 
-    /// Back to "any method unlocks". With `secret`, the hardware key stays
-    /// enrolled as a standalone method; without it, the key is removed.
+    /// Back to "any method unlocks". `passphrase` and `secret` must be the
+    /// current passphrase and the required key's secret, and the key stays
+    /// enrolled as a standalone method (remove it with [`Self::remove_slot`]).
+    /// Without `secret` the current credentials cannot be proven, so nothing
+    /// changes.
     pub fn relax_key(&self, passphrase: &str, params: kdf::PassphraseParams, secret: Option<&[u8; 32]>) -> Result<()> {
         let Some(slot) = self.required_key()? else { return Ok(()) };
+        let Some(secret) = secret else { return Err(StoreError::NeedsHardwareKey(slot)) };
+        self.check_current(passphrase, Some(secret))?;
         let p = new_passphrase_params(params, None);
         let w = passphrase_kek(passphrase, &p, None)?.seal(b"umbra-dek", self.key.as_bytes());
         let c = self.conn.lock();
         let tx = c.unchecked_transaction()?;
         delete_passphrase_slots(&tx)?;
-        match secret {
-            Some(s) => {
-                tx.execute(
-                    "UPDATE key_slots SET wrapped=?1 WHERE id=?2",
-                    params![secret_kek(s).seal(b"umbra-dek", self.key.as_bytes()), slot],
-                )?;
-            }
-            None => {
-                tx.execute("DELETE FROM key_slots WHERE id=?1", params![slot])?;
-            }
-        }
+        tx.execute(
+            "UPDATE key_slots SET wrapped=?1 WHERE id=?2",
+            params![secret_kek(secret).seal(b"umbra-dek", self.key.as_bytes()), slot],
+        )?;
         insert_slot(&tx, "Passphrase", &p, &w)?;
         tx.commit()?;
         Ok(())
@@ -1410,7 +1437,7 @@ mod tests {
         assert!(matches!(Store::open(&p, "wrong", PassphraseParams::TEST), Err(StoreError::WrongKey)));
         let s = Store::open(&p, "correct horse", PassphraseParams::TEST).unwrap();
         assert_eq!(s.get::<String>("greeting").unwrap().unwrap(), "hello");
-        s.change_passphrase("new pass", PassphraseParams::TEST).unwrap();
+        s.change_passphrase("correct horse", "new pass", PassphraseParams::TEST).unwrap();
         drop(s);
         let s = Store::open(&p, "new pass", PassphraseParams::TEST).unwrap();
         assert_eq!(s.get::<String>("greeting").unwrap().unwrap(), "hello");
@@ -1430,9 +1457,9 @@ mod tests {
         {
             let s = Store::open(&p, "pass-one", t).unwrap();
             s.put("x", &1u32).unwrap();
-            dev_id = s.add_slot("This device", SlotParams::Device { account: "a".into() }, &dev).unwrap();
+            dev_id = s.add_slot("pass-one", "This device", SlotParams::Device { account: "a".into() }, &dev).unwrap();
             fido_id = s
-                .add_slot("Key", SlotParams::Fido2 { credential_id: vec![1], salt: [2; 32], rp_id: "umbra".into() }, &fido)
+                .add_slot("pass-one", "Key", SlotParams::Fido2 { credential_id: vec![1], salt: [2; 32], rp_id: "umbra".into() }, &fido)
                 .unwrap();
             assert!(s.remove_slot(1).is_err(), "passphrase slot must stay");
         }
@@ -1448,7 +1475,7 @@ mod tests {
         let s = Store::open(&p, "pass-one", t).unwrap();
         assert!(matches!(s.require_key("pass-one", t, fido_id, &dev), Err(StoreError::WrongKey)));
         s.require_key("pass-one", t, fido_id, &fido).unwrap();
-        assert!(s.add_slot("d", SlotParams::Device { account: "b".into() }, &dev).is_err());
+        assert!(s.add_slot("pass-one", "d", SlotParams::Device { account: "b".into() }, &dev).is_err());
         drop(s);
         assert!(matches!(Store::open(&p, "pass-one", t), Err(StoreError::NeedsHardwareKey(id)) if id == fido_id));
         assert!(matches!(Store::open_with(&p, Unlock::Secret { slot: fido_id, secret: &fido }, t), Err(StoreError::WrongKey)));
@@ -1456,7 +1483,7 @@ mod tests {
         let both = Unlock::Passphrase { passphrase: "pass-one", second: Some(&fido) };
         let s = Store::open_with(&p, both, t).unwrap();
         assert_eq!(s.get::<u32>("x").unwrap(), Some(1));
-        s.change_passphrase_with("pass-two", t, Some(&fido)).unwrap();
+        s.change_passphrase_with("pass-one", "pass-two", t, Some(&fido)).unwrap();
         s.relax_key("pass-two", t, Some(&fido)).unwrap();
         drop(s);
         assert!(Store::open(&p, "pass-two", t).is_ok());

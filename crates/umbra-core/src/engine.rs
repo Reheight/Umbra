@@ -2552,12 +2552,13 @@ impl Core {
         self.restart_net().await
     }
 
-    /// `second` is the hardware-key secret when a key is required.
-    pub async fn change_passphrase(&self, new: &str, second: Option<&[u8; 32]>) -> Result<()> {
+    /// `current` is the current passphrase; `second` is the hardware-key
+    /// secret when a key is required.
+    pub async fn change_passphrase(&self, current: &str, new: &str, second: Option<&[u8; 32]>) -> Result<()> {
         if new.chars().count() < 8 {
             return Err(CoreError::BadInput("passphrase must be at least 8 characters".into()));
         }
-        Ok(self.inner.store.change_passphrase_with(new, PassphraseParams::INTERACTIVE, second)?)
+        Ok(self.inner.store.change_passphrase_with(current, new, PassphraseParams::INTERACTIVE, second)?)
     }
 
     // ---- unlock methods ---------------------------------------------------
@@ -2572,8 +2573,9 @@ impl Core {
     }
 
     /// Enroll an unlock method whose provider released `secret`.
-    pub fn add_slot(&self, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
-        Ok(self.inner.store.add_slot(clean_name(label).as_str(), params, secret)?)
+    /// `passphrase` is the current passphrase.
+    pub fn add_slot(&self, passphrase: &str, label: &str, params: SlotParams, secret: &[u8; 32]) -> Result<i64> {
+        Ok(self.inner.store.add_slot(passphrase, clean_name(label).as_str(), params, secret)?)
     }
 
     pub fn remove_slot(&self, id: i64) -> Result<()> {
