@@ -641,7 +641,9 @@ async fn fetch(State(r): State<Shared>, body: Bytes) -> Response {
 }
 
 async fn takedown(State(r): State<Shared>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let Some(token) = &r.cfg.admin_token else { return StatusCode::NOT_FOUND.into_response() };
+    // A blank token (an empty flag or config field) is no token: takedown
+    // stays off rather than open to "Bearer ".
+    let Some(token) = r.cfg.admin_token.as_deref().filter(|t| !t.trim().is_empty()) else { return StatusCode::NOT_FOUND.into_response() };
     let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
