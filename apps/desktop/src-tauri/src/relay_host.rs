@@ -483,10 +483,13 @@ impl RelayHost {
 
     pub async fn takedown(&self, env_id: &str) -> Result<bool, String> {
         let id: [u8; 32] = umbra_crypto_hex(env_id).ok_or("an envelope ID is 64 hex characters")?;
+        // From the decoded ID, never the raw string: slicing that could cut
+        // through a multibyte character and panic with the lock held.
+        let short: String = id[..6].iter().map(|b| format!("{b:02x}")).collect();
         let mut i = self.inner.lock().await;
         let run = i.run.as_ref().ok_or("the relay is not running")?;
         let gone = run.relay.takedown(&id).map_err(e)?;
-        i.log("info", if gone { format!("Took down {}…", &env_id[..12]) } else { format!("No blob {}…", &env_id[..12]) });
+        i.log("info", if gone { format!("Took down {short}…") } else { format!("No blob {short}…") });
         Ok(gone)
     }
 }
@@ -763,6 +766,26 @@ mod tests {
         // The port is released, so it can start again at once.
         h.start().await.unwrap();
         assert!(h.status().await.running);
+        h.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A-11: an envelope ID with multibyte whitespace around it is valid once
+    /// trimmed, and logging it must not slice through a character (a panic
+    /// while the host's lock is held).
+    #[tokio::test]
+    async fn takedown_with_multibyte_whitespace_does_not_panic() {
+        let dir = std::env::temp_dir().join(format!("umbra-host-a11-{}", now_ms()));
+        let h = RelayHost::new(dir.clone());
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        h.save(HostConfig { port, ..Default::default() }).await.unwrap();
+        h.start().await.unwrap();
+        // Byte 12 falls inside the ideographic space (bytes 11..14).
+        let id = format!("{}\u{3000}{}", " ".repeat(11), "ab".repeat(32));
+        assert_eq!(h.takedown(&id).await, Ok(false));
         h.stop().await;
         let _ = std::fs::remove_dir_all(dir);
     }
