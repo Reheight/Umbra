@@ -37,7 +37,7 @@ The work was split so that the people writing tests never saw the implementation
 |---|---|---|---|---|
 | High | 12 | 12 | 0 | 0 |
 | Medium | 20 | 18 | 1 (M20) | 1 (M18) |
-| Low | 21 | 10 | 2 (L11, L19) | 9 |
+| Low | 21 | 10 | 2 (L11, L19 accepted) | 9 |
 
 Sources: **CR** = a clean-room test failed (spec-driven, no code read); **RV** = found by reading the code; **CR+RV** = found independently by both, which is the strongest evidence. "read" means confirmed by reading code, with no automated test.
 
@@ -109,7 +109,7 @@ The baseline (`scripts/check.ps1` on `v4`) was green. So every finding below got
 | L16 | `HybridSigningKey::sign` panics on a context over 242 bytes. All contexts are constants today. | RV (A-16) | **Open** (informational) |
 | L17 | Node descriptors publish per-relay exit hashes, so an admin who adds a unique relay URL learns members' IPs from the public directory. | RV (B-02b) | **Open**: needs a coarse exit flag or a public relay list (design) |
 | L18 | Re-auth checks don't count towards the unlock throttle, so an unlocked session can guess the passphrase at Argon2 speed. | found while fixing M3 | **Open** |
-| L19 | A DM's relay list can no longer be changed (DMs take no actions), so a DM opened by a device that later moves its public relay keeps the old relays. | side effect of M1 | **Decision needed**: allow `SetRelays` in DMs for the opener only? |
+| L19 | A DM's relay list can no longer be changed (DMs take no actions), so a DM opened by a device that later moves its public relay keeps the old relays. | side effect of M1 | **Accepted** (owner's decision): DMs stay closed to every action, `SetRelays` included |
 | L20 | Through a SOCKS proxy the proxy resolves names, so blocklist and exit checks see only the URL. A local non-Tor proxy could still reach the LAN. | found while fixing H6 | **Open** |
 | L21 | Clients don't filter internal addresses out of the downloaded node directory before dialling a first hop. | found while fixing H5 | **Open** |
 
