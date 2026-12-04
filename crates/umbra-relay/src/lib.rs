@@ -182,6 +182,11 @@ fn on_own_network(ip: IpAddr) -> bool {
 
 pub type Shared = Arc<Relay>;
 
+/// [`Relay::store`] refused a blob the operator took down.
+#[derive(Debug, thiserror::Error)]
+#[error("this blob was taken down")]
+pub struct TakenDown;
+
 impl Relay {
     pub fn new(cfg: RelayConfig) -> anyhow::Result<Shared> {
         let conn = match &cfg.db_path {
@@ -195,7 +200,8 @@ impl Relay {
                 mailbox BLOB NOT NULL, env_id BLOB NOT NULL UNIQUE,
                 ts INTEGER NOT NULL, blob BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS blobs_mb ON blobs (mailbox, seq);
-             CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);",
+             CREATE INDEX IF NOT EXISTS blobs_ts ON blobs (ts);
+             CREATE TABLE IF NOT EXISTS taken_down (env_id BLOB PRIMARY KEY);",
         )?;
         let (tx, _) = broadcast::channel(4096);
         let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(blob)), 0) FROM blobs", [], |r| r.get(0))?;
@@ -301,6 +307,9 @@ impl Relay {
         if let Ok(seq) = db.query_row("SELECT seq FROM blobs WHERE env_id=?1", params![env_id.to_vec()], |r| r.get::<_, i64>(0)) {
             return Ok((seq as u64, false));
         }
+        if db.query_row("SELECT 1 FROM taken_down WHERE env_id=?1", params![env_id.to_vec()], |_| Ok(())).is_ok() {
+            return Err(TakenDown.into());
+        }
         let cap = self.cfg.max_total_bytes;
         if cap > 0 && blob.len() as u64 > cap {
             anyhow::bail!("blob larger than the storage cap");
@@ -375,8 +384,11 @@ impl Relay {
         Ok(FetchResponse { blobs, more })
     }
 
+    /// Delete a blob and refuse it from now on: the same envelope posted
+    /// again is not stored. Returns whether a stored blob was deleted.
     pub fn takedown(&self, env_id: &[u8; 32]) -> anyhow::Result<bool> {
         let db = self.db.lock();
+        db.execute("INSERT OR IGNORE INTO taken_down (env_id) VALUES (?1)", params![env_id.to_vec()])?;
         let n = db.execute("DELETE FROM blobs WHERE env_id=?1", params![env_id.to_vec()])?;
         if n > 0 {
             self.metrics.takedowns.fetch_add(1, Ordering::Relaxed);
@@ -497,6 +509,7 @@ async fn post_blob(State(r): State<Shared>, Path(mb): Path<String>, headers: Hea
             r.metrics.posts.fetch_add(1, Ordering::Relaxed);
             bin(&PostResponse { seq })
         }
+        Ok(Err(e)) if e.is::<TakenDown>() => (StatusCode::GONE, "taken down").into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

@@ -146,3 +146,23 @@ async fn a07_a_stalled_websocket_client_is_cut_off() {
     assert_eq!(relay.stats().ws_clients, 0, "a client that stopped reading still holds its session after {:?}", t.elapsed());
     drop(s);
 }
+
+/// A-04: a takedown deleted the blob, but anyone holding it could post the
+/// same envelope again and it was stored and served anew. A taken-down
+/// envelope stays refused.
+#[tokio::test]
+async fn a04_taken_down_blob_cannot_be_posted_again() {
+    let (relay, addr) = spawn(RelayConfig { pow_bits: 0, admin_token: Some("tok".into()), ..Default::default() }).await;
+    let mb = [9u8; 32];
+    let blob = b"reported content".to_vec();
+    let path = format!("/v1/mbox/{}", hex::encode(mb));
+    assert_eq!(http(addr, "POST", &path, &[(POW_HEADER, "0".into())], &blob).await, 200);
+    let id = umbra_crypto::hash(&[&mb, &blob]);
+    assert_eq!(http(addr, "DELETE", &format!("/v1/admin/blob/{}", hex::encode(id)), &[("authorization", "Bearer tok".into())], b"").await, 204);
+    let again = http(addr, "POST", &path, &[(POW_HEADER, "0".into())], &blob).await;
+    assert!(!(200..300).contains(&again), "the taken-down blob was accepted again ({again})");
+    assert!(relay.store(mb, blob.clone()).is_err(), "Relay::store took it too");
+    assert!(relay.fetch(&FetchRequest { wants: vec![(mb, 0)], limit: 10 }).unwrap().blobs.is_empty(), "and serves it again");
+    // Other blobs in the mailbox are unaffected.
+    assert_eq!(http(addr, "POST", &path, &[(POW_HEADER, "0".into())], b"something else").await, 200);
+}
