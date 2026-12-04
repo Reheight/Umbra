@@ -9,6 +9,9 @@ use umbra_net::{
 use umbra_relay::{Relay, RelayConfig};
 
 async fn spawn_relay() -> String {
+    // Loopback stands for other machines here: relays on it are reached
+    // through hops, not directly as a relay on this computer would be.
+    umbra_net::hop::test_on_loopback(true);
     let relay = Relay::new(RelayConfig { pow_bits: 4, ..Default::default() }).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

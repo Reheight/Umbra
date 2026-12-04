@@ -31,12 +31,22 @@ impl Core {
     /// as such; with the network cut, nothing is asked.
     async fn probe_relays(&self, relays: &[String]) -> Vec<RelayCapsDto> {
         let net = self.net();
+        let relays: Vec<String> = relays.iter().take(6).cloned().collect();
+        // Through hops, there is no path to a relay before its list of
+        // relaying members is known; and building one takes a moment.
+        self.learn_hop_relays(&relays).await;
+        let infos = futures_util::future::join_all(relays.iter().map(|url| {
+            let net = net.clone();
+            async move {
+                match net {
+                    Some(n) => tokio::time::timeout(Duration::from_secs(20), n.info(url)).await.ok().and_then(|r| r.ok()),
+                    None => None,
+                }
+            }
+        }))
+        .await;
         let mut out = Vec::new();
-        for url in relays.iter().take(6) {
-            let info = match &net {
-                Some(n) => tokio::time::timeout(Duration::from_secs(5), n.info(url)).await.ok().and_then(|r| r.ok()),
-                None => None,
-            };
+        for (url, info) in relays.iter().zip(infos) {
             out.push(match info {
                 Some(i) => RelayCapsDto {
                     url: url.clone(),

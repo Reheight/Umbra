@@ -50,6 +50,10 @@ pub struct ExitPolicy {
     allowed: RwLock<HashSet<[u8; 32]>>,
     /// The same relays by host alone, for their media ports.
     hosts: RwLock<HashSet<[u8; 32]>>,
+    /// Hosts that are this computer (a relay it hosts, under its public
+    /// address): reached on loopback, since many routers cannot connect to
+    /// their own public address.
+    local: RwLock<HashSet<String>>,
 }
 
 impl ExitPolicy {
@@ -74,6 +78,15 @@ impl ExitPolicy {
 
     pub fn allows(&self, host: &str, port: u16) -> bool {
         self.allowed.read().contains(&exit_key(host, port))
+    }
+
+    pub fn set_local(&self, hosts: impl IntoIterator<Item = String>) {
+        *self.local.write() = hosts.into_iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    }
+
+    /// Where an exit to `host` really connects.
+    pub fn target(&self, host: &str) -> String {
+        if self.local.read().contains(&host.trim().to_ascii_lowercase()) { "127.0.0.1".into() } else { host.to_owned() }
     }
 
     pub fn keys(&self) -> Vec<[u8; 32]> {
@@ -303,7 +316,7 @@ impl Node {
                                         Some(Relay::End(EndReason::NotAllowed))
                                     } else {
                                         self.exits.fetch_add(1, Ordering::Relaxed);
-                                        tokio::spawn(exit_stream(msg.stream, host, port, ev_tx.clone()));
+                                        tokio::spawn(exit_stream(msg.stream, self.cfg.exit.target(&host), port, ev_tx.clone()));
                                         None
                                     }
                                 }
@@ -315,7 +328,7 @@ impl Node {
                                         Some(Relay::End(EndReason::NotAllowed))
                                     } else {
                                         self.exits.fetch_add(1, Ordering::Relaxed);
-                                        tokio::spawn(exit_datagrams(msg.stream, host, port, ev_tx.clone()));
+                                        tokio::spawn(exit_datagrams(msg.stream, self.cfg.exit.target(&host), port, ev_tx.clone()));
                                         None
                                     }
                                 }

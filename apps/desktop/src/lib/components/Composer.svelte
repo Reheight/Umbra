@@ -241,7 +241,7 @@
 				e.preventDefault();
 				app.editing = mine.id;
 			}
-		} else app.sendTyping();
+		}
 	}
 
 	function addFiles(list: FileList | null | undefined) {
@@ -340,6 +340,9 @@
 			oninput={() => {
 				grow();
 				track();
+				// Only real text counts: not arrow keys or shortcuts, and not
+				// clearing the box.
+				if (text.trim()) app.sendTyping();
 			}}
 			onkeydown={key}
 			onkeyup={(e) => {

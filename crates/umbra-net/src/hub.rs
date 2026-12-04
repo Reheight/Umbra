@@ -60,6 +60,11 @@ struct Inner {
     events: mpsc::Sender<NetEvent>,
     cursors: CursorFn,
     status: Mutex<HashMap<String, bool>>,
+    /// Relays on this computer, by the name communities use, with the
+    /// loopback address to reach them at.
+    local: Mutex<HashMap<String, String>>,
+    /// A client that uses no proxy, for relays on this computer.
+    direct: reqwest::Client,
     #[cfg(feature = "p2p")]
     p2p: Mutex<Option<crate::p2p::P2pHandle>>,
 }
@@ -93,6 +98,8 @@ impl NetHub {
                 events,
                 cursors,
                 status: Mutex::new(HashMap::new()),
+                local: Mutex::new(HashMap::new()),
+                direct: http_client(None)?,
                 #[cfg(feature = "p2p")]
                 p2p: Mutex::new(None),
             }),
@@ -139,10 +146,7 @@ impl NetHub {
             if relays.contains_key(&url) {
                 continue;
             }
-            let client = RelayClient::new(&url, self.inner.http.clone(), self.inner.cfg.socks5.clone());
-            let pow_bits = Arc::new(Mutex::new(None));
-            let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow_bits.clone()));
-            relays.insert(url, RelayHandle { client, task, pow_bits });
+            self.spawn_relay(&mut relays, url);
         }
     }
 
@@ -167,7 +171,52 @@ impl NetHub {
         if let Some(h) = self.inner.relays.lock().get(url) {
             return (h.client.clone(), h.pow_bits.clone());
         }
-        (RelayClient::new(url, self.inner.http.clone(), self.inner.cfg.socks5.clone()), Arc::new(Mutex::new(None)))
+        (self.make_client(url), Arc::new(Mutex::new(None)))
+    }
+
+    /// A relay on this computer (at a loopback address, or one it hosts for
+    /// others) is reached directly: going round through other members or a
+    /// proxy would hide nothing from it, and would make this device's own
+    /// relay depend on someone else's being reachable.
+    fn make_client(&self, url: &str) -> RelayClient {
+        let url = url.trim_end_matches('/');
+        if let Some(local) = self.inner.local.lock().get(url) {
+            return RelayClient::new(url, self.inner.direct.clone(), None).via(local);
+        }
+        if is_loopback_url(url) && !crate::hop::net::loopback_is_remote() {
+            return RelayClient::new(url, self.inner.direct.clone(), None);
+        }
+        RelayClient::new(url, self.inner.http.clone(), self.inner.cfg.socks5.clone())
+    }
+
+    /// Relays this computer hosts: `(the name communities use, loopback
+    /// address)`. Their connections are made again, directly.
+    pub fn set_local_relays(&self, relays: &[(String, String)]) {
+        let map: HashMap<String, String> =
+            relays.iter().map(|(name, local)| (name.trim_end_matches('/').to_owned(), local.trim_end_matches('/').to_owned())).collect();
+        let changed: Vec<String> = {
+            let mut cur = self.inner.local.lock();
+            let changed = cur.keys().chain(map.keys()).filter(|k| cur.get(*k) != map.get(*k)).cloned().collect();
+            *cur = map;
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let mut relays = self.inner.relays.lock();
+        for url in changed {
+            if let Some(h) = relays.remove(&url) {
+                h.task.abort();
+                self.spawn_relay(&mut relays, url);
+            }
+        }
+    }
+
+    fn spawn_relay(&self, relays: &mut HashMap<String, RelayHandle>, url: String) {
+        let client = self.make_client(&url);
+        let pow_bits = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow_bits.clone()));
+        relays.insert(url, RelayHandle { client, task, pow_bits });
     }
 
     async fn pow_bits(client: &RelayClient, cache: &Mutex<Option<u32>>) -> Result<u32, RelayError> {
@@ -354,4 +403,13 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow_bits: Arc<Mutex<
         tokio::time::sleep(backoff + jitter).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
+}
+
+/// A relay address on this computer.
+pub fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url).ok().and_then(|u| u.host().map(|h| match h {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+    })).unwrap_or(false)
 }

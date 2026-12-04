@@ -463,7 +463,7 @@ export type CoreEvent =
 	| { type: 'messageUpserted'; conv: string; message: Message }
 	| { type: 'convUpdated'; conv: string }
 	| { type: 'convListChanged' }
-	| { type: 'typing'; conv: string; channel: string; member: string; name: string }
+	| { type: 'typing'; conv: string; channel: string; member: string; name: string; ts: number }
 	| { type: 'call'; conv: string; channel: string; callId: string; from: string; fromName: string; signal: CallSignal }
 	| { type: 'epochChanged'; conv: string; epoch: number }
 	| { type: 'relayStatus'; url: string; connected: boolean; error: string | null }

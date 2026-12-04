@@ -159,9 +159,21 @@ struct Running {
     mapped: Vec<(igd_next::PortMappingProtocol, u16)>,
 }
 
+/// What the relay was doing when the app last ran, kept next to its config
+/// (`relay/state.json`): whether it was running, and the public address it
+/// last learnt.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LastState {
+    /// `None` before the first start or stop.
+    running: Option<bool>,
+    public_ip: Option<IpAddr>,
+}
+
 #[derive(Default)]
 struct Inner {
     cfg: HostConfig,
+    last: LastState,
     run: Option<Running>,
     busy: bool,
     error: Option<String>,
@@ -227,7 +239,49 @@ pub fn lan_ip() -> Option<IpAddr> {
 impl RelayHost {
     pub fn new(dir: PathBuf) -> Self {
         let cfg = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<HostConfig>(&b).ok()).unwrap_or_default();
-        Self { dir, inner: Mutex::new(Inner { cfg, ..Default::default() }) }
+        let last = std::fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice::<LastState>(&b).ok()).unwrap_or_default();
+        // The address it had last time, until a fresh look says otherwise.
+        let public_ip = last.public_ip;
+        Self { dir, inner: Mutex::new(Inner { cfg, last, public_ip, ..Default::default() }) }
+    }
+
+    fn save_state(&self, i: &mut Inner) {
+        i.last.public_ip = i.public_ip;
+        let _ = std::fs::create_dir_all(&self.dir);
+        if let Ok(b) = serde_json::to_vec_pretty(&i.last) {
+            let tmp = self.dir.join("state.json.tmp");
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("state.json"));
+            }
+        }
+    }
+
+    /// The user started or stopped the relay: do the same at the next launch.
+    pub async fn remember_running(&self, running: bool) {
+        let mut i = self.inner.lock().await;
+        i.last.running = Some(running);
+        self.save_state(&mut i);
+    }
+
+    /// Ask the router (UPnP) for this network's public address and keep it.
+    /// Skipped when the user entered the address. Returns whether it changed.
+    pub async fn refresh_public_ip(&self) -> bool {
+        if !self.inner.lock().await.cfg.public_host.trim().is_empty() {
+            return false;
+        }
+        let Ok(gw) = igd_next::aio::tokio::search_gateway(search_opts()).await else { return false };
+        let Ok(ip) = gw.get_external_ip().await else { return false };
+        let mut i = self.inner.lock().await;
+        if i.public_ip == Some(ip) {
+            return false;
+        }
+        let before = i.public_ip.replace(ip);
+        i.log("info", match before {
+            Some(old) => format!("Public address changed: {old} → {ip} (from the router)"),
+            None => format!("Public address is {ip} (from the router)"),
+        });
+        self.save_state(&mut i);
+        true
     }
 
     pub async fn config(&self) -> HostConfig {
@@ -357,6 +411,7 @@ impl RelayHost {
             i.upnp = None;
         }
         i.run = Some(run);
+        self.save_state(i);
         Ok(())
     }
 
@@ -403,6 +458,7 @@ impl RelayHost {
         let mut i = self.inner.lock().await;
         i.public_ip = Some(ip);
         i.log("info", format!("Public address is {ip} (from {})", if via == "router" { "the router" } else { via }));
+        self.save_state(&mut i);
         Ok(ip.to_string())
     }
 
@@ -492,9 +548,7 @@ async fn map_ports(i: &mut Inner, cfg: &HostConfig, run: &mut Running) {
             Err(err) => failed.push(format!("{proto} {port}: {err}")),
         }
     }
-    if i.public_ip.is_none()
-        && let Ok(ip) = gw.get_external_ip().await
-    {
+    if let Ok(ip) = gw.get_external_ip().await {
         i.public_ip = Some(ip);
     }
     let ok = run.mapped.iter().map(|(p, n)| format!("{p} {n}")).collect::<Vec<_>>().join(", ");
@@ -525,9 +579,25 @@ pub fn notify_changed(app: &AppHandle) {
 /// hosts, so invites and communities name that address and not 127.0.0.1,
 /// which on anyone else's computer is their own machine.
 pub async fn share_with_core(app: &AppHandle) {
-    let s = app.state::<HostState>().0.status().await;
-    let public = if s.running && s.config.scope != Scope::Computer { s.url.clone() } else { None };
     let Some(core) = app.state::<crate::AppState>().core.read().await.clone() else { return };
+    let host = &app.state::<HostState>().0;
+    let mut s = host.status().await;
+    // No address from the router and none entered: ask a relay this profile
+    // is connected to, as "Ask this relay" does. It sees this address
+    // anyway once communities list the relay.
+    if s.config.scope == Scope::Internet && s.config.public_host.trim().is_empty() && s.public_ip.is_none() {
+        for (relay, up) in core.status().await.relays {
+            if up && !umbra_net::hub::is_loopback_url(&relay) && host.detect(&relay).await.is_ok() {
+                if s.running {
+                    let _ = host.restart().await;
+                }
+                let _ = app.emit("relay-changed", ());
+                break;
+            }
+        }
+        s = host.status().await;
+    }
+    let public = if s.running && s.config.scope != Scope::Computer { s.url.clone() } else { None };
     match core.set_public_relay(&s.local_url, public.clone()).await {
         Ok(0) => {}
         Ok(n) => {
@@ -560,6 +630,9 @@ pub async fn relay_save(app: AppHandle, h: State<'_, HostState>, config: HostCon
 #[tauri::command]
 pub async fn relay_start(app: AppHandle, h: State<'_, HostState>) -> R<HostStatus> {
     let r = h.0.start().await;
+    if r.is_ok() {
+        h.0.remember_running(true).await;
+    }
     changed(&app);
     r?;
     Ok(h.0.status().await)
@@ -568,6 +641,7 @@ pub async fn relay_start(app: AppHandle, h: State<'_, HostState>) -> R<HostStatu
 #[tauri::command]
 pub async fn relay_stop(app: AppHandle, h: State<'_, HostState>) -> R<HostStatus> {
     h.0.stop().await;
+    h.0.remember_running(false).await;
     changed(&app);
     Ok(h.0.status().await)
 }
@@ -587,13 +661,39 @@ pub async fn relay_takedown(h: State<'_, HostState>, env_id: String) -> R<bool> 
     h.0.takedown(&env_id).await
 }
 
-/// Start the relay with the app if the user asked for that.
+/// How often the public address is looked up again while the app runs: a
+/// home connection gets a new one now and then.
+const RECHECK_IP_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// At launch: learn the public address, then start the relay if "Start with
+/// Umbra" is on and it was running when the app last closed (stopping it by
+/// hand keeps it stopped). Afterwards, look the address up again now and
+/// then, and follow a change.
 pub fn autostart(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let h = app.state::<HostState>();
-        if h.0.config().await.autostart {
+        let cfg = h.0.config().await;
+        let was_running = h.0.inner.lock().await.last.running.unwrap_or(true);
+        // Before starting, so the relay comes up at the right address.
+        if cfg.scope == Scope::Internet {
+            h.0.refresh_public_ip().await;
+        }
+        if cfg.autostart && was_running {
             let _ = h.0.start().await;
+        }
+        changed(&app);
+        loop {
+            tokio::time::sleep(RECHECK_IP_EVERY).await;
+            let h = app.state::<HostState>();
+            if h.0.config().await.scope != Scope::Internet || !h.0.refresh_public_ip().await {
+                continue;
+            }
+            // Calls advertise the address they were started with.
+            if h.0.is_running().await {
+                let _ = h.0.restart().await;
+            }
+            // Communities follow the new address (see `share_with_core`).
             changed(&app);
         }
     });
@@ -622,6 +722,25 @@ mod tests {
         // A missing field takes the default, so the relay starts with Umbra.
         assert!(c.autostart);
         assert_eq!(c.scope, Scope::Computer);
+    }
+
+    #[tokio::test]
+    async fn the_last_state_is_kept_across_launches() {
+        let dir = std::env::temp_dir().join(format!("umbra-host-state-{}", now_ms()));
+        let h = RelayHost::new(dir.clone());
+        assert_eq!(h.inner.lock().await.last.running, None, "never started or stopped");
+        h.remember_running(false).await;
+        {
+            let mut i = h.inner.lock().await;
+            i.public_ip = Some("203.0.113.5".parse().unwrap());
+            h.save_state(&mut i);
+        }
+        let again = RelayHost::new(dir.clone());
+        let i = again.inner.lock().await;
+        assert_eq!(i.last.running, Some(false), "stopped by hand stays stopped");
+        assert_eq!(i.public_ip, Some("203.0.113.5".parse().unwrap()), "the last address is known before any lookup");
+        drop(i);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

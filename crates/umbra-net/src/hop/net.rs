@@ -151,6 +151,12 @@ pub fn test_on_loopback(on: bool) {
     LOOPBACK.store(on, Ordering::SeqCst);
 }
 
+/// Whether [`test_on_loopback`] is on: loopback then stands for other
+/// machines, and relays there are reached through hops like any other.
+pub(crate) fn loopback_is_remote() -> bool {
+    LOOPBACK.load(Ordering::SeqCst)
+}
+
 fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let l = std::net::TcpListener::bind(addr)?;
     l.set_nonblocking(true)?;
@@ -254,6 +260,36 @@ impl HopNet {
             *cur = relays;
             self.inner.poke.send_modify(|n| *n += 1);
         }
+    }
+
+    /// Learn the relaying members listed by `relays` now, before this device
+    /// uses them for anything (a relay named in an invite, say): without a
+    /// list there is no path to them. The list is fetched directly, as the
+    /// very first list always is, and merged with the ones already known.
+    /// Returns how many members are known afterwards.
+    pub async fn learn_relays(&self, relays: &[String]) -> usize {
+        let i = &self.inner;
+        let lists = futures_util::future::join_all(relays.iter().map(|r| {
+            let c = RelayClient::new(r, i.direct.clone(), None);
+            async move { tokio::time::timeout(Duration::from_secs(8), c.nodes()).await.ok().and_then(|r| r.ok()).unwrap_or_default() }
+        }))
+        .await;
+        {
+            let mut nodes = i.nodes.lock();
+            for e in lists.into_iter().flatten() {
+                let d = NodeDescriptor::from(e);
+                if !nodes.iter().any(|n| n.id() == d.id()) {
+                    nodes.push(d);
+                }
+            }
+        }
+        i.usable_nodes().len()
+    }
+
+    /// Hosts that are this computer (the public name of a relay it hosts):
+    /// circuits that end here reach them on loopback.
+    pub fn set_local_hosts(&self, hosts: Vec<String>) {
+        self.inner.exit.set_local(hosts);
     }
 
     pub fn status(&self) -> HopStatus {

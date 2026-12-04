@@ -61,6 +61,30 @@ fn replaced(relays: &[String], from: &[String], to: &str) -> Vec<String> {
 }
 
 impl Core {
+    /// Before using relays this device has not used yet (an invite's), learn
+    /// the relaying members they list, so hops have a path to them.
+    pub(super) async fn learn_hop_relays(&self, relays: &[String]) {
+        let hop = self.inner.hop.lock().as_ref().map(|(_, h)| h.clone());
+        if let Some(h) = hop {
+            h.learn_relays(relays).await;
+        }
+    }
+
+    /// This computer's own relay is reached on loopback under its public
+    /// name, not through other members: hops would hide nothing from it,
+    /// and would leave the host offline whenever no other member's device
+    /// can be reached.
+    pub(super) fn dial_own_relay_directly(&self) {
+        let pair = self.inner.public_relay.lock().clone();
+        if let Some((_, hop)) = self.inner.hop.lock().as_ref() {
+            let host = pair.as_ref().and_then(|(_, public)| url::Url::parse(public).ok()?.host_str().map(|h| h.trim_matches(['[', ']']).to_owned()));
+            hop.set_local_hosts(host.into_iter().collect());
+        }
+        if let Some(net) = self.net() {
+            net.set_local_relays(&pair.map(|(local, public)| vec![(public, local)]).unwrap_or_default());
+        }
+    }
+
     /// Relays as they go to other people. See [`shareable`].
     pub(super) fn shared_relays(&self, relays: &[String]) -> Vec<String> {
         shareable(relays, self.inner.public_relay.lock().as_ref())
@@ -88,6 +112,7 @@ impl Core {
     pub async fn set_public_relay(&self, local: &str, public: Option<String>) -> Result<usize> {
         let public = public.filter(|p| !p.trim().is_empty() && !is_loopback(p));
         *self.inner.public_relay.lock() = public.clone().map(|p| (local.to_owned(), p));
+        self.dial_own_relay_directly();
         let Some(public) = public else { return Ok(0) };
         // The address it had before, if that has changed: communities move
         // off it too. Members still on it hear of the move there, if it

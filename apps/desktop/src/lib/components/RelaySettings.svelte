@@ -188,7 +188,7 @@
 			<div class="grid gap-2 sm:grid-cols-3">
 				{#each SCOPES as [v, icon, title, desc] (v)}
 					<button
-						class="rounded-lg border p-3 text-left transition {cfg.scope === v ? 'border-accent bg-accent/8' : 'border-line hover:border-bg-4'}"
+						class="flex flex-col justify-start rounded-lg border p-3 text-left transition {cfg.scope === v ? 'border-accent bg-accent/8' : 'border-line hover:border-bg-4'}"
 						onclick={() => (cfg!.scope = v)}
 						aria-pressed={cfg.scope === v}
 					>
@@ -297,7 +297,7 @@
 			<div class="flex items-center gap-3 rounded-lg bg-bg-0 p-3">
 				<span class="min-w-0 flex-1">
 					<span class="block font-semibold">Start with Umbra</span>
-					<span class="block text-xs text-faint">Also before you unlock: the relay needs no keys.</span>
+					<span class="block text-xs text-faint">If it was running when Umbra last closed; stopping it here keeps it stopped. Also before you unlock: the relay needs no keys. Its public address is looked up from your router at launch and every 15 minutes, and the last one is remembered.</span>
 				</span>
 				<Toggle label="Start with Umbra" checked={cfg.autostart} onchange={(v) => (cfg!.autostart = v)} />
 			</div>

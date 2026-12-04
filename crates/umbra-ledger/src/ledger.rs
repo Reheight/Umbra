@@ -341,6 +341,13 @@ impl Ledger {
         self.author_checked(key, OpKind::Checkpoint { prev, state_hash: s.digest() }, now_ms)
     }
 
+    /// Where an op authored now would go: (parents, lamport, ts). For a
+    /// member without the ledger (see a returning member's leave), to
+    /// sign an op someone who has it can insert.
+    pub fn clock(&self, now_ms: u64) -> (Vec<OpHash>, u64, u64) {
+        self.next_clock(now_ms)
+    }
+
     fn next_clock(&self, now_ms: u64) -> (Vec<OpHash>, u64, u64) {
         let parents: Vec<OpHash> = self.heads.iter().copied().collect();
         let (lamport, ts) = parents

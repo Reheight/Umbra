@@ -50,6 +50,9 @@ export interface Toast {
 
 const PAGE = 60;
 const key = (conv: string, channel: string) => `${conv}:${channel}`;
+/** How often we repeat "typing" while typing, and how long others show it. */
+const TYPING_EVERY_MS = 4000;
+const TYPING_SHOWN_MS = 6000;
 
 class ChannelLog {
 	messages = $state.raw<Message[]>([]);
@@ -90,7 +93,12 @@ export class App {
 	mentions = $state<Record<string, number>>({});
 	/** Why the profile locked itself ('idle' or 'system'), shown on the lock screen. */
 	lockReason = $state<string | null>(null);
-	typing = $state<Record<string, { name: string; until: number }[]>>({});
+	/** Who is typing, per channel; each entry lapses at `until`. */
+	typing = $state<Record<string, { member: string; name: string; until: number }[]>>({});
+	/** Each member's newest message time per channel, `conv:channel:member`:
+	 *  a typing signal sent before it is already over. */
+	private lastSaid: Record<string, number> = {};
+	private typingTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Unsent text per channel, kept while switching (not across restarts). */
 	drafts: Record<string, string> = {};
 	/** The first unread message when a channel was opened: the "new" divider. */
@@ -156,6 +164,26 @@ export class App {
 	typingIn(conv: string, channel: string): string[] {
 		const now = Date.now();
 		return (this.typing[key(conv, channel)] ?? []).filter((t) => t.until > now).map((t) => t.name);
+	}
+
+	/** Drop lapsed typing entries, and come back when the next one lapses.
+	 *  `typingIn` reads the clock, but nothing reactive changes when an entry
+	 *  lapses: without this the indicator stays up until something else does. */
+	private pruneTyping() {
+		if (this.typingTimer) clearTimeout(this.typingTimer);
+		this.typingTimer = null;
+		const now = Date.now();
+		let next = Infinity;
+		let changed = false;
+		const out: typeof this.typing = {};
+		for (const [k, list] of Object.entries(this.typing)) {
+			const live = list.filter((t) => t.until > now);
+			if (live.length !== list.length) changed = true;
+			if (live.length) out[k] = live;
+			for (const t of live) next = Math.min(next, t.until);
+		}
+		if (changed) this.typing = out;
+		if (next !== Infinity) this.typingTimer = setTimeout(() => this.pruneTyping(), next - now + 20);
 	}
 
 	// ---- lifecycle ------------------------------------------------------
@@ -242,6 +270,9 @@ export class App {
 		this.unread = {};
 		this.mentions = {};
 		this.typing = {};
+		this.lastSaid = {};
+		if (this.typingTimer) clearTimeout(this.typingTimer);
+		this.typingTimer = null;
 		this.list = { convs: [], pending: [], dmRequests: [] };
 		this.profile = null;
 		this.syncBadge();
@@ -591,8 +622,16 @@ export class App {
 							}
 							this.announce(conv, e.message, direct);
 						}
+					}
+					// They sent it, so whatever they were typing is done.
+					if (!e.message.mine) {
+						const k = key(e.conv, e.message.channel);
+						const said = `${k}:${e.message.author}`;
+						this.lastSaid[said] = Math.max(this.lastSaid[said] ?? 0, e.message.ts);
 						const t = this.typing[k];
-						if (t) this.typing = { ...this.typing, [k]: t.filter((x) => x.name !== e.message.authorName) };
+						if (t?.some((x) => x.member === e.message.author)) {
+							this.typing = { ...this.typing, [k]: t.filter((x) => x.member !== e.message.author) };
+						}
 					}
 					break;
 				}
@@ -610,9 +649,12 @@ export class App {
 					break;
 				case 'typing': {
 					const k = key(e.conv, e.channel);
+					// Sent before their latest message here (it arrived late): already over.
+					if (e.ts <= (this.lastSaid[`${k}:${e.member}`] ?? 0) || this.isBlocked(e.member)) break;
 					const now = Date.now();
-					const cur = (this.typing[k] ?? []).filter((t) => t.until > now && t.name !== e.name);
-					this.typing = { ...this.typing, [k]: [...cur, { name: e.name, until: now + 6000 }] };
+					const cur = (this.typing[k] ?? []).filter((t) => t.until > now && t.member !== e.member);
+					this.typing = { ...this.typing, [k]: [...cur, { member: e.member, name: e.name, until: now + TYPING_SHOWN_MS }] };
+					this.pruneTyping();
 					break;
 				}
 				case 'call':
@@ -701,6 +743,7 @@ export class App {
 		const conv = this.activeConv;
 		const channel = this.activeChannel;
 		if (!conv || !channel || !text.trim()) return;
+		this.typingDone();
 		const replyTo = this.replyTo?.id ?? null;
 		this.replyTo = null;
 		const m = await this.try(() => this.call<Message>('send_message', { conv, channel, text, replyTo }));
@@ -714,6 +757,7 @@ export class App {
 		const conv = this.activeConv;
 		const channel = this.activeChannel;
 		if (!conv || !channel) return;
+		this.typingDone();
 		if (file.size > 25 * 1024 * 1024) {
 			this.toast('error', 'Files are limited to 25 MB');
 			return;
@@ -740,12 +784,23 @@ export class App {
 		else go();
 	}
 
-	private lastTyping = 0;
+	/** When we last said we were typing, and where. */
+	private lastTyping = { at: 0, where: '' };
+	/** Tell the channel we are typing, at most every few seconds while we
+	 *  keep typing. There is no "stopped" signal: others drop us after
+	 *  TYPING_SHOWN_MS, or as soon as our message arrives. */
 	sendTyping() {
 		const now = Date.now();
-		if (now - this.lastTyping < 4000 || !this.activeConv || !this.activeChannel) return;
-		this.lastTyping = now;
+		if (!this.activeConv || !this.activeChannel) return;
+		const where = key(this.activeConv, this.activeChannel);
+		if (where === this.lastTyping.where && now - this.lastTyping.at < TYPING_EVERY_MS) return;
+		this.lastTyping = { at: now, where };
 		this.call('typing', { conv: this.activeConv, channel: this.activeChannel }).catch(() => {});
+	}
+
+	/** After sending, the next keystroke starts a new "typing" right away. */
+	private typingDone() {
+		this.lastTyping = { at: 0, where: '' };
 	}
 
 	async search(query: string) {
@@ -805,7 +860,9 @@ export class App {
 	}
 
 	async leave(conv: string) {
-		await this.try(() => this.call('leave', { conv }));
+		// Refused while no relay answers: then nothing changed, so stay put.
+		const left = await this.try(() => this.call('leave', { conv }).then(() => true));
+		if (!left) return;
 		if (this.activeConv === conv) {
 			this.activeConv = null;
 			this.community = null;

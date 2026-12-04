@@ -278,3 +278,58 @@ async fn blocked_people_cannot_reach_you() {
     })
     .await;
 }
+
+/// "It says people are typing when they're not": a typing signal is shown
+/// only while it is live. One fetched late from the relay (after being
+/// offline or locked) is not replayed as typing now, and your own never shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_typing_is_not_replayed() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+
+    let dm = alice.start_dm(&bob.profile().await.card, "hi").await.unwrap();
+    eventually("bob gets the request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    let req = requests_from(&bob, "alice").await.remove(0);
+    bob.accept_dm(&req.id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    let ch = bob.community(&dm).await.unwrap().channels[0].id.clone();
+    let typing = |rx: &mut tokio::sync::broadcast::Receiver<umbra_core::CoreEvent>| {
+        let mut n = 0;
+        while let Ok(e) = rx.try_recv() {
+            if matches!(e, umbra_core::CoreEvent::Typing { .. }) {
+                n += 1;
+            }
+        }
+        n
+    };
+
+    // --- Live: alice sees bob typing; bob does not see himself ------------------
+    let mut seen = alice.subscribe();
+    let mut own = bob.subscribe();
+    bob.typing(&dm, &ch).await.unwrap();
+    let mut got = 0;
+    eventually("alice sees bob typing", || {
+        got += typing(&mut seen);
+        let done = got > 0;
+        async move { done }
+    })
+    .await;
+    say(&bob, &dm, "live").await;
+    eventually("alice has the message", || async { texts(&alice, &dm).await.contains(&"live".to_owned()) }).await;
+    assert_eq!(typing(&mut own), 0, "your own typing was shown back to you");
+
+    // --- Stale: bob typed while alice was away -----------------------------------
+    alice.shutdown();
+    drop(seen);
+    drop(alice);
+    bob.typing(&dm, &ch).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    say(&bob, &dm, "while you were away").await;
+    let alice = Core::unlock(&dir.path().join("alice"), "test-pass", PassphraseParams::TEST).await.unwrap();
+    let mut seen = alice.subscribe();
+    eventually("alice catches up", || async { texts(&alice, &dm).await.contains(&"while you were away".to_owned()) }).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(typing(&mut seen), 0, "an old typing signal was replayed as live");
+}

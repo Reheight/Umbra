@@ -269,3 +269,54 @@ async fn a_removed_member_cannot_come_back_by_themself() {
     assert!(!texts(carol, &conv, &general).await.contains(&"still here".to_string()));
     assert_eq!(carol.community(&conv).await.unwrap().members.len(), 2);
 }
+
+/// Someone with your recovery phrase cannot take over a seat that is in use:
+/// the community makes them wait until it has been quiet. When they do get
+/// in, your device is told plainly, and the member card says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_in_use_is_not_taken_over_with_the_recovery_phrase() {
+    Core::debug_set_rejoin_quiet(6_000);
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let settings = Settings { relays: vec![relay.clone()], anonymity: Anonymity::Standard, ..Default::default() };
+    let (bob, phrase) =
+        Core::create_with(&dir.path().join("bob"), "test-pass", "bob", settings.clone(), umbra_core::Prefs::direct(), P).await.unwrap();
+    let conv = alice.create_community("Hold the Door").await.unwrap();
+    let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob is in", || async { active(&bob, &conv).await }).await;
+    eprintln!("DBG test before says");
+    says(&bob, &alice, &conv, &general, "still here");
+    for m in alice.community(&conv).await.unwrap().members { eprintln!("DBG member {} {}", m.name, &m.id[..6]); }
+    let mut bob_events = bob.subscribe();
+
+    // The phrase, restored elsewhere, asks to join while bob is in use.
+    let thief = Core::restore(&dir.path().join("thief"), "test-pass", &phrase, "bob", settings, umbra_core::Prefs::direct(), P).await.unwrap();
+    let mut thief_events = thief.subscribe();
+    thief.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("the join is told to wait", || async { thief.conversations().await.1.iter().any(|p| p.wait_until > 0) }).await;
+    assert!(active(&bob, &conv).await, "bob is not pushed out");
+    assert!(!active(&thief, &conv).await);
+    let mut told_to_wait = false;
+    while let Ok(e) = thief_events.try_recv() {
+        told_to_wait |= matches!(e, CoreEvent::Notice { level: "warn", ref text } if text.contains("quiet for a day"));
+    }
+    assert!(told_to_wait, "the joiner is told why it waits");
+
+    // Once the seat has been quiet long enough, the join goes through, and
+    // bob's device hears of it.
+    eventually("the join goes through after the quiet period", || async { active(&thief, &conv).await }).await;
+    eventually("bob is out", || async { !active(&bob, &conv).await }).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut warned = false;
+    while !warned && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), bob_events.recv()).await {
+            Ok(Ok(CoreEvent::Notice { level: "error", text })) => warned = text.contains("recovery phrase"),
+            _ => {}
+        }
+    }
+    assert!(warned, "the pushed-out device is told someone else may hold the phrase");
+    let card = alice.community(&conv).await.unwrap().members.into_iter().find(|m| m.name == "bob").unwrap();
+    assert!(card.rejoined.is_some(), "the member card says bob left and joined again");
+}

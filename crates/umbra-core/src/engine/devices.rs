@@ -666,7 +666,7 @@ impl Core {
     pub(super) fn pending_device_dtos(&self, st: &St) -> Vec<PendingJoinDto> {
         st.pending_devices
             .values()
-            .map(|p| PendingJoinDto { id: hx(&p.seed.id), name_hint: p.seed.name.clone(), since: p.created })
+            .map(|p| PendingJoinDto { id: hx(&p.seed.id), name_hint: p.seed.name.clone(), since: p.created, wait_until: 0 })
             .collect()
     }
 

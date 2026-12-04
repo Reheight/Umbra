@@ -1,46 +1,148 @@
 # Umbra
 
-A community chat app (servers, channels, roles, DMs, voice/video) built around three goals:
+Umbra is a community chat app with servers, channels, roles, DMs, friends, voice, video and screen share. It is built around three goals:
 
-- **Anonymity.** No phone number, email or account server. Each community sees a different persona that cannot be linked to your others. Relays see only rotating mailbox IDs and padded ciphertext. Tor is supported.
-- **Post-quantum encryption.** Messages use MLS (RFC 9420) with the X-Wing hybrid KEM (ML-KEM-768 + X25519). Identities use hybrid Ed25519 + ML-DSA-65 signatures. Call media is encrypted per frame with keys exported from MLS.
-- **Works like Discord.** Each community has one owner and Discord-style roles: a role hierarchy, channel and category permission overwrites, private channels, nicknames, pins, slowmode, timeouts, kicks and bans. Every change is a signed op in a hash-linked ledger that every client checks on its own, so nobody can fake a moderator action or exceed their permissions. There are no tokens and no chain to pay for.
+- **Anonymity.** You sign up with no phone number, email or account server. Each community you join sees its own persona, and nobody can link it to your others. Relays see only rotating mailbox IDs and padded ciphertext. By default, every connection to a relay goes through a circuit of other members' devices, much as Tor does it, so the relay never sees your IP address. Tor and other SOCKS5 proxies are also supported.
+- **Post-quantum encryption.** Messages use MLS (RFC 9420) with the X-Wing hybrid KEM (ML-KEM-768 + X25519). Identities sign with hybrid Ed25519 + ML-DSA-65, and both signatures must verify. Call media is encrypted frame by frame with keys exported from MLS.
+- **Works like Discord.** Each community has one owner and Discord-style roles: a role hierarchy, channel and category permission overwrites, private channels, nicknames, pins, slowmode, timeouts, kicks, bans and custom emoji. Every change is a signed op in a hash-linked ledger, and every client checks the whole ledger itself. Nobody can fake a moderator action or exceed their permissions. There are no tokens and no blockchain to pay for.
 
-There is no company server in the loop. Anyone can run a relay, including from the app itself (Settings → Relay), and relays store only ciphertext they cannot read.
+No company server is involved. Anyone can run a relay, including from inside the app (Settings → Relay, on by default for this computer). Relays store only short-lived ciphertext they cannot read.
 
-> **Status: working prototype, not audited.** Do not rely on it where real-world safety depends on it until an independent security review has happened. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+> **Status: working prototype (v0.3.0), not audited.** Until an independent security review has happened, do not rely on Umbra where someone's safety depends on it. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
-## Layout
+---
+
+## Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [Repository layout](#repository-layout)
+- [Getting started](#getting-started)
+- [Running a relay for others](#running-a-relay-for-others)
+- [How the pieces fit](#how-the-pieces-fit)
+- [Cryptography at a glance](#cryptography-at-a-glance)
+- [Testing](#testing)
+- [Releases and updates](#releases-and-updates)
+- [Known limitations](#known-limitations)
+- [On liability](#on-liability)
+
+---
+
+## Features
+
+### Communities and moderation
+- Text channels, voice channels and categories, with drag-to-reorder.
+- An owner, who can hand ownership on, plus a Discord-style role hierarchy. The Administrator role holds every permission but is still limited by the hierarchy.
+- Permission overwrites on channels and categories, for @everyone, for a role or for a single member. A channel can stay synced with its category.
+- **Private channels.** Each one has its own MLS group, so members who cannot view it never get its keys.
+- Nicknames, pins, slowmode, timeouts, kicks and bans. Every action goes into a signed audit log.
+- **Custom emoji** stored in the ledger, as PNG, GIF or WebP, up to 100 per community. They can be used in other communities and DMs, with safeguards against leaking them where they should not go.
+- **Storage policy.** A community decides how long messages are kept, overall and per channel. It can switch off attachments, reactions, editing, pins, nicknames, custom emoji, the community icon and private channels, and it decides whether new members can read history from before they joined. Every member's app enforces this.
+
+### Messaging
+- Markdown, replies, edits, retractions, reactions, @mentions with autocomplete, typing indicators and search.
+- File attachments, encrypted and sent in chunks over relays, with a local cache that has a size limit.
+- **Signed messages.** In upgraded communities, the sending device signs every message, edit and retraction. A member who missed history asks another member for it and keeps only what the authors' signatures cover. The member who answers can leave messages out but cannot invent or change any.
+- DMs and friends. You can right-click anyone to message them or send a friend request. Closed DMs come back as message requests, and blocking is enforced in the core, not only hidden in the UI.
+
+### Voice and video
+- Calls are a WebRTC full mesh for up to 6 people. When a 7th joins, the call moves to a media forwarder (SFU) on one of the community's relays, which handles up to 50 people.
+- Every frame is SFrame-style AES-256-GCM encrypted in a worker. Signaling travels inside MLS and is sealed to the one member it is for.
+- Camera, screen share, device pickers that switch live during a call, a mic test and voice processing. Members with the right permission can move others between voice channels.
+- Calls never connect members to each other directly. Media goes over TURN, over the forwarder, or through its own hop circuit.
+
+### Privacy and the network
+- **Hop network.** Relay traffic leaves through a circuit of 0–10 members' devices (default 3), and calls use a separate circuit (default 2). With too few relaying members, Umbra stays offline instead of falling back to a direct connection.
+- SOCKS5 or Tor (`socks5h://`), plus a "High anonymity" mode. Proxy settings fail closed: if the proxy is missing, nothing connects.
+- Padding to size buckets, mailbox IDs that rotate daily, and proof of work on every relay write.
+
+### Accounts and devices
+- A 24-word recovery phrase. Each community persona is derived from it, so restoring the phrase restores every identity.
+- Unlock slots: a passphrase (always present), "stay signed in" through the OS credential store, Windows Hello, a FIDO2 security key (`hmac-secret`), or passphrase *and* key together.
+- Auto-lock when idle, when the OS session locks, and on sleep. Failed passphrase attempts add increasing delays.
+- Linked devices with a one-time link code and six check digits to compare. Each device has its own MLS leaf.
+- Encrypted backup files that restore both memberships and history.
+- Local notifications, with names and text hidden by default.
+- Protected clipboard for the recovery phrase: kept out of Windows clipboard history and cloud sync, and cleared after a minute.
+
+### Running the network yourself
+- A relay is bundled in the app, with LAN or internet exposure, UPnP port mapping, a reachability check, a public-address hint, optional TURN and media forwarder, and a tray mode.
+- A standalone `umbra-relay` binary with TTL expiry, a storage cap, a takedown endpoint and Prometheus metrics.
+- Automatic, signed updates that follow your privacy settings.
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────── apps/desktop ─────────────────────────────┐
+│  SvelteKit (Svelte 5) UI · WebRTC + SFrame worker · Tauri 2 shell       │
+│  tray · updater · bundled relay host · OS integration (umbra-auth)      │
+└───────────────────────────────┬────────────────────────────────────────┘
+                                │ Tauri commands + CoreEvent stream
+┌───────────────────────────────▼────────────────────────────────────────┐
+│ umbra-core   engine: joins, commits, sync, messages, files, roles,      │
+│              private channels, calls, devices, friends, emoji, backups, │
+│              storage policy, backfill, footprint                        │
+├──────────────┬──────────────┬──────────────┬──────────────┬────────────┤
+│ umbra-ledger │ umbra-crypto │ umbra-proto  │ umbra-store  │ umbra-net  │
+│ signed op DAG│ MLS, X-Wing, │ envelopes,   │ encrypted    │ relay      │
+│ + permission │ hybrid sigs, │ invites, PoW,│ SQLite,      │ client,    │
+│ state machine│ onion layers │ padding      │ unlock slots │ hop network│
+└──────────────┴──────────────┴──────────────┴──────────────┴─────┬──────┘
+                                                                  │ HTTP / WS
+                                     (through hops, SOCKS5, or direct)
+                                                                  ▼
+                        ┌─────────────────────────────────────────────────┐
+                        │ umbra-relay  store-and-forward mailboxes, PoW,  │
+                        │ TTL, node directory, TURN, media forwarder      │
+                        └─────────────────────────────────────────────────┘
+```
+
+Messages never travel member to member. Every client posts sealed envelopes to all of the community's relays and fetches from them. The first relay in a community's list is its **sequencer**: it decides the order of MLS commits.
+
+---
+
+## Repository layout
 
 | Path | What it is |
 |---|---|
-| `crates/umbra-crypto` | Hybrid signatures, X-Wing sealed boxes, Argon2id, AEAD, identity/personas, OpenMLS wrapper |
-| `crates/umbra-ledger` | Signed op DAG and deterministic state machine: owner, roles, the permission and overwrite algorithm, channels and categories |
-| `crates/umbra-proto` | Wire types: envelopes, routing secrets, invites, padding, proof-of-work |
-| `crates/umbra-store` | Encrypted local SQLite storage (per-value XChaCha20-Poly1305 under a data key wrapped by one or more unlock slots) |
-| `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, storage cap, takedown endpoint, metrics, TURN and media forwarder. A library the app embeds, plus a standalone binary |
-| `crates/umbra-net` | Relay client (optionally via SOCKS5/Tor). The libp2p code (gossipsub, mDNS, Kademlia, relay/DCUtR) is present but never started |
-| `crates/umbra-core` | App engine: joins, commits, sync, messages, files, roles and moderation, private-channel groups, call keys, mentions, blocklists, encrypted backups |
+| `crates/umbra-crypto` | Hybrid signatures, X-Wing sealed boxes, Argon2id, AEAD, identity and personas, the OpenMLS wrapper and its storage, onion layer keys for the hop network |
+| `crates/umbra-ledger` | The signed op DAG and its deterministic state machine: owner, roles, the permission and overwrite algorithm, channels and categories, emoji, storage policy, and the v4 checkpoint spine |
+| `crates/umbra-proto` | Wire types: envelopes, routing secrets, invites, app messages, padding, proof of work, the relay API |
+| `crates/umbra-store` | Encrypted local SQLite: values sealed one by one with XChaCha20-Poly1305 under a data key wrapped by one or more unlock slots, schema migrations, tamper summaries, usage reports |
+| `crates/umbra-net` | Relay client (HTTP + WebSocket, optionally over SOCKS5/Tor), `NetHub` fan-out, and the hop network (cells, nodes, telescoping circuits, path selection, a loopback SOCKS5 proxy and a UDP tunnel for calls). libp2p code is present but never started |
+| `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, storage cap, takedown endpoint, metrics, hop node directory, TURN and media forwarder. A library the app embeds, plus a standalone binary |
+| `crates/umbra-core` | The app engine: one `Core` per unlocked profile, with an async API and an event stream for the UI. `examples/demo.rs` seeds a local relay and two profiles |
 | `crates/umbra-auth` | Platform code: OS credential store, Windows Hello, FIDO2 keys, session-lock detection, protected clipboard |
-| `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack and the bundled relay host |
-| `scripts/check.ps1` | Runs everything: clippy, all tests, the UI type check and `cargo audit` |
-| `fuzz/` | cargo-fuzz targets for the wire decoders (nightly, Linux). The same properties run on stable in `crates/*/tests/robustness.rs` |
+| `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack, the bundled relay host, tray, devices and updater |
+| `docs/THREAT_MODEL.md` | What Umbra protects, from whom, and where that protection stops |
+| `scripts/check.ps1` | Runs every check: clippy, all tests, the UI type check and `cargo audit` |
+| `fuzz/` | cargo-fuzz targets for the wire decoders and ledger ops (nightly, Linux). The same properties run on stable in `crates/*/tests/robustness.rs` |
 
-## Running it
+---
 
-Requirements: Rust (stable), Node 20+, and on Windows the WebView2 runtime (preinstalled on Windows 11).
+## Getting started
 
-**1. Run the desktop app:**
+**Requirements:** Rust (stable, edition 2024), Node 20+, and on Windows the WebView2 runtime (preinstalled on Windows 11).
+
+### Run the desktop app
 
 ```powershell
 cd apps/desktop; npm install; npm run tauri dev
 ```
 
-To try two users on one machine, build once, then launch the binary twice with separate data directories:
+A new profile points at `http://127.0.0.1:7700`, the relay bundled in the app, which starts with Umbra and listens on this computer only. This is enough to try Umbra alone. To let other computers join, open Settings → Relay and choose "local network" or "internet", or add another relay under Settings → Privacy & network → Default relays.
+
+### Try two users on one machine
+
+Build once:
 
 ```powershell
 cd apps/desktop; npm run tauri build -- --debug --no-bundle; cd ../..
 ```
+
+Then launch the binary twice, with separate data directories:
 
 ```powershell
 $env:UMBRA_DATA_DIR = "$PWD\.umbra-a"; Start-Process .\target\debug\umbra-desktop.exe
@@ -50,17 +152,147 @@ $env:UMBRA_DATA_DIR = "$PWD\.umbra-a"; Start-Process .\target\debug\umbra-deskto
 $env:UMBRA_DATA_DIR = "$PWD\.umbra-b"; Start-Process .\target\debug\umbra-desktop.exe
 ```
 
-**2. Give it a relay.** The quickest is the built-in one: in one instance open Settings → Relay, choose who can connect, press **Start relay**, then **Use for <community>** (or put its address in Settings → Privacy & network → Default relays before you create a community). A standalone relay works the same way:
+Two devices cannot hide behind each other, so set **hops to 0** in both profiles (during onboarding, or in Settings → Privacy & network). Then create a community in one instance, copy an invite (right-click the community → Invite people) and paste it into **Join** in the other. Any online member with invite rights admits the join automatically.
+
+### Ready-made demo
+
+To skip the setup, seed a relay and two profiles (Alice and Bob) that already share a community and a conversation:
 
 ```powershell
-cargo run --release -p umbra-relay -- --db relay.db
+cargo run --release -p umbra-core --example demo -- .\demo
 ```
 
-Then create a community in one instance, copy an invite (right-click the community → Invite people), and paste it into **Join** in the other. Any online member with invite rights admits the join automatically.
+Keep it running, since it is the relay. Start the app with `UMBRA_DATA_DIR` set to `.\demo\alice` and then to `.\demo\bob`. The passphrase for both is in `crates/umbra-core/examples/demo.rs`.
 
-**UI-only preview:** `npm run dev` in `apps/desktop` and open http://localhost:5173. In a plain browser the UI runs against an in-memory demo backend: no crypto, no network.
+### UI-only preview
 
-**Tests:**
+```powershell
+cd apps/desktop; npm run dev
+```
+
+Then open http://localhost:5173. In a plain browser, the UI runs against an in-memory demo backend (`src/lib/mock.ts`), with no crypto and no network.
+
+---
+
+## Running a relay for others
+
+### From the app
+
+Settings → Relay runs the same relay inside Umbra. Choose who can connect: this computer, your local network, or the internet.
+
+- For the internet, you need your public address and TCP port 7700 forwarded to you. The app can ask one of your relays or your router for the address. It can also ask the router to forward the port with UPnP, and it removes that mapping when the relay stops. If you would otherwise be listed by IP, it suggests a dynamic DNS name.
+- While the relay is open beyond this computer, everything you hand out names its public address: invites, new communities, contact cards and link codes. Communities you can manage move to that address, and if your IP changes, the host moves them off the old one.
+- TURN and the media forwarder are two switches. You can also run the relay without attachments.
+- The relay can start with Umbra, before you unlock, and keep running in the tray when the window closes. Its settings and data live in a `relay` folder next to your profile, unencrypted. They contain no keys.
+- The hop node (TCP 7711) also asks the router to forward its port, and Privacy & network shows why a node is not listed.
+
+Read the warnings on that page first. The main one: hosting shows your IP address to everyone who uses the relay and ties it to the communities that use it.
+
+### Standalone
+
+```powershell
+cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-days 14 --pow-bits 14 --admin-token <secret> --policy-url https://example.org/abuse
+```
+
+| Flag (env var `UMBRA_RELAY_*`) | Default | Meaning |
+|---|---|---|
+| `--listen` | `0.0.0.0:7700` | HTTP + WebSocket address |
+| `--db` | — | SQLite file for stored blobs |
+| `--name` | `umbra-relay` | Name reported in `/v1/info` |
+| `--pow-bits` | `14` | Proof-of-work difficulty for writes |
+| `--ttl-days` | `14` | How long blobs are kept |
+| `--max-mb` | `0` (no cap) | Storage cap; the oldest blobs are dropped to make room |
+| `--no-files` | off | Refuse blobs over 260 KiB (no attachments), and say so in `/v1/info` |
+| `--admin-token` | — | Enables `DELETE /v1/admin/blob/{id}` for takedowns |
+| `--policy-url` | — | Abuse or policy page shown to clients |
+| `--public-ip` | — | Address clients reach you at (needed for TURN and the forwarder) |
+| `--turn-listen` | — | Run TURN/STUN, for example `0.0.0.0:3478` (UDP) |
+| `--turn-min-port` / `--turn-max-port` | `49152` / `49999` | TURN relay port range |
+| `--sfu-listen` | — | Run the media forwarder, for example `0.0.0.0:7701` (UDP) |
+
+Notes:
+
+- Put the relay behind TLS (Caddy, nginx) and give clients the `https://` URL.
+- `GET /v1/ip` returns the caller's address, so people setting up a relay can learn their public IP. Nothing is stored.
+- `GET /v1/info` reports limits, TURN and forwarder details. Clients pick these up by themselves.
+- `GET /v1/nodes` is the hop node directory. Nodes solve a proof of work and pass a reachability check, and each listing lasts 10 minutes.
+- `GET /metrics` exposes Prometheus counters.
+- TURN credentials are time-limited and given to anyone who solves the proof of work, so there are no accounts. Media is end-to-end encrypted and you cannot read it, but you carry its bandwidth and see the IP addresses of the people in calls. A public TURN server refuses to relay into private and loopback address ranges.
+- You are still the operator of a server, so know the rules where you run it. The design keeps what you hold to a minimum, but it does not make that question go away.
+
+---
+
+## How the pieces fit
+
+1. **Identity.** A 24-word phrase derives a root secret. Each community gets its own persona keys, derived deterministically, so restoring the phrase restores them all.
+
+2. **Unlocking.** Local data is encrypted under one random data key. Each way of unlocking is a slot that wraps that same key: the passphrase, "stay signed in" through the OS credential store, Windows Hello, or a FIDO2 key. Methods can be added and removed without re-encrypting anything. The passphrase slot always remains. A profile can instead require passphrase *and* security key together (Settings → Sign-in & security).
+
+3. **Joining.** An invite (`umbra://join/…`) carries:
+   - the community ID and the pinned genesis hash
+   - relay hints: the community's relays plus up to 8 of the inviter's default relays
+   - a size hint and a one-time secret
+
+   Before joining, the app shows the community's name, size and retention, and whether its relays answer. The joiner posts a sealed join request. Any online member with invite rights validates it, records a `Join` op and adds the joiner to the MLS group. In upgraded communities, the joiner then downloads a bundle in chunks (the ledger from its last snapshot, and the MLS tree) and checks its hash, its spine and the tree before joining.
+
+4. **Messaging.** Each community is one MLS group. Messages are MLS `PrivateMessage`s wrapped in an outer envelope keyed by a per-community routing secret. They are padded to size buckets and posted to every relay in the community's relay set. Mailbox IDs rotate daily.
+
+5. **Ordering.** Commits go to the sequencer relay, so every member sees one commit order per epoch. Members publish a beacon of their group state. If two members at the same epoch hold different states, the sequencer has shown them different commits, and both are warned. Application messages use Lamport clocks, with clamped claims.
+
+6. **Owner and roles.** Every moderation or settings change is a signed op. It takes effect when its author holds the permission, and every client applies it the same way. The rules follow Discord's:
+   - The owner can do anything and can hand ownership on.
+   - Administrator grants every permission, but its holder still cannot act on members or roles at or above their own highest role.
+   - Nobody can grant a permission they lack.
+   - Channel permissions are resolved from @everyone, then roles (denies, then allows), then the member's own overwrite. A synced channel uses its category's permissions.
+   - A kick or ban triggers an MLS remove and a rotation of the routing secret.
+
+7. **Ledger v4: checkpoints.** The owner can upgrade a community. After that, the upgrade, every checkpoint and every handover of ownership form a signed **spine**, and any op that neither leads up to the latest spine op nor builds on it is void.
+   - The owner's devices write a checkpoint after 64 ops, after five quiet minutes, or soon after someone's authority is taken away.
+   - A checkpoint signs a hash of the compacted state, and every member recomputes it.
+   - After the second checkpoint, older ops are dropped, and a new member starts from a snapshot it can check against the pinned genesis.
+   - An op that removes authority is ordered before whatever its target did at the same time, so a kicked, banned or demoted member cannot backdate an op to get in first.
+   - Members that fall behind catch up from others: a few missing ops, or the whole ledger from its snapshot.
+
+8. **Private channels.** A channel that @everyone cannot view gets its own MLS group under the community. Members who can view it publish key packages. Any member who already holds the channel's keys adds new viewers and removes members who lost access. Messages, reactions, pins and calls in that channel use its group.
+
+9. **History and storage.** Retention is enforced on every device. Messages past their retention are deleted along with their cached files, and the store shrinks after deletes. Missed history (backfill) comes from one other member, is sealed to the asker, is limited to what the asker may read, and is checked against the authors' signatures. Community settings show the community's **footprint**: what it costs on every member's device, how fast it grows, and warnings when its relays cannot carry what it uses.
+
+10. **Hops.** Each device can run a hop node and list it on its relays. A client builds a telescoping circuit through N nodes. Each node holds one layer key and passes only fixed-size cells. The circuit is offered to the rest of the app as a password-protected SOCKS5 proxy on loopback. Nodes from the same /24 (or /48) are never used twice in one path, and the exit node connects only to relays it uses itself.
+
+11. **Calls.** Full mesh up to 6 people, then a media forwarder on one of the community's relays, which passes on frames it cannot decrypt. Clients follow a move only to a relay already in the community's list. With hops on, the app gets a UDP tunnel on loopback in place of the TURN or forwarder address, and datagrams leave from the last hop. Only relayed ICE candidates ever leave a device: the core drops anything else.
+
+12. **Devices and backups.** A linked device gets its own MLS leaf, bound to the persona by a signature. Unlinking removes its leaves and rotates routing in every group. A backup is an Argon2id + XChaCha20-Poly1305 file holding one device's full state.
+
+---
+
+## Cryptography at a glance
+
+| Purpose | Construction |
+|---|---|
+| Group messaging | MLS, ciphersuite `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`, `PURE_CIPHERTEXT` wire format |
+| MLS leaf binding | Each leaf credential carries a hybrid signature by the persona over the MLS signature key |
+| Identity signatures | Ed25519 + ML-DSA-65; both must verify; every signing context is domain-separated |
+| Sealed boxes | X-Wing KEM + HKDF + XChaCha20-Poly1305 |
+| Outer envelope | XChaCha20-Poly1305 under a key from the routing secret; mailbox = HKDF(routing secret, day) |
+| Call media | AES-256-GCM per frame; key = HKDF(MLS exporter, epoch, sender) |
+| Hop circuits | X-Wing per hop, then ChaCha20 layers over fixed-size cells |
+| At rest | XChaCha20-Poly1305 per value, AAD = table and row key; data key wrapped per unlock slot |
+| Passphrases | Argon2id, with parameters stored per slot and raised when the defaults go up |
+| Hashing | SHA3-256 with length-prefixed parts |
+
+The full table, adversaries and residual risks are in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+---
+
+## Testing
+
+Run everything before committing (clippy with warnings as errors, all tests, the UI type check, `cargo audit`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1
+```
+
+Add `-Quick` to skip the end-to-end tests and the audit. Or run the pieces yourself:
 
 ```powershell
 cargo test --workspace
@@ -70,73 +302,79 @@ cargo test --workspace
 cd apps/desktop; npm run check
 ```
 
-## Running a relay for others
+What the suites cover:
 
-**From the app.** Settings → Relay runs the same relay inside Umbra. Pick who can connect: this computer, your local network, or the internet. For the internet you need your public address (the app can ask one of your relays or your router) and the TCP port forwarded to you; the app can ask the router to do that with UPnP, and removes the mapping when the relay stops. TURN and the media forwarder are two switches. The relay can start with Umbra, before you unlock, and keep running in the tray when the window closes. Its settings and data live in a `relay` folder next to your profile, unencrypted: they contain no keys. Read the warnings on that page first; the main one is that hosting shows your IP address to everyone who uses the relay and ties it to the communities that use it.
+| Suite | Covers |
+|---|---|
+| `umbra-core/tests/e2e.rs`, `phase2.rs`, `private.rs`, `devices.rs`, `friends.rs`, `emoji.rs`, `calls.rs`, `hops.rs`, `v4.rs` | Multi-profile end-to-end runs against real relays: joins, roles, private channels, linking, DMs, emoji, call keys, hop circuits, ledger v4 upgrade and catch-up |
+| `umbra-core/tests/attacks.rs` | A modified client among honest members: clocks set to extreme values, forged or edited messages, unauthorized group changes, forked groups, banned members returning. Each test was confirmed to fail with its defence switched off |
+| `umbra-ledger/tests/roles.rs`, `robustness.rs` | Permission algorithm and property tests on the ledger |
+| `umbra-net/tests/hop.rs`, `hopnet.rs`, `relay_roundtrip.rs` | Cells, circuits, path selection, node directory, relay client |
+| `umbra-relay/tests/host.rs`, `media.rs` | Relay hosting, TURN and the forwarder |
+| `umbra-proto/tests/robustness.rs`, `fuzz/` | Decoders for hostile input |
 
-**Standalone.**
+---
+
+## Releases and updates
+
+While a profile is unlocked, Umbra checks for new versions every few hours. It downloads them in the background and installs them at the next restart or when it quits. Settings → Updates shows the status and offers "Restart to update".
+
+- Checks follow your privacy settings: none while the network is cut, and through your SOCKS5 proxy when one is set.
+- Every package must carry the release signature, and the signature must name the version it announces, so an old release cannot be passed off as a new one.
+- The updater stays inert until `plugins.updater.endpoints` and `pubkey` are set in `apps/desktop/src-tauri/tauri.conf.json`. Release builds that produce update packages use:
 
 ```powershell
-cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-days 14 --pow-bits 14 --admin-token <secret> --policy-url https://example.org/abuse
+cd apps/desktop; npm run release
 ```
 
-- Put it behind TLS (Caddy, nginx) and give clients the `https://` URL.
-- Blobs expire after `--ttl-days`. `--max-mb` caps storage; the oldest blobs are dropped to make room. The relay holds no keys and cannot read content.
-- `GET /v1/ip` answers with the caller's address, so people setting up their own relay can learn their public IP. Nothing is stored.
-- To honor a takedown for a specific blob ID: `DELETE /v1/admin/blob/{id}` with `Authorization: Bearer <secret>`.
-- `GET /metrics` exposes Prometheus counters.
-- **Calls (optional).** Add `--public-ip <address clients reach you at>` and either or both of:
-  - `--turn-listen 0.0.0.0:3478` runs a TURN/STUN server, so calls connect between people behind strict networks. Open that UDP port and the relay range (`--turn-min-port` to `--turn-max-port`, default 49152–49999).
-  - `--sfu-listen 0.0.0.0:7701` runs the media forwarder that calls move to when a seventh person joins. Open that UDP port.
-
-  Clients find both on their own through `/v1/info`; nobody configures anything. Credentials are time-limited and handed to anyone who solves the proof of work, so there are no accounts. Media is end-to-end encrypted and you cannot read it, but you carry its bandwidth and you see the IP addresses of people in calls. A public TURN server refuses to relay into private and loopback address ranges.
-- You are still the operator of a server. Know the rules where you run it. The design minimizes what you hold, but it does not make that question go away.
-
-## How the pieces fit
-
-1. **Identity.** A 24-word phrase derives a root secret. Each community gets its own persona keys, derived deterministically, so restoring the phrase restores them all.
-   **Unlocking.** Local data is encrypted under one random data key. Each way of unlocking (the passphrase, "stay signed in" through the OS credential store, Windows Hello, a FIDO2 security key) is a slot that wraps that same key, so methods can be added and removed without re-encrypting anything. The passphrase always remains. A profile can instead require passphrase *and* security key together (Settings → Sign-in & security).
-2. **Joining.** An invite (`umbra://join/…`) carries the community ID, the pinned genesis hash, relay hints and a one-time secret. The joiner posts a sealed join request. Any online member with invite rights validates it, records a `Join` op in the ledger and adds the joiner to the MLS group.
-3. **Messaging.** Each community is one MLS group. Messages are MLS `PrivateMessage`s wrapped in an outer envelope keyed by a per-community routing secret. They are padded to size buckets and posted to every relay in the community's relay set. Nothing is sent member to member.
-4. **Ordering.** Commits go to the first relay (the "sequencer") so that every member sees one commit order per epoch. Application messages use Lamport clocks.
-5. **Owner and roles.** Every moderation or settings change is a signed op, applied when its author holds the permission, the same way on every client. The rules follow Discord's: the owner can do anything and can hand ownership to someone else; Administrator grants every permission but still cannot act on members or roles at or above the holder's own highest role; nobody can grant a permission they lack. Channel permissions are worked out from @everyone, then roles (denies, then allows), then the member's own overwrite, and a channel synced to its category uses the category's. A kick or ban triggers an MLS remove and a routing-secret rotation. Communities made with the old governance models keep working; their proposals and votes are no longer accepted.
-6. **Private channels.** A channel that @everyone cannot view gets its own MLS group under the community. Members who can view it publish key packages; any member who already holds the channel's keys adds new viewers and removes members who lost access (a role change, an overwrite, a kick). Messages, reactions, pins and calls in the channel use that group, and members drop anything for a private channel that arrives through the community group.
-7. **Calls. WebRTC full mesh up to 6 people; when one more joins, everyone moves to a media forwarder on one of the community's relays, which passes on frames it cannot decrypt. Signaling travels inside MLS. Each frame is AES-256-GCM encrypted in a worker, with per-sender keys derived from the MLS exporter for that epoch. Relays that run TURN are used automatically.
+---
 
 ## Known limitations
 
-These are real gaps, not polish items:
+These are real gaps, not polish items. The threat model has the complete list.
 
-- **Private channels** have Discord's behaviour except for history: someone given access sees only messages sent after their device joined the channel's key group (MLS forward secrecy). Channel names, topics and permissions are part of the community ledger that every member holds, so the UI hides private channels you cannot see, but a modified client could list their *names*; it never gets their content. The owner and Administrators can view every channel, so their devices hold every private channel's keys. Keys reach a new viewer only when a member who already holds them is online. A new private channel is set up by the owner at once, or by another viewer after 90 seconds.
-- **The bundled relay** serves plain HTTP. That is enough for the content, which is end-to-end encrypted, but relay traffic (mailbox IDs, sizes, timing) is not hidden from your network; put a TLS proxy in front for a long-running public relay, as with the standalone one. UPnP does not open the TURN relay port range. The reachability check runs from your own network, and many routers cannot connect to their own public address, so a failed check is not proof that others cannot reach you.
-- **Large calls** need a relay in the community's list that runs the media forwarder (`--sfu-listen`); without one, calls stay capped at 6 people. A forwarded call is limited to 50 people, sends every participant every other participant's video at full quality (no simulcast or bandwidth adaptation), and does not move back to a mesh when people leave. The forwarder supports VP8 video and Opus audio only.
-- **Calls never connect members directly**, in any mode, because that would show each caller's IP address to the others. Media goes through TURN on the community's relays (`--turn-listen`), a TURN server you add in Settings, or a relay's media forwarder. A community whose relays offer none of these has no calls. Only relayed ICE candidates leave a device (the core drops anything else), STUN is not used, and offers, answers and candidates are sealed to the one member they are for, so other members of the community cannot read them. Relay TURN is UDP only, so networks that block UDP entirely still cannot call. Relayed calls end after 12 hours, when the credentials expire.
-- **Hops.** By default every connection to a relay goes through 3 other members' devices, and call media through 2, in the way Tor builds circuits; the relay sees the last member's address, not yours. Both counts are set per device (0 to 10) in Settings → Privacy & network, and each device relays for others unless that is turned off. With fewer members relaying than the count asks for, Umbra stays offline (or the call is not placed) rather than connect another way; 0 is a direct connection and shows relays your IP address. The first member on a path sees your IP address, protection depends on how many members are relaying, a device behind a router must have TCP port 7711 forwarded to relay for others, and the code has had no outside review. See `docs/THREAT_MODEL.md` for the full list of limits.
-- **Calls and proxies.** A SOCKS5 proxy (or High anonymity) replaces hops, and call media is UDP and does not go through the proxy. In that setup other callers never see your IP address, but the relay that runs TURN or the forwarder does. A TURN server added in Settings is not used for calls made through hops.
-- **Proxy settings fail closed.** High anonymity with no proxy, or a proxy address Umbra cannot use, means no connections at all rather than direct ones. Only SOCKS5 proxies are supported (`socks5h://host:port`; the proxy resolves names). Shared blocklists must be `https` (or an onion service).
-- **Security keys (FIDO2)** have never been tested against a real key. The code uses the Windows WebAuthn API with the `hmac-secret` extension, needs Windows 11 (WebAuthn API version 4 or later) and a key that supports `hmac-secret`, and works on Windows only. Other platforms offer the passphrase and "stay signed in" only. If you choose "passphrase and key required" and lose the key, the only way back in is restoring from your recovery phrase.
-- **"Stay signed in"** keeps a key in the OS credential store, so anyone who can use your OS account can open Umbra at launch without a passphrase. It is off by default. It is used only at launch: after an auto-lock the lock screen appears.
-- **Wrong-passphrase delays** (after 3 failures, doubling up to 5 minutes) are enforced by the app. Someone who copies the data file can guess offline at Argon2id speed, so the passphrase still has to be strong.
-- **Tor** works through an external SOCKS5 proxy (for example, Tor Browser or the tor daemon). It is not embedded.
-- **Linked devices** (Settings → Devices) all hold the same recovery secret. Unlinking a device removes it from every group, so it reads nothing new, but it cannot make that device forget your identity; if a device is stolen while unlocked, treat the identity as exposed. A link code is good for 10 minutes and one use; always compare the six check digits before approving. Linking without a proxy shows the new device's IP address to your relays. A device that stays offline for more than about two weeks can miss changes and may need linking again. Calls are not coordinated between your devices: answer on one.
-- **Restoring from the phrase** recovers your identities but not your memberships or history. An encrypted backup file (Settings → Backup) restores both. A backup is a copy of one device, not a second device: run only one copy, and expect a backup older than about two weeks to need fresh invites, because group keys move on and relays only keep two weeks of traffic.
-- **Shared blocklists** match exact files only (one SHA-256 per line). They are checked when a file is sent or downloaded, so a blocked file's name and size still appear in the message. Each client fetches the lists itself through its proxy settings; the list's host can see that someone fetched it.
-- **No ledger checkpoints.** Every member keeps and replays the whole governance log. Launch no longer re-verifies signatures of ops already in the local store, but a new member still downloads and verifies everything. A checkpoint that new members could trust without replaying needs a finality rule the ledger does not have yet.
-- **Notifications** are local only (no push service), so nothing arrives while Umbra is closed or locked.
-- **Disk encryption** is app-level (per-value AEAD) rather than SQLCipher. Metadata such as row counts and approximate sizes is visible to someone with the file.
-- **Permission bit 62 (Administrator)** exceeds JavaScript's safe-integer precision. The UI handles it arithmetically, but treat it carefully when you extend the UI.
-- **Untested in the running app:** muting a DM from its header, @mention autocomplete in a real community (tested in the demo only), syncing read state between linked devices, a real seven-person call moving to the forwarder (tested with a lowered limit), and calls across real NATs and the public internet (tested on one machine with relay-only connections). Of the v3 features, a non-owner setting up a private channel after the 90-second wait, two viewers setting one up at the same moment, drag-to-reorder against a real community, and UPnP against a real router have only been exercised in tests or the demo.
-- **Friends and messaging community members.** Right-click anyone to message them or send a friend request. The request goes through the community's group, sealed to that member's community persona, so other members see only that you sent them something sealed, not what it is. Accepting shows the sender's profile name and safety number, which link the community member to their identity elsewhere. Friendship is kept in the 1:1 DM; there is no online status, since showing it would leak activity.
-- **Local-only preferences.** Per-channel mutes, notification levels, notes and blocks are kept on one device and do not sync to your linked devices. Blocking only hides messages on your screen; the blocked member is not told and can still read and reply.
-- **No external audit.** OpenMLS's post-quantum ciphersuite is a release candidate.
+- **No external audit.** OpenMLS's post-quantum ciphersuite is a release candidate, and the hop network is new anonymity code with no outside review. Do not treat it as equal to Tor.
+- **Hops.**
+  - The first hop sees your IP address, as a Tor guard does.
+  - You are hidden only among the members relaying at that moment.
+  - With fewer relaying members than the hop count, Umbra stays offline (or the call is not placed). 0 hops is a direct connection and shows relays your IP address.
+  - A device behind a router that neither supports UPnP nor has TCP 7711 forwarded cannot relay for others.
+  - Each call hop adds delay.
+- **Calls.**
+  - Without TURN or a forwarder on the community's relays (or a TURN server you add), there are no calls.
+  - Relay TURN is UDP only.
+  - Relayed calls end after 12 hours, when the credentials expire.
+  - Large calls need a relay running `--sfu-listen`. A forwarded call is limited to 50 people, VP8 and Opus only, with no simulcast. It does not move back to a mesh when people leave.
+  - A SOCKS5 proxy replaces hops, but call media does not go through it, so the relay carrying the call sees your address.
+- **Private channels.**
+  - A new viewer sees only messages sent after their device joined the channel's group.
+  - Channel names, topics and permissions live in the shared ledger, so a modified client could list them.
+  - The owner and Administrators hold every private channel's keys.
+  - Keys reach a new viewer only while a member who already holds them is online.
+- **Ledger.** Communities that have not been upgraded to v4 still replay the whole governance log. In upgraded ones, a sequencer relay can still delay or censor membership changes. It cannot forge them.
+- **The bundled relay** serves plain HTTP. Content is end-to-end encrypted, but mailbox IDs, sizes and timing are visible on your network, so put a TLS proxy in front of a long-running public relay. UPnP does not open the TURN port range. The reachability check runs from your own network and can fail on routers that cannot connect to their own public address.
+- **Security keys (FIDO2)** have not been tested against a real key. They need Windows 11 (WebAuthn API v4+) and a key with `hmac-secret`. Other platforms offer the passphrase and "stay signed in" only.
+- **"Stay signed in"** lets anyone who can use your OS account open Umbra at launch. It is off by default.
+- **Wrong-passphrase delays** are enforced by the app. Someone who copies the data file can guess offline at Argon2id speed.
+- **Tor** works through an external SOCKS5 proxy (Tor Browser or the tor daemon). It is not embedded.
+- **Linked devices** share one root secret. Unlinking cuts a device off from new traffic, but it cannot make that device forget your identity. A device offline for more than about two weeks may need linking again. Calls are not coordinated between your devices.
+- **Restoring from the phrase** recovers your identities but not your memberships or history. Use a backup file for those, run only one copy, and expect a backup older than about two weeks to need fresh invites.
+- **Shared blocklists** match exact files (SHA-256) only. The list's host can see that someone fetched it, and lists are not fetched through hops.
+- **Notifications** are local only, so nothing arrives while Umbra is closed or locked.
+- **Disk encryption** is per-value AEAD, not SQLCipher. Row counts and approximate sizes are visible to someone with the file.
+- **Local-only preferences.** Mutes, notification levels, notes and blocks stay on one device. Blocking hides a member on your side; they are not told.
+- **Permission bit 62 (Administrator)** is beyond JavaScript's safe-integer range. The UI handles it, but take care when extending it.
+- **Untested in the running app:** calls across real NATs and the public internet, a real seven-person move to the forwarder, UPnP against a real router, and some multi-device edge cases. These have been exercised only in tests or the demo.
+
+---
 
 ## On liability
 
-Using a ledger does not make anyone immune from the law. This design reduces exposure structurally:
+Using a ledger does not put anyone above the law. The design reduces exposure structurally:
 
 - No central operator exists.
-- Relays hold only short-lived ciphertext.
-- Each community's owner and moderators moderate it, with every action recorded in its signed audit log.
-- Relay operators get a takedown hook and expiry.
+- Relays hold only short-lived ciphertext, with expiry and a takedown hook.
+- Each community's owner and moderators moderate it, and every action is recorded in its signed audit log.
+- Communities can limit what is kept and for how long.
 
-Anyone deploying or operating it should get their own legal advice.
+Anyone deploying or operating Umbra should get their own legal advice.

@@ -125,6 +125,16 @@ pub enum Wire {
     /// authenticator and `salt`, so only members at that same state can
     /// check it. A mismatch means members were shown different commits.
     Beacon { epoch: u64, salt: [u8; 16], tag: [u8; 32] },
+    /// To a joiner's reply mailbox: "the ledger still counts you as a
+    /// member" (a leave that never arrived). The clock is where a leave op
+    /// would go now, so the joiner can sign one.
+    StillMember { parents: Vec<OpHash>, lamport: u64, ts: u64 },
+    /// To an invite mailbox, from a joiner told [`Wire::StillMember`]: their
+    /// own signed leave, so the join that follows can be admitted.
+    JoinLeave(Box<SignedOp>),
+    /// To a joiner's reply mailbox: "the ledger still counts you in, and
+    /// your seat has been in use lately". Ask again after `until` (ms).
+    StillActive { until: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

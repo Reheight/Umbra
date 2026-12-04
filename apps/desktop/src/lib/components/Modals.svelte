@@ -64,6 +64,17 @@
 	let maxUses = $state(0);
 	let expires = $state(168);
 	let invite = $state('');
+	/** The invite's own ID (as under Active invites). Every link starts with
+	 * the community's ID, so links look alike until this part. */
+	const inviteId = $derived.by(() => {
+		try {
+			const p = invite.split('/join/')[1]?.replace(/-/g, '+').replace(/_/g, '/') ?? '';
+			const b = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
+			return Array.from(b.slice(64, 80), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+		} catch {
+			return '';
+		}
+	});
 	async function makeInvite() {
 		await run(async () => {
 			invite = (await app.try(() => app.call<string>('create_invite', { conv: app.activeConv, maxUses, expiresHours: expires }))) ?? '';
@@ -221,6 +232,9 @@
 				<input class="input font-mono text-xs" readonly value={invite} onfocus={(e) => e.currentTarget.select()} />
 				<button class="btn btn-primary" onclick={() => copy(invite).then(() => app.toast('info', 'Invite copied'))}><Icon name="copy" size={15} /></button>
 			</div>
+			{#if inviteId}
+				<p class="mt-1 text-xs text-faint">New invite <span class="font-mono text-muted">{inviteId.slice(0, 8)}</span>. Links to one community start alike; each is its own invite, revoked on its own.</p>
+			{/if}
 		{/if}
 		{#if app.community?.invites.length}
 			<h3 class="label mt-5">Active invites</h3>

@@ -285,8 +285,10 @@
 				<h1 class="truncate text-[1.02rem] font-semibold tracking-tight">{c.name}</h1>
 			</div>
 			{#each GROUPS as [group, ids] (group)}
+				{@const shown = ids.filter((id) => TABS[id][3])}
+				{#if shown.length}
 				{#if group}<div class="eyebrow px-2.5 pt-3 pb-1">{group}</div>{:else}<div class="my-2 h-px bg-line"></div>{/if}
-				{#each ids.filter((id) => TABS[id][3]) as id (id)}
+				{#each shown as id (id)}
 					{@const [label, icon] = TABS[id]}
 					<button
 						class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : id === 'danger' && !owner ? 'text-danger hover:bg-danger/10' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
@@ -296,6 +298,7 @@
 						<Icon name={icon} size={17} class="shrink-0 opacity-70" />{label}
 					</button>
 				{/each}
+				{/if}
 			{/each}
 		</nav>
 
@@ -607,18 +610,18 @@
 								{/each}
 								<div class="mb-5"></div>
 							{/if}
-							{#if c.proto < 4}
+							{#if c.proto < 4 && !owner}
+								<p class="text-sm text-muted" data-testid="upgrade-card">
+									This community uses the older format, so its storage settings are fixed. Only the owner, {app.memberName(c.owner)}, can upgrade it.
+								</p>
+							{:else if c.proto < 4}
 								<div class="rounded-xl border border-line p-4" data-testid="upgrade-card">
 									<h3 class="font-semibold">This community uses the older format</h3>
 									<p class="mt-1 text-sm text-muted">
 										In it, the record of every change is kept for good on every member's device, and nothing can be switched off or expire. Upgrading lets devices drop old records, lets the community decide what is kept, and closes several ways a member could tamper with the group while others are offline.
 									</p>
 									<p class="mt-2 text-sm text-muted">Members on an older version of the app are locked out until they update. A notice is posted in the first channel before the switch.</p>
-									{#if owner}
-										<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={upgrade} data-testid="upgrade">Upgrade community</button></div>
-									{:else}
-										<p class="mt-3 text-xs text-faint">Only the owner, {app.memberName(c.owner)}, can upgrade it.</p>
-									{/if}
+									<div class="mt-4 flex justify-end"><button class="btn btn-primary" onclick={upgrade} data-testid="upgrade">Upgrade community</button></div>
 								</div>
 							{:else}
 								<label class="label" for="keep">Keep messages</label>

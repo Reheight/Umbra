@@ -72,18 +72,30 @@ pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> 
 
 #[derive(Clone)]
 pub struct RelayClient {
+    /// The relay's address as communities name it.
     pub base: String,
+    /// Where requests actually go: `base`, or for a relay on this computer
+    /// its loopback address.
+    dial: String,
     http: reqwest::Client,
     socks5: Option<String>,
 }
 
 impl RelayClient {
     pub fn new(base: &str, http: reqwest::Client, socks5: Option<String>) -> Self {
-        Self { base: base.trim_end_matches('/').to_owned(), http, socks5 }
+        let base = base.trim_end_matches('/').to_owned();
+        Self { dial: base.clone(), base, http, socks5 }
+    }
+
+    /// Send requests to `dial` instead (a relay this computer hosts, reached
+    /// on loopback), keeping `base` as its name.
+    pub fn via(mut self, dial: &str) -> Self {
+        self.dial = dial.trim_end_matches('/').to_owned();
+        self
     }
 
     pub async fn info(&self) -> Result<RelayInfo, RelayError> {
-        let r = self.http.get(format!("{}/v1/info", self.base)).send().await?;
+        let r = self.http.get(format!("{}/v1/info", self.dial)).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
@@ -99,7 +111,7 @@ impl RelayClient {
             .map_err(|e| RelayError::Proxy(e.to_string()))?;
         let r = self
             .http
-            .post(format!("{}/v1/mbox/{}", self.base, hex::encode(mailbox)))
+            .post(format!("{}/v1/mbox/{}", self.dial, hex::encode(mailbox)))
             .header(POW_HEADER, nonce.to_string())
             .body(blob.as_ref().clone())
             .send()
@@ -114,7 +126,7 @@ impl RelayClient {
     pub async fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, RelayError> {
         let r = self
             .http
-            .post(format!("{}/v1/fetch", self.base))
+            .post(format!("{}/v1/fetch", self.dial))
             .body(postcard::to_stdvec(req).expect("serializable"))
             .send()
             .await?;
@@ -131,7 +143,7 @@ impl RelayClient {
         let nonce = tokio::task::spawn_blocking(move || pow::solve(&MEDIA_POW_TAG, &b2, pow_bits))
             .await
             .map_err(|e| RelayError::Proxy(e.to_string()))?;
-        let r = self.http.post(format!("{}{path}", self.base)).header(POW_HEADER, nonce.to_string()).body(body.as_ref().clone()).send().await?;
+        let r = self.http.post(format!("{}{path}", self.dial)).header(POW_HEADER, nonce.to_string()).body(body.as_ref().clone()).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
@@ -160,7 +172,7 @@ impl RelayClient {
         let nonce = tokio::task::spawn_blocking(move || pow::solve(&NODES_POW_TAG, &b2, pow_bits))
             .await
             .map_err(|e| RelayError::Proxy(e.to_string()))?;
-        let r = self.http.post(format!("{}/v1/nodes", self.base)).header(POW_HEADER, nonce.to_string()).body(body).send().await?;
+        let r = self.http.post(format!("{}/v1/nodes", self.dial)).header(POW_HEADER, nonce.to_string()).body(body).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
@@ -169,7 +181,7 @@ impl RelayClient {
 
     /// The hop-network nodes the relay lists.
     pub async fn nodes(&self) -> Result<Vec<NodeEntry>, RelayError> {
-        let r = self.http.get(format!("{}/v1/nodes", self.base)).send().await?;
+        let r = self.http.get(format!("{}/v1/nodes", self.dial)).send().await?;
         if !r.status().is_success() {
             return Err(RelayError::Status(r.status().as_u16()));
         }
@@ -191,7 +203,7 @@ impl RelayClient {
     }
 
     fn ws_url(&self) -> Result<url::Url, RelayError> {
-        let mut u = url::Url::parse(&format!("{}/v1/ws", self.base)).map_err(|e| RelayError::Url(e.to_string()))?;
+        let mut u = url::Url::parse(&format!("{}/v1/ws", self.dial)).map_err(|e| RelayError::Url(e.to_string()))?;
         let scheme = match u.scheme() {
             "https" => "wss",
             "http" => "ws",

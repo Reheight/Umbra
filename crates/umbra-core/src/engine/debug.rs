@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 
 static STRANGER_GRACE: AtomicU64 = AtomicU64::new(v4::STRANGER_GRACE_MS);
+static REJOIN_QUIET: AtomicU64 = AtomicU64::new(rejoin::REJOIN_QUIET_MS);
+
+/// How long a seat must be silent before a returning device may take it.
+pub(super) fn rejoin_quiet() -> u64 {
+    REJOIN_QUIET.load(Ordering::Relaxed)
+}
 
 /// How long a stranger may sit in the encrypted group.
 pub(super) fn stranger_grace() -> u64 {
@@ -31,6 +37,13 @@ impl Core {
     #[doc(hidden)]
     pub fn debug_set_stranger_grace(ms: u64) {
         STRANGER_GRACE.store(ms, Ordering::Relaxed);
+    }
+
+    /// For tests: how long a seat must be silent before a returning device
+    /// may take it over, in this process.
+    #[doc(hidden)]
+    pub fn debug_set_rejoin_quiet(ms: u64) {
+        REJOIN_QUIET.store(ms, Ordering::Relaxed);
     }
 
     /// For tests: send any message body to the group as it is, with the

@@ -287,6 +287,12 @@ async fn a_hosted_relay_is_shared_at_its_public_address() {
     assert_eq!(host.community(&old).await.unwrap().relays, vec![public.clone()]);
     let invite = umbra_proto::Invite::decode(&host.create_invite(&old, 1, 24).await.unwrap()).unwrap();
     assert_eq!(invite.relays, vec![public.clone()]);
+    // The public address does not answer here (it is a documentation
+    // address), yet the host stays online: it dials its own relay here.
+    eventually("the host reaches its relay under its public name", || async {
+        host.status().await.relays.iter().any(|(r, up)| *r == public && *up)
+    })
+    .await;
     let new = host.create_community("Annex").await.unwrap();
     assert_eq!(host.community(&new).await.unwrap().relays, vec![public.clone()]);
 
@@ -313,4 +319,91 @@ async fn a_move_to_another_relay_reaches_members_on_the_old_one() {
     eventually("bob joined", || async { conv_ids(&bob).await.contains(&conv) }).await;
     alice.act(&conv, ActionInput::SetRelays { relays: vec![new.clone()] }).await.unwrap();
     eventually("bob moved too", || async { bob.community(&conv).await.is_ok_and(|c| c.relays == vec![new.clone()]) }).await;
+}
+
+/// A community has one join waiting at most, and it can be called off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_pending_join_per_community_and_it_can_be_cancelled() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let conv = alice.create_community("Quiet").await.unwrap();
+    let (first, second) = (alice.create_invite(&conv, 1, 24).await.unwrap(), alice.create_invite(&conv, 1, 24).await.unwrap());
+    // Nobody is around to admit him.
+    alice.shutdown();
+    bob.join(&first).await.unwrap();
+    let again = bob.join(&second).await.unwrap();
+    let pending = bob.conversations().await.1;
+    assert_eq!(pending.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec![again.clone()], "the newer attempt replaces the older");
+    bob.cancel_join(&again).await.unwrap();
+    assert!(bob.conversations().await.1.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_who_left_can_join_again() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let conv = alice.create_community("Revolving Door").await.unwrap();
+    let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    for round in 0..2 {
+        bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+        eventually("bob is in", || async { conv_ids(&bob).await.contains(&conv) }).await;
+        eventually("alice sees bob", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+        let text = format!("round {round}");
+        alice.send_message(&conv, &general, &text, None).await.unwrap();
+        eventually("bob reads", || async { texts(&bob, &conv, &general).await.contains(&text) }).await;
+        bob.leave(&conv).await.unwrap();
+        eventually("alice sees bob go", || async { alice.community(&conv).await.unwrap().members.len() == 1 }).await;
+    }
+}
+
+/// A member whose leave never reached the others (here: their device is
+/// gone, restored from the recovery phrase) comes back with an invite: the
+/// community still counts them in, so they sign their leave first and are
+/// admitted after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_the_community_still_counts_can_join_again() {
+    // The seat need not be quiet first here: `attacks` tests that rule.
+    Core::debug_set_rejoin_quiet(0);
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let settings = Settings { relays: vec![relay.clone()], anonymity: Anonymity::Standard, ..Default::default() };
+    let (bob, phrase) =
+        Core::create_with(&dir.path().join("bob"), "test-pass", "bob", settings.clone(), umbra_core::Prefs::direct(), PassphraseParams::TEST).await.unwrap();
+    let conv = alice.create_community("Lost and Found").await.unwrap();
+    let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob is in", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    eventually("alice sees bob", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+    // The device is lost without a word to anyone.
+    bob.shutdown();
+    drop(bob);
+    let bob = Core::restore(&dir.path().join("bob-again"), "test-pass", &phrase, "bob", settings, umbra_core::Prefs::direct(), PassphraseParams::TEST)
+        .await
+        .unwrap();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob is back in", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    eventually("alice counts bob once", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
+    alice.send_message(&conv, &general, "welcome back", None).await.unwrap();
+    eventually("bob reads", || async { texts(&bob, &conv, &general).await.contains(&"welcome back".to_string()) }).await;
+}
+
+/// Leaving needs a relay to tell the others: without one they would count
+/// the member in for good and refuse them when they come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_while_no_relay_answers_is_refused() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let conv = alice.create_community("Stay Put").await.unwrap();
+    bob.join(&alice.create_invite(&conv, 1, 24).await.unwrap()).await.unwrap();
+    eventually("bob is in", || async { conv_ids(&bob).await.contains(&conv) }).await;
+    bob.shutdown();
+    assert!(bob.leave(&conv).await.is_err(), "offline, the leave is refused");
+    assert!(conv_ids(&bob).await.contains(&conv), "and nothing was deleted");
 }

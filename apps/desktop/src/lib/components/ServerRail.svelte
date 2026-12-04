@@ -14,6 +14,17 @@
 	function openDms() {
 		app.openFriends();
 	}
+
+	function cancelJoin(id: string, name: string) {
+		app.confirm(
+			`Stop joining ${name}?`,
+			'Your request is withdrawn on this device. To try again you need an invite, the same one or a new one.',
+			async () => {
+				const done = await app.try(() => app.call('cancel_join', { pending: id }).then(() => true), 'Join cancelled');
+				if (done) app.list.pending = app.list.pending.filter((p) => p.id !== id);
+			}
+		);
+	}
 </script>
 
 <nav class="flex w-[72px] shrink-0 flex-col items-center gap-2 overflow-y-auto py-3" aria-label="Communities">
@@ -57,9 +68,16 @@
 	{/each}
 
 	{#each app.list.pending as p (p.id)}
-		<div class="relative" title="Joining {p.nameHint}… waiting for a member to admit you">
-			<div class="grid size-12 animate-pulse place-items-center rounded-[14px] border-2 border-dashed border-bg-4 text-sm text-muted">{initials(p.nameHint)}</div>
-		</div>
+		<button
+			class="group relative"
+			title="Joining {p.nameHint}… waiting for a member to admit you. Click to cancel."
+			aria-label="Cancel joining {p.nameHint}"
+			data-testid="pending-join"
+			onclick={() => cancelJoin(p.id, p.nameHint)}
+		>
+			<div class="grid size-12 animate-pulse place-items-center rounded-[14px] border-2 border-dashed border-bg-4 text-sm text-muted group-hover:animate-none group-hover:border-danger/60">{initials(p.nameHint)}</div>
+			<span class="absolute -top-1 -right-1 hidden size-5 place-items-center rounded-full border-2 border-bg-0 bg-danger text-white group-hover:grid group-focus-visible:grid"><Icon name="x" size={11} /></span>
+		</button>
 	{/each}
 
 	<button class="group grid size-12 place-items-center rounded-[14px] border border-dashed border-bg-4 text-muted transition hover:border-accent hover:text-accent" onclick={() => (app.modal = 'create')} title="Create a community">

@@ -938,6 +938,7 @@ export function mockBackend(): Backend {
 		create_community: (a) => {
 			const x = mkCommunity(a.name, true);
 			x.msgs.clear();
+			x.proto = 4;
 			convs.set(x.id, x);
 			emit({ type: 'convListChanged' });
 			return x.id;
@@ -1040,7 +1041,7 @@ export function mockBackend(): Backend {
 			setTimeout(() => {
 				const who = conv.members.filter((x) => x.id !== me)[Math.floor(Math.random() * (conv.members.length - 1))];
 				if (!who) return;
-				emit({ type: 'typing', conv: a.conv, channel: a.channel, member: who.id, name: who.nick ?? who.displayName });
+				emit({ type: 'typing', conv: a.conv, channel: a.channel, member: who.id, name: who.nick ?? who.displayName, ts: Date.now() });
 				setTimeout(() => {
 					const replies = ['agreed', 'interesting, say more?', '🔐 nice', 'source?', 'that tracks with the threat model'];
 					const r = mkMsg(conv, a.channel, who.id, replies[Math.floor(Math.random() * replies.length)]);

@@ -297,6 +297,10 @@ pub struct PendingJoinDto {
     pub id: String,
     pub name_hint: String,
     pub since: u64,
+    /// The community still counts this identity in and its seat has been
+    /// in use lately: the join is asked for again at this time (ms). 0: not
+    /// waiting.
+    pub wait_until: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -318,6 +322,9 @@ pub struct MemberDto {
     pub timeout_until: u64,
     pub fingerprint: String,
     pub joined: u64,
+    /// Joined again right after leaving (ms): often a new device, possibly
+    /// someone else holding this identity.
+    pub rejoined: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1084,7 +1091,9 @@ pub enum CoreEvent {
     ConvUpdated { conv: String },
     ConvListChanged,
     #[serde(rename_all = "camelCase")]
-    Typing { conv: String, channel: String, member: String, name: String },
+    /// `ts` is when the member sent it (their clock), so the UI can drop a
+    /// signal that is older than their last message.
+    Typing { conv: String, channel: String, member: String, name: String, ts: u64 },
     #[serde(rename_all = "camelCase")]
     Call { conv: String, channel: String, call_id: String, from: String, from_name: String, signal: CallSignalDto },
     #[serde(rename_all = "camelCase")]

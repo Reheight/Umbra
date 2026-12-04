@@ -49,6 +49,7 @@ mod debug;
 pub use debug::DebugGroup;
 mod footprint;
 mod hosting;
+mod rejoin;
 mod v4;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
@@ -121,6 +122,16 @@ fn clamp_lamport(local: u64, claimed: u64) -> u64 {
 fn clamp_ts(claimed: u64, now: u64) -> u64 {
     claimed.clamp(now.saturating_sub(MAX_MESSAGE_AGE_MS), now + MAX_CLOCK_AHEAD_MS)
 }
+
+/// How far a typing signal's time may be from our clock and still be shown.
+/// Wide enough for slow routes (Tor) and small clock differences; anything
+/// older was fetched late, such as relay catch-up after being offline.
+const TYPING_LIVE_MS: u64 = 15_000;
+
+/// Whether a typing signal sent at `ts` means the member is typing now.
+fn typing_is_live(ts: u64, now: u64) -> bool {
+    now.saturating_sub(ts) <= TYPING_LIVE_MS && ts.saturating_sub(now) <= TYPING_LIVE_MS
+}
 /// Shared blocklists: refresh interval, retry after a failure, size limits.
 const BLOCKLIST_REFRESH_MS: u64 = 6 * 3_600_000;
 const BLOCKLIST_RETRY_MS: u64 = 15 * 60_000;
@@ -174,6 +185,12 @@ struct PendingJoin {
     display_name: String,
     created: u64,
     is_dm: bool,
+    /// Told the community still counts us in, and sent our leave: once.
+    #[serde(default)]
+    left_stale: bool,
+    /// Told our seat there is still in use: ask again at this time (ms).
+    #[serde(default)]
+    wait_until: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -295,6 +312,9 @@ struct St {
     routes: HashMap<MailboxId, (Route, u64)>,
     profile: Profile,
     period: u64,
+    /// Join requests from people the ledger still counts as members, held
+    /// until their leave arrives.
+    stale_joins: HashMap<(ConvId, MemberId), JoinRequest>,
 }
 
 struct Inner {
@@ -322,6 +342,9 @@ struct Inner {
     /// A relay this computer hosts, as `(address here, address others use)`:
     /// what goes to other people names the second.
     public_relay: PMutex<Option<(String, String)>>,
+    /// When each member was last heard from in each community, as
+    /// (latest, latest written to disk). See [`rejoin`].
+    active: PMutex<HashMap<(ConvId, MemberId), (u64, u64)>>,
     events: broadcast::Sender<CoreEvent>,
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -498,12 +521,21 @@ impl Core {
             Self::load_chans(&store, &mls, &mut conv)?;
             convs.insert(conv.rec.id, conv);
         }
-        let mut pending_joins = HashMap::new();
+        // One pending join per community: the newest. Older ones (from
+        // before this rule) are dropped.
+        let mut newest: HashMap<ConvId, PendingJoin> = HashMap::new();
         for key in store.keys_with_prefix("join/")? {
             if let Some(p) = store.get::<PendingJoin>(&key)? {
-                pending_joins.insert(p.id, p);
+                let older = match newest.get(&p.invite.community) {
+                    Some(cur) if cur.created >= p.created => Some(p),
+                    _ => newest.insert(p.invite.community, p),
+                };
+                if let Some(o) = older {
+                    store.delete(&format!("join/{}", hx(&o.id)))?;
+                }
             }
         }
+        let pending_joins: HashMap<[u8; 16], PendingJoin> = newest.into_values().map(|p| (p.id, p)).collect();
         let mut dm_requests = HashMap::new();
         for key in store.keys_with_prefix("dmreq/")? {
             if let Some(p) = store.get::<DmRequest>(&key)? {
@@ -539,6 +571,7 @@ impl Core {
                     convs,
                     pending_joins,
                     pending_devices,
+                    stale_joins: HashMap::new(),
                     dm_requests,
                     routes: HashMap::new(),
                     profile,
@@ -552,6 +585,7 @@ impl Core {
                 blocklists: PMutex::new(blocklists),
                 friends: PMutex::new(friends),
                 slowmode: PMutex::new(HashMap::new()),
+                active: PMutex::new(HashMap::new()),
                 calls: PMutex::new(HashMap::new()),
                 device,
                 devices: PMutex::new(registry),
@@ -637,6 +671,7 @@ impl Core {
         });
         let (hub, rx) = NetHub::new(cfg, cursors).map_err(|e| CoreError::Net(e.to_string()))?;
         *self.inner.net.lock() = Some(hub);
+        self.dial_own_relay_directly();
         self.spawn_net_loop(rx);
         let mut st = self.inner.st.lock().await;
         self.refresh_subscriptions(&mut st);
@@ -755,6 +790,7 @@ impl Core {
             self.refresh_blocklists(st, now);
             outs.extend(self.device_tick(st, now));
             outs.extend(self.friends_tick(st, now));
+            outs.extend(self.rejoin_tick(st, now));
         }
         self.flush(outs).await;
     }
@@ -1085,9 +1121,15 @@ impl Core {
                 let Some(c) = st.convs.get(&conv) else { return Ok(outs) };
                 let secret = c.ledger.state().and_then(|s| s.invites.get(&invite)).map(|i| i.secret);
                 let Some(secret) = secret else { return Ok(outs) };
-                if let Wire::JoinRequest(req) = invite_routing(&secret).open(period, env)? {
-                    self.on_join_request(st, &conv, req)?;
-                    outs.extend(self.drive(st, &conv));
+                match invite_routing(&secret).open(period, env)? {
+                    Wire::JoinRequest(req) => {
+                        if let Some(mid) = self.on_join_request(st, &conv, req.clone())? {
+                            outs.extend(self.ask_for_leave(st, &conv, mid, req));
+                        }
+                        outs.extend(self.drive(st, &conv));
+                    }
+                    Wire::JoinLeave(op) => self.on_join_leave(st, &conv, *op, &mut outs),
+                    _ => {}
                 }
                 self.inner.store.mark_seen(&env_id, now_ms())?;
             }
@@ -1095,6 +1137,8 @@ impl Core {
                 let Some(pj) = st.pending_joins.get(&pending).cloned() else { return Ok(outs) };
                 match reply_routing(&pj.reply_secret).open(period, env)? {
                     Wire::JoinAccept(acc) => self.on_join_accept(st, pj, (*acc).into())?,
+                    Wire::StillMember { parents, lamport, ts } => outs.extend(self.leave_stale(st, pj, parents, lamport, ts)?),
+                    Wire::StillActive { until } => self.wait_to_rejoin(st, pj, until)?,
                     Wire::JoinAcceptV4(head) => {
                         let pending = pj.id;
                         self.spawn_admission(*head, move |core, st, adm| match st.pending_joins.get(&pending).cloned() {
@@ -1210,7 +1254,7 @@ impl Core {
             self.save_mls(st);
         }
         match res {
-            Ok(Incoming::Application { sender, data }) => match AppMessage::decode(&data) {
+            Ok(Incoming::Application { sender, data }) => match { eprintln!("DBG try_mls app {} from {}", hx(id)[..6].to_string(), hx(&sender)[..6].to_string()); AppMessage::decode(&data) } {
                 Ok(msg) => self.on_app(st, id, sender, msg, None, outs),
                 Err(_) => Handled::Done,
             },
@@ -1497,6 +1541,10 @@ impl Core {
         }
         let known = state.members.contains_key(&sender);
         let banned = state.banned.contains_key(&sender) || state.departed.contains(&sender);
+        eprintln!("DBG on_app {} {} known={known}", hx(id)[..6].to_string(), hx(&sender)[..6].to_string());
+        if known {
+            self.note_active(id, sender, msg.ts.min(now_ms()));
+        }
         match msg.body {
             AppBody::Chat { channel, text, reply_to, attachments } => {
                 if !known {
@@ -1616,12 +1664,15 @@ impl Core {
                 }
             }
             AppBody::Typing { channel } => {
-                if known && sender != conv.my_id() && !self.blocked(&sender) {
+                // Only a live signal is shown: one fetched late (relay
+                // catch-up after reconnecting or unlocking) is stale.
+                if known && sender != conv.my_id() && !self.blocked(&sender) && typing_is_live(msg.ts, now_ms()) {
                     self.emit(CoreEvent::Typing {
                         conv: hx(id),
                         channel: hx(&channel),
                         member: hx(&sender),
                         name: state.members[&sender].shown_name().to_owned(),
+                        ts: msg.ts,
                     });
                 }
             }
@@ -1822,16 +1873,23 @@ impl Core {
         let mut replayed = false;
         let mut settled = v4::Settled::default();
         let now = now_ms();
+        let me = conv.my_id();
+        let mut left_elsewhere = false;
         for op in ops.into_iter().take(5000) {
             if op.op.ts > now + v4::MAX_OP_AHEAD_MS {
                 tracing::debug!("ledger op from the future ignored");
                 continue;
             }
+            // Our own leave, signed on another device: someone holding this
+            // identity is taking the seat over (see `rejoin`).
+            let own_leave = matches!(op.op.kind, OpKind::Leave) && op.op.author.id() == me;
+            let h = op.hash();
             match conv.ledger.insert_from(op, from) {
                 Ok(out) => {
                     if out.duplicate {
                         continue;
                     }
+                    left_elsewhere |= own_leave && out.added.contains(&h) && conv.ledger.rejection(&h).is_none();
                     // An op that waits for a parent is not stored until the
                     // parent arrives: it shows up in `added` then.
                     for h in &out.added {
@@ -1862,6 +1920,10 @@ impl Core {
             }
         }
         self.ledger_settled(st, id, settled, outs);
+        if left_elsewhere && !rejoin::counts(st, id, &me) {
+            effects.retain(|e| !matches!(e, Effect::MemberRemoved(m) if *m == me));
+            self.warn_left_elsewhere(st, id);
+        }
         if changed {
             self.apply_effects(st, id, &effects, replayed);
             self.reconcile(st, id);
@@ -1876,10 +1938,19 @@ impl Core {
         }
     }
 
-    fn apply_effects(&self, st: &mut St, id: &ConvId, effects: &[Effect], _replayed: bool) {
+    fn apply_effects(&self, st: &mut St, id: &ConvId, effects: &[Effect], replayed: bool) {
         let conv = st.convs.get(id).expect("exists");
         for e in effects {
             match e {
+                Effect::MemberJoined(m) if !replayed && *m != conv.my_id() => {
+                    if rejoin::rejoined_at(conv, m).is_some() {
+                        let name = conv.ledger.state().and_then(|s| s.members.get(m)).map(|x| x.shown_name().to_owned()).unwrap_or_default();
+                        self.emit(CoreEvent::Notice {
+                            level: "info",
+                            text: format!("{name} left {} and joined again right away, maybe from a new device. Their member card shows it.", conv.name()),
+                        });
+                    }
+                }
                 Effect::MessageDeleted(_, m) | Effect::MessageRestored(_, m) => {
                     if let Some(sm) = self.get_message(id, m) {
                         self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: self.message_dto(conv, &sm) });
@@ -1893,7 +1964,10 @@ impl Core {
         }
     }
 
-    fn on_join_request(&self, st: &mut St, conv_id: &ConvId, req: JoinRequest) -> Result<()> {
+    /// Queue the admission of someone who asked to join. Returns their ID
+    /// if the ledger still counts them as a member (they left, and the
+    /// leave never arrived): they are asked for it first.
+    fn on_join_request(&self, st: &mut St, conv_id: &ConvId, req: JoinRequest) -> Result<Option<MemberId>> {
         let St { mls, convs, .. } = st;
         let conv = convs.get_mut(conv_id).ok_or(CoreError::NotFound("conversation"))?;
         let state = conv.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
@@ -1906,14 +1980,17 @@ impl Core {
         // After the upgrade, a member whose device was pushed out of the
         // encrypted group without a ledger decision may come back in.
         let lost_leaf = state.proto >= PROTO_V4 && conv.group.as_ref().is_some_and(|g| !mls.member_ids(g).contains(&mid));
-        if state.banned.contains_key(&mid) || (state.members.contains_key(&mid) && !lost_leaf) {
-            return Err(CoreError::Denied("already a member or banned".into()));
+        if state.banned.contains_key(&mid) {
+            return Err(CoreError::Denied("banned".into()));
+        }
+        if state.members.contains_key(&mid) && !lost_leaf {
+            return Ok(Some(mid));
         }
         let already = conv.rec.intents.iter().chain(conv.pending.iter().map(|p| &p.intent)).any(
             |i| matches!(i, Intent::Add { key_package, .. } if mls.parse_key_package(key_package).map(|(_, b)| b.member_id()).ok() == Some(mid)),
         );
         if already {
-            return Ok(());
+            return Ok(None);
         }
         conv.rec.intents.push(Intent::Add {
             key_package: req.key_package,
@@ -1922,7 +1999,7 @@ impl Core {
             reply_secret: req.reply_secret,
         });
         self.save_conv(conv);
-        Ok(())
+        Ok(None)
     }
 
     /// The envelopes that let a newly added member (or device) in: the old
@@ -2144,6 +2221,7 @@ impl Core {
     }
 
     fn put_message(&self, conv: &ConvId, m: &StoredMessage) {
+        eprintln!("DBG put_message {} {:?}", hx(conv)[..6].to_string(), m.text);
         let bytes = postcard::to_stdvec(m).expect("serializable");
         if let Err(e) = self.inner.store.put_message(conv, &m.channel, &m.id, m.lamport, m.ts, &bytes) {
             tracing::error!(error = %e, "store message");
@@ -2541,7 +2619,7 @@ impl Core {
         let pending = st
             .pending_joins
             .values()
-            .map(|p| PendingJoinDto { id: hx(&p.id), name_hint: p.invite.name_hint.clone(), since: p.created })
+            .map(|p| PendingJoinDto { id: hx(&p.id), name_hint: p.invite.name_hint.clone(), since: p.created, wait_until: p.wait_until })
             .chain(self.pending_device_dtos(&st))
             .collect();
         let dms = st.dm_requests.values().map(|r| self.dm_dto(r)).collect();
@@ -2557,6 +2635,7 @@ impl Core {
         let name_of = |m: &[u8; 32]| s.members.get(m).map(|x| x.shown_name().to_owned()).unwrap_or_else(|| fingerprint(m)[..9].to_owned());
         let chan_of = |ch: &[u8; 16]| s.channels.get(ch).map(|x| x.name.clone()).unwrap_or_else(|| "deleted".into());
         let role_of = |r: &[u8; 16]| s.roles.get(r).map(|x| x.name.clone()).unwrap_or_else(|| "deleted-role".into());
+        let left = rejoin::last_leaves(c);
         let mut members: Vec<MemberDto> = s
             .members
             .values()
@@ -2576,6 +2655,7 @@ impl Core {
                     timeout_until: m.timeout_until,
                     fingerprint: fingerprint(&m.id),
                     joined: m.joined_ts,
+                    rejoined: rejoin::rejoined(m.joined_ts, left.get(&m.id).copied()),
                 }
             })
             .collect();
@@ -2685,7 +2765,16 @@ impl Core {
 
     /// Found a new community. Returns its ID.
     pub async fn create_community(&self, name: &str) -> Result<String> {
-        self.found(name, GovModel::FounderLed, false).await.map(|id| hx(&id))
+        let id = hx(&self.found(name, GovModel::FounderLed, false).await?);
+        // Nobody else is in it yet, so it can start on the current format
+        // without a notice.
+        if false { self.with_conv_out(&id, |core, st, cid| {
+            let (_, mut outs) = core.author_op(st, cid, OpKind::Upgrade { proto: PROTO_V4 })?;
+            core.checkpoint_now(st, cid, &mut outs)?;
+            Ok(((), outs))
+        })
+        .await?; }
+        Ok(id)
     }
 
     async fn found(&self, name: &str, model: GovModel, is_dm: bool) -> Result<ConvId> {
@@ -2783,6 +2872,13 @@ impl Core {
                 }
                 None => {}
             }
+            // One attempt per community: a new invite replaces the one still
+            // waiting (it may name relays that work where the old did not).
+            let stale: Vec<[u8; 16]> = st.pending_joins.values().filter(|p| p.invite.community == invite.community).map(|p| p.id).collect();
+            for old in stale {
+                st.pending_joins.remove(&old);
+                self.inner.store.delete(&format!("join/{}", hx(&old)))?;
+            }
             let linked = is_dm || st.profile.settings.linked_personas;
             let persona = self.inner.root.community_persona(&invite.community, linked);
             let mid = MlsIdentity::for_device(&persona, self.inner.device.leaf());
@@ -2797,6 +2893,8 @@ impl Core {
                 created: now_ms(),
                 is_dm,
                 invite: invite.clone(),
+                left_stale: false,
+                wait_until: 0,
             };
             let req = JoinRequest {
                 key_package: kp,
@@ -2810,13 +2908,14 @@ impl Core {
             self.refresh_subscriptions(&mut st);
             (Out { relays: invite.relays.clone(), env, gossip: false }, pid)
         };
-        let relays = out.relays.clone();
-        let ok = match self.net() {
-            Some(n) => n.publish(&relays, out.env.mailbox, out.env.blob, false).await,
-            None => 0,
-        };
-        if ok == 0 {
-            return Err(CoreError::Net("couldn't reach any of the invite's relays".into()));
+        self.learn_hop_relays(&out.relays).await;
+        // Sent again every half minute until a relay takes it: the request
+        // is the only thing that gets an answer, and the join waits on it.
+        if !self.deliver_while(vec![out], Some(pid)).await {
+            self.emit(CoreEvent::Notice {
+                level: "warn",
+                text: "None of the invite's relays answered yet. Your request is sent again until one does; you can cancel it from the server list.".into(),
+            });
         }
         self.emit(CoreEvent::ConvListChanged);
         Ok(hx(&pid))
@@ -2846,6 +2945,14 @@ impl Core {
         let outs = {
             let mut st = self.inner.st.lock().await;
             let active = st.convs.get(&id).is_some_and(|c| c.rec.status == ConvStatus::Active);
+            // Everything of the community is deleted here once the others are
+            // told. If no relay carries the news, they would count this
+            // member in for good, and refuse every later attempt to rejoin.
+            if active && !self.reaches_any(&st.convs[&id].relays()) {
+                return Err(CoreError::Net(
+                    "none of this community's relays can be reached right now, so the others would not learn that you left. Try again once you are online.".into(),
+                ));
+            }
             let outs = if active { self.author_op(&mut st, &id, OpKind::Leave).map(|(_, o)| o).unwrap_or_default() } else { vec![] };
             // Nothing of this conversation stays on the device: its groups,
             // its records, its messages, ledger and cached files.
@@ -2861,7 +2968,7 @@ impl Core {
             }
             drop_key_packages(&st.mls, &self.inner.store, &format!("chan/{h}/"))?;
             drop_key_packages(&st.mls, &self.inner.store, &format!("dev/{h}"))?;
-            for k in ["retry", "proof", "leaf", "seq"].iter().flat_map(|p| self.inner.store.keys_with_prefix(&format!("{p}/{h}/")).unwrap_or_default()) {
+            for k in ["retry", "proof", "leaf", "seq", "active"].iter().flat_map(|p| self.inner.store.keys_with_prefix(&format!("{p}/{h}/")).unwrap_or_default()) {
             let _ = self.inner.store.delete(&k);
         }
         for k in [format!("conv/{h}"), format!("snap/{h}"), format!("blocklist/{h}"), format!("mute/{h}"), format!("seenat/{h}")] {
@@ -2875,9 +2982,63 @@ impl Core {
             self.refresh_subscriptions(&mut st);
             outs
         };
-        self.flush(outs).await;
+        self.deliver_while(outs, None).await;
         self.emit(CoreEvent::ConvListChanged);
         Ok(())
+    }
+
+    /// Whether a live connection to any of `relays` is up.
+    fn reaches_any(&self, relays: &[String]) -> bool {
+        let Some(net) = self.net() else { return false };
+        let up = net.relay_status();
+        relays.iter().any(|r| up.get(r.trim_end_matches('/')).copied().unwrap_or(false))
+    }
+
+    /// Like [`Self::flush`], for envelopes that must arrive although nothing
+    /// is left to send them again (a leave): what no relay took is tried
+    /// again every half minute for a day while the app runs.
+    /// With `pending`, only while that join is still waiting. Returns
+    /// whether everything went out at once.
+    async fn deliver_while(&self, outs: Vec<Out>, pending: Option<[u8; 16]>) -> bool {
+        let mut left = Vec::new();
+        let net = self.net();
+        for o in outs {
+            let sent = match &net {
+                Some(n) => n.publish(&o.relays, o.env.mailbox, o.env.blob.clone(), o.gossip).await,
+                None => 0,
+            };
+            if sent == 0 && !o.relays.is_empty() {
+                left.push(o);
+            }
+        }
+        if left.is_empty() {
+            return true;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            for _ in 0..2880 {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let core = Core { inner };
+                if let Some(pid) = pending
+                    && !core.inner.st.lock().await.pending_joins.contains_key(&pid)
+                {
+                    return;
+                }
+                let Some(net) = core.net() else { continue };
+                let mut still = Vec::new();
+                for o in left {
+                    if net.publish(&o.relays, o.env.mailbox, o.env.blob.clone(), o.gossip).await == 0 {
+                        still.push(o);
+                    }
+                }
+                left = still;
+                if left.is_empty() {
+                    return;
+                }
+            }
+        });
+        false
     }
 
     pub async fn send_message(&self, conv: &str, channel: &str, text: &str, reply_to: Option<&str>) -> Result<MessageDto> {
@@ -3461,5 +3622,16 @@ mod clock_tests {
         assert_eq!(clamp_ts(now, now), now);
         assert_eq!(clamp_ts(u64::MAX, now), now + MAX_CLOCK_AHEAD_MS);
         assert_eq!(clamp_ts(0, now), now - MAX_MESSAGE_AGE_MS);
+    }
+
+    #[test]
+    fn only_recent_typing_is_live() {
+        let now = 1_700_000_000_000;
+        assert!(typing_is_live(now, now));
+        assert!(typing_is_live(now - TYPING_LIVE_MS, now));
+        assert!(typing_is_live(now + 2_000, now), "a little clock difference");
+        assert!(!typing_is_live(now - TYPING_LIVE_MS - 1, now), "a replayed signal");
+        assert!(!typing_is_live(now - 3_600_000, now));
+        assert!(!typing_is_live(now + MAX_CLOCK_AHEAD_MS, now));
     }
 }

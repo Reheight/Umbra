@@ -55,8 +55,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                     let h = app.state::<HostState>();
                     if h.0.is_running().await {
                         h.0.stop().await;
-                    } else {
-                        let _ = h.0.start().await;
+                        h.0.remember_running(false).await;
+                    } else if h.0.start().await.is_ok() {
+                        h.0.remember_running(true).await;
                     }
                     crate::relay_host::notify_changed(&app);
                 });
