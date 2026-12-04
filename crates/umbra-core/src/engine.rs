@@ -243,7 +243,7 @@ impl From<JoinAccept> for Admission {
             community: a.community,
             genesis: a.genesis,
             routing: a.routing,
-            relays: a.relays,
+            relays: clean_relays(&a.relays),
             is_dm: a.is_dm,
             snapshot: None,
             ops: a.ledger,
@@ -259,7 +259,7 @@ impl Admission {
             community: head.community,
             genesis: head.genesis,
             routing: head.routing,
-            relays: head.relays,
+            relays: clean_relays(&head.relays),
             is_dm: head.is_dm,
             snapshot: bundle.snapshot,
             ops: bundle.ops,
@@ -2109,7 +2109,7 @@ impl Core {
             if head.chunks <= MAX_BUNDLE_CHUNKS {
                 for attempt in 0..8u64 {
                     tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
-                    bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &head.relays, &head.sha3).await;
+                    bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &clean_relays(&head.relays), &head.sha3).await;
                     if bundle.is_ok() {
                         break;
                     }
@@ -2909,7 +2909,11 @@ impl Core {
         self.request_join(invite, false).await
     }
 
-    async fn request_join(&self, invite: Invite, is_dm: bool) -> Result<String> {
+    async fn request_join(&self, mut invite: Invite, is_dm: bool) -> Result<String> {
+        invite.relays = clean_relays(&invite.relays);
+        if invite.relays.is_empty() {
+            return Err(CoreError::BadInput("this invite names no usable relay".into()));
+        }
         let (out, pid) = {
             let mut st = self.inner.st.lock().await;
             match st.convs.get(&invite.community).map(|c| c.rec.status) {
@@ -3359,6 +3363,7 @@ impl Core {
         if card.body.vk.id() == self.inner.home.id() {
             return Err(CoreError::BadInput("that's your own card".into()));
         }
+        let card_relays = card_relays(&card)?;
         // Already talking to them (maybe in a DM closed since): go back there.
         let them = card.body.vk.id();
         let existing = {
@@ -3387,7 +3392,7 @@ impl Core {
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card.body.relays.clone();
+            let mut relays = card_relays;
             for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
@@ -3670,6 +3675,45 @@ fn net_blocked(s: &Settings) -> Option<String> {
 /// Shared blocklists are fetched by every member, so the address must not be
 /// readable or changeable on the way: `https`, or an onion service. Plain
 /// `http` is left for this machine only (development).
+/// The most relays a community, an invite or a contact card may name.
+pub(crate) const MAX_NAMED_RELAYS: usize = 16;
+const MAX_RELAY_URL: usize = 256;
+
+/// Whether `url` may be used as a relay: an http(s) address with a host and
+/// no credentials. Relay lists come from ledgers, invites and contact cards,
+/// which anyone can write: nothing else is dialled.
+pub(crate) fn relay_url_ok(url: &str) -> bool {
+    if url.len() > MAX_RELAY_URL {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none()
+}
+
+/// The usable relays of a list someone else wrote, without repeats.
+pub(crate) fn clean_relays(relays: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in relays.iter().filter(|r| relay_url_ok(r)) {
+        if out.len() >= MAX_NAMED_RELAYS {
+            break;
+        }
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// Where to reach the owner of a contact card: its usable relays. A card
+/// that names none is refused.
+pub(crate) fn card_relays(card: &ContactCard) -> Result<Vec<String>> {
+    let relays = clean_relays(&card.body.relays);
+    if relays.is_empty() {
+        return Err(CoreError::BadInput("this contact card names no usable relay".into()));
+    }
+    Ok(relays)
+}
+
 fn blocklist_url_ok(url: &str) -> bool {
     let Ok(u) = url::Url::parse(url) else { return false };
     match (u.scheme(), u.host()) {

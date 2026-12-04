@@ -206,10 +206,9 @@ impl Conv {
     }
 
     pub fn relays(&self) -> Vec<String> {
-        match self.ledger.state() {
-            Some(s) if !s.relays.is_empty() => s.relays.clone(),
-            _ => self.rec.fallback_relays.clone(),
-        }
+        // Whatever a ledger or an invite names, only http(s) relays are used.
+        let named = self.ledger.state().map(|s| crate::engine::clean_relays(&s.relays)).unwrap_or_default();
+        if named.is_empty() { crate::engine::clean_relays(&self.rec.fallback_relays) } else { named }
     }
 
     /// The relay that orders commits: the first in the community's list.

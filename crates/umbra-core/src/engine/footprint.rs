@@ -203,7 +203,8 @@ impl Core {
     /// What an invite link leads to, before asking to join: the name, what
     /// the inviter said about the size, and whether the relays answer.
     pub async fn preview_invite(&self, link: &str) -> Result<InvitePreviewDto> {
-        let (invite, hint) = Invite::decode_with_hint(link)?;
+        let (mut invite, hint) = Invite::decode_with_hint(link)?;
+        invite.relays = clean_relays(&invite.relays);
         let already_member = self.inner.st.lock().await.convs.get(&invite.community).is_some_and(|c| c.rec.status == ConvStatus::Active);
         let relays = self.probe_relays(&invite.relays).await;
         let mut warnings = Vec::new();

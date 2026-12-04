@@ -810,7 +810,16 @@ impl ActionInput {
             }
             ActionInput::Pin { channel, message } => Action::Pin { channel: unhex(&channel)?, message: unhex(&message)? },
             ActionInput::Unpin { channel, message } => Action::Unpin { channel: unhex(&channel)?, message: unhex(&message)? },
-            ActionInput::SetRelays { relays } => Action::SetRelays { relays },
+            ActionInput::SetRelays { relays } => {
+                let relays: Vec<String> = relays.iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect();
+                if relays.len() > crate::engine::MAX_NAMED_RELAYS {
+                    return Err(CoreError::BadInput(format!("at most {} relays", crate::engine::MAX_NAMED_RELAYS)));
+                }
+                if let Some(bad) = relays.iter().find(|r| !crate::engine::relay_url_ok(r)) {
+                    return Err(CoreError::BadInput(format!("not an http(s) relay address: {bad}")));
+                }
+                Action::SetRelays { relays }
+            }
             ActionInput::SetBlocklists { lists } => Action::SetBlocklists { lists },
             ActionInput::SetRules { rules } => Action::SetRules { rules },
             ActionInput::Rename { name } => Action::Rename { name },
