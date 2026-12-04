@@ -3561,6 +3561,12 @@ impl Core {
         let id: ConvId = unhex(conv)?;
         let channel: ChannelId = unhex(channel)?;
         let st = self.inner.st.lock().await;
+        // Only someone who may join this channel's call now: not while timed
+        // out, nor without CONNECT there.
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        if !c.ledger.state().is_some_and(|s| s.can_connect(&c.my_id(), &channel, now_ms())) {
+            return Err(CoreError::Denied("you can't join voice here".into()));
+        }
         let g = self.call_group(&st, &id, &channel)?;
         let key = st.mls.export(g, "umbra-sframe-v1", &channel, 32)?;
         Ok(CallKeyDto { epoch: st.mls.epoch(g), key: base64::engine::general_purpose::STANDARD.encode(key) })

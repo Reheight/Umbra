@@ -262,6 +262,15 @@ fn same_relay(a: &str, b: &str) -> bool {
 }
 
 impl Core {
+    /// Whether this device's member may join a call anywhere in `conv` now.
+    async fn may_call(&self, conv: &str) -> Result<bool> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let (me, now) = (c.my_id(), super::now_ms());
+        Ok(c.ledger.state().is_some_and(|s| s.channels.keys().any(|ch| s.can_connect(&me, ch, now))))
+    }
+
     async fn conv_relays(&self, conv: &str) -> Result<(ConvId, Vec<String>)> {
         let id: ConvId = unhex(conv)?;
         let st = self.inner.st.lock().await;
@@ -274,6 +283,11 @@ impl Core {
     /// No STUN entry: calls only use relayed addresses, and a STUN query
     /// would show this device's address for nothing.
     pub async fn call_servers(&self, conv: &str) -> Result<CallServersDto> {
+        // TURN credentials cost the relay bandwidth: none for a member who
+        // can join no call here (timed out, or without CONNECT anywhere).
+        if !self.may_call(conv).await? {
+            return Err(CoreError::Denied("you can't join voice here".into()));
+        }
         let (_, relays) = self.conv_relays(conv).await?;
         let Some(net) = self.net() else { return Ok(CallServersDto::default()) };
         let path = self.call_path();
