@@ -78,8 +78,8 @@ async fn http_to(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, S
     .expect("request answered within 30 s")
 }
 
-async fn post_blob(addr: SocketAddr, mailbox: &[u8; 32], body: &[u8], nonce: Option<u64>) -> u16 {
-    let headers: Vec<(&str, String)> = nonce.map(|n| (POW_HEADER, n.to_string())).into_iter().collect();
+async fn post_blob(addr: SocketAddr, mailbox: &[u8; 32], body: &[u8], stamp: Option<pow::Stamp>) -> u16 {
+    let headers: Vec<(&str, String)> = stamp.map(|s| (POW_HEADER, s.header())).into_iter().collect();
     http_to(addr, "POST", &format!("/v1/mbox/{}", hex::encode(mailbox)), &headers, body).await.0
 }
 
@@ -93,11 +93,28 @@ async fn fetch_http(addr: SocketAddr, mailbox: &[u8; 32]) -> FetchResponse {
 /// A nonce valid for (mailbox, body) at `bits` that is NOT valid for the
 /// other (mailbox, body) pair at `bits`, so acceptance there proves the
 /// relay ignored the binding.
-fn solve_not_for(mbox: &[u8; 32], body: &[u8], other_mbox: &[u8; 32], other_body: &[u8], bits: u32) -> u64 {
-    let n = pow::solve(mbox, body, bits);
-    assert!(pow::verify(mbox, body, n, bits));
-    assert!(!pow::verify(other_mbox, other_body, n, bits), "test needs a nonce that does not happen to fit both");
+fn solve_not_for(relay: &[u8; 32], mbox: &[u8; 32], body: &[u8], other_mbox: &[u8; 32], other_body: &[u8], bits: u32) -> pow::Stamp {
+    let n = pow::solve(mbox, relay, minute(), body, bits);
+    assert!(pow::verify(mbox, relay, body, &n, bits));
+    assert!(!pow::verify(other_mbox, relay, other_body, &n, bits), "test needs a nonce that does not happen to fit both");
     n
+}
+
+/// Proof of work (version 2) is bound to the relay and the minute too.
+fn minute() -> u64 {
+    now_secs() / 60
+}
+
+/// A stamp with this nonce for now: enough at a relay asking for 0 bits.
+fn any_stamp(nonce: u64) -> pow::Stamp {
+    pow::Stamp { minute: minute(), nonce }
+}
+
+/// The id a relay's proof of work is bound to, from its `/v1/info`.
+async fn relay_id(addr: SocketAddr) -> [u8; 32] {
+    let (_, body) = http_to(addr, "GET", "/v1/info", &[], b"").await;
+    let info: umbra_proto::relay_api::RelayInfo = serde_json::from_slice(&body).unwrap();
+    hex::decode(info.pow_id).unwrap().try_into().unwrap()
 }
 
 const BITS: u32 = 16;
@@ -108,7 +125,7 @@ const BITS: u32 = 16;
 async fn c_relay_01_store_honest_pow_control() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: BITS, ..Default::default() }).await;
     let body = b"honest blob".to_vec();
-    let n = pow::solve(&mb(1), &body, BITS);
+    let n = pow::solve(&mb(1), &_r.pow_id(), minute(), &body, BITS);
     assert_eq!(post_blob(addr, &mb(1), &body, Some(n)).await, 200, "an honest post with a valid stamp is taken (format control)");
     assert_eq!(fetch_http(addr, &mb(1)).await.blobs.len(), 1);
 }
@@ -130,7 +147,7 @@ async fn c_relay_01_pow_bound_to_payload() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: BITS, ..Default::default() }).await;
     let a = b"body the work was done for".to_vec();
     let b = b"a different body, same stamp".to_vec();
-    let n = solve_not_for(&mb(3), &a, &mb(3), &b, BITS);
+    let n = solve_not_for(&_r.pow_id(), &mb(3), &a, &mb(3), &b, BITS);
     let st = post_blob(addr, &mb(3), &b, Some(n)).await;
     assert!((400..500).contains(&st), "stamp solved for another body must be refused, got {st}");
     assert!(fetch_http(addr, &mb(3)).await.blobs.is_empty(), "the swapped body must not be stored");
@@ -140,12 +157,12 @@ async fn c_relay_01_pow_bound_to_payload() {
 async fn c_relay_01_pow_bound_to_mailbox() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: BITS, ..Default::default() }).await;
     let body = b"same body, other mailbox".to_vec();
-    let n = solve_not_for(&mb(4), &body, &mb(5), &body, BITS);
+    let n = solve_not_for(&_r.pow_id(), &mb(4), &body, &mb(5), &body, BITS);
     let st = post_blob(addr, &mb(5), &body, Some(n)).await;
     assert!((400..500).contains(&st), "stamp solved for another mailbox must be refused, got {st}");
     assert!(fetch_http(addr, &mb(5)).await.blobs.is_empty());
     // The pure verifier agrees.
-    assert!(!pow::verify(&mb(5), &body, n, BITS), "pow::verify with a swapped mailbox must fail");
+    assert!(!pow::verify(&mb(5), &_r.pow_id(), &body, &n, BITS), "pow::verify with a swapped mailbox must fail");
 }
 
 #[tokio::test]
@@ -153,12 +170,12 @@ async fn c_relay_01_pow_needs_configured_bits() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: BITS, ..Default::default() }).await;
     let body = b"cheap work".to_vec();
     // A nonce good for 4 bits but not for 16.
-    let mut n = 0u64;
+    let mut n = any_stamp(0);
     loop {
-        if pow::verify(&mb(6), &body, n, 4) && !pow::verify(&mb(6), &body, n, BITS) {
+        if pow::verify(&mb(6), &_r.pow_id(), &body, &n, 4) && !pow::verify(&mb(6), &_r.pow_id(), &body, &n, BITS) {
             break;
         }
-        n += 1;
+        n.nonce += 1;
     }
     let st = post_blob(addr, &mb(6), &body, Some(n)).await;
     assert!((400..500).contains(&st), "stamp below the configured bits must be refused, got {st}");
@@ -178,10 +195,11 @@ async fn listed(addr: SocketAddr, node_addr: &str) -> bool {
 /// Announce with valid PoW in both plausible encodings. Returns statuses.
 async fn announce(addr: SocketAddr, a: &NodeAnnounce, with_pow: bool) -> Vec<u16> {
     let mut out = Vec::new();
+    let relay = relay_id(addr).await;
     for (kind, body) in announce_bodies(a) {
         let mut headers = vec![];
         if with_pow {
-            headers.push((POW_HEADER, pow::solve(&NODES_POW_TAG, &body, BITS).to_string()));
+            headers.push((POW_HEADER, pow::solve(&NODES_POW_TAG, &relay, minute(), &body, BITS).header()));
         }
         if kind == "json" {
             headers.push(("content-type", "application/json".into()));
@@ -281,20 +299,20 @@ async fn c_relay_02_empty_token_is_no_token() {
 async fn c_relay_03_no_files_relay_refuses_10mib() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: 0, files: false, ..Default::default() }).await;
     let big = vec![0x41u8; 10 * 1024 * 1024];
-    let st = post_blob(addr, &mb(8), &big, Some(0)).await;
+    let st = post_blob(addr, &mb(8), &big, Some(any_stamp(0))).await;
     assert!(!(200..300).contains(&st), "10 MiB to a no-files relay must be refused, got {st}");
     let just_over = vec![0x41u8; SMALL_BLOB + 1];
-    let st = post_blob(addr, &mb(8), &just_over, Some(0)).await;
+    let st = post_blob(addr, &mb(8), &just_over, Some(any_stamp(0))).await;
     assert!(!(200..300).contains(&st), "SMALL_BLOB+1 must be refused, got {st}");
     assert!(fetch_http(addr, &mb(8)).await.blobs.is_empty());
     let ok = vec![0x41u8; 1000];
-    assert_eq!(post_blob(addr, &mb(8), &ok, Some(0)).await, 200, "control: a small blob is fine");
+    assert_eq!(post_blob(addr, &mb(8), &ok, Some(any_stamp(0))).await, 200, "control: a small blob is fine");
 }
 
 #[tokio::test]
 async fn c_relay_03_blob_cap_enforced() {
     let (_r, addr) = spawn(RelayConfig { pow_bits: 0, max_blob: 4096, ..Default::default() }).await;
-    let st = post_blob(addr, &mb(9), &vec![1u8; 4097], Some(0)).await;
+    let st = post_blob(addr, &mb(9), &vec![1u8; 4097], Some(any_stamp(0))).await;
     assert!(!(200..300).contains(&st), "blob over blob_cap() refused, got {st}");
     assert!(fetch_http(addr, &mb(9)).await.blobs.is_empty());
     // Note (not an attacker path): the library `Relay::store` itself does not
@@ -774,7 +792,7 @@ async fn c_relay_12_metrics_leak_nothing() {
     let relay = Relay::new(RelayConfig { pow_bits: 0, ..Default::default() }).unwrap();
     let addr = spawn_on(relay.clone(), "127.0.0.1:0").await;
     let m = [0xabu8; 32];
-    post_blob(addr, &m, b"traffic", Some(0)).await;
+    post_blob(addr, &m, b"traffic", Some(any_stamp(0))).await;
     fetch_http(addr, &m).await;
     let (st, ip) = http_to(addr, "GET", "/v1/ip", &[], b"").await;
     assert_eq!(st, 200);

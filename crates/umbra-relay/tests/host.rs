@@ -109,12 +109,17 @@ async fn a_relay_without_files_says_so_and_refuses_large_blobs() {
         serde_json::from_str(r#"{"name":"r","version":"0.3.0","pow_bits":14,"max_blob":2101248,"ttl_secs":1209600,"policy_url":""}"#).unwrap();
     assert!(old.files && old.max_per_mailbox == 0);
 
+    // Proof of work (version 2): bound to this relay and the minute, and a
+    // body this size needs a few bits even at base 0.
+    let (id, mb) = (relay.pow_id(), [7u8; 32]);
     let post = |len: usize| async move {
+        let body = vec![7u8; len];
+        let pow = umbra_proto::pow::solve(&mb, &id, umbra_proto::now_ms() / 60_000, &body, umbra_proto::pow::required_bits(0, len)).header();
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!(
             "POST /v1/mbox/{} HTTP/1.1
 Host: x
-x-umbra-pow: 0
+x-umbra-pow: {pow}
 Content-Length: {len}
 Connection: close
 
@@ -122,7 +127,7 @@ Connection: close
             "07".repeat(32)
         );
         s.write_all(head.as_bytes()).await.unwrap();
-        let _ = s.write_all(&vec![7u8; len]).await;
+        let _ = s.write_all(&body).await;
         let mut out = String::new();
         let _ = s.read_to_string(&mut out).await;
         out
