@@ -389,6 +389,18 @@ impl Store {
             if !create {
                 return Err(StoreError::Corrupt);
             }
+            // A store that was ever created has a `schema` row in `meta` (and
+            // usually data). With its key slots gone it must not be "created"
+            // again under whatever passphrase is typed.
+            let used: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta) OR EXISTS(SELECT 1 FROM kv) OR EXISTS(SELECT 1 FROM messages)
+                     OR EXISTS(SELECT 1 FROM ops) OR EXISTS(SELECT 1 FROM mls) OR EXISTS(SELECT 1 FROM files)",
+                [],
+                |r| r.get(0),
+            )?;
+            if used {
+                return Err(StoreError::Corrupt);
+            }
             let p = new_passphrase_params(params, None);
             let dek = SymKey::random();
             let wrapped = passphrase_kek(passphrase, &p, None)?.seal(b"umbra-dek", dek.as_bytes());
