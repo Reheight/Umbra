@@ -542,6 +542,7 @@ export function dmMenu(s: ConvSummary): MenuEntry[] {
 		{ label: s.muted ? 'Unmute' : 'Mute', icon: s.muted ? 'bell' : 'belloff', run: () => app.setMuted(s.id, !s.muted) },
 		'-',
 		s.status === 'active' && !(s.peer && app.isBlocked(s.peer)) && friendItem(s, s.name, () => app.setFriend(s.id, true)),
+		s.status === 'active' && s.friend === 'incoming' && { label: 'Decline friend request', icon: 'userminus', run: () => app.setFriend(s.id, false) },
 		!!s.peer && dmBlockItem(s, s.peer),
 		'-',
 		devId(s.id),

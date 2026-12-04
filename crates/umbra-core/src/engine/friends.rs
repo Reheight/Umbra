@@ -291,7 +291,9 @@ impl Core {
         let mut f = self.inner.friends.lock();
         let rec = f.recs.entry(*id).or_default();
         if from_me {
-            if rec.me == on && rec.sent {
+            // A "no" from our other device may be declining their request,
+            // which this device still shows.
+            if rec.me == on && rec.sent && (on || !rec.them) {
                 return;
             }
             rec.me = on;

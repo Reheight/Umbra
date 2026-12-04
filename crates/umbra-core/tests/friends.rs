@@ -109,6 +109,17 @@ async fn befriend_and_message_community_members() {
     assert_eq!(friend_state(&alice, &dm2).await, None);
     assert_eq!(friend_state(&carol, &dm2).await, None);
 
+    // --- Carol asks Alice to be friends in their DM, and Alice declines --------------
+    carol.set_friend(&dm2, true).await.unwrap();
+    eventually("alice sees carol's request", || async { friend_state(&alice, &dm2).await == Some("incoming") }).await;
+    alice.set_friend(&dm2, false).await.unwrap();
+    assert_eq!(friend_state(&alice, &dm2).await, None);
+    eventually("carol's request ends", || async { friend_state(&carol, &dm2).await.is_none() }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(friend_state(&alice, &dm2).await, None, "a declined request must not come back");
+    assert_eq!(friend_state(&carol, &dm2).await, None);
+    assert!(alice.conversations().await.0.iter().any(|s| s.id == dm2), "declining keeps the DM");
+
     // --- A friend request from a pasted contact card -------------------------------
     let card = carol.profile().await.card;
     let dm3 = bob.add_friend(&card).await.unwrap();

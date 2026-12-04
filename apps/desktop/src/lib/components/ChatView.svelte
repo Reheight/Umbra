@@ -64,6 +64,11 @@
 					<Icon name={c.friend === 'outgoing' ? 'userminus' : 'userplus'} size={14} />
 					{c.friend === 'incoming' ? 'Accept friend request' : c.friend === 'outgoing' ? 'Cancel friend request' : 'Add friend'}
 				</button>
+				{#if c.friend === 'incoming'}
+					<button class="btn py-1 text-xs" onclick={() => app.setFriend(c.id, false)} data-testid="dm-friend-decline">
+						<Icon name="userminus" size={14} /> Decline
+					</button>
+				{/if}
 			{/if}
 			<button class="icon-btn" title={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-label={c.muted ? 'Unmute notifications' : 'Mute notifications'} aria-pressed={c.muted} onclick={() => app.setMuted(c.id, !c.muted)} data-testid="dm-mute">
 				<Icon name={c.muted ? 'belloff' : 'bell'} size={19} class={c.muted ? 'text-warn' : ''} />

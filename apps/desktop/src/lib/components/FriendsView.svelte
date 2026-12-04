@@ -72,6 +72,7 @@
 			<button class="grid size-9 place-items-center rounded-full bg-bg-3 text-muted hover:text-text" title="Message" aria-label="Message {d.name}" onclick={() => message(d)}><Icon name="message" size={17} /></button>
 		{:else if d.friend === 'incoming'}
 			<button class="grid size-9 place-items-center rounded-full bg-bg-3 text-muted hover:text-secure" title="Accept" aria-label="Accept {d.name}" onclick={() => app.setFriend(d.id, true)}><Icon name="check" size={17} /></button>
+			<button class="grid size-9 place-items-center rounded-full bg-bg-3 text-muted hover:text-danger" title="Decline" aria-label="Decline {d.name}" onclick={() => app.setFriend(d.id, false)}><Icon name="x" size={17} /></button>
 		{:else if d.friend === 'outgoing'}
 			<button class="grid size-9 place-items-center rounded-full bg-bg-3 text-muted hover:text-danger" title="Cancel request" aria-label="Cancel request to {d.name}" onclick={() => app.setFriend(d.id, false)}><Icon name="x" size={17} /></button>
 		{/if}
