@@ -508,28 +508,16 @@ impl Core {
                 (inv, true)
             }
         };
-        let (env, relays) = {
+        let (env, ours) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let greeting = text.trim().chars().take(500).collect();
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = clean_relays(&card.body.relays);
-            for r in &self.shared_relays(&st.profile.settings.relays) {
-                if !relays.contains(r) {
-                    relays.push(r.clone());
-                }
-            }
-            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), relays)
+            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), self.shared_relays(&st.profile.settings.relays))
         };
-        let ok = match self.net() {
-            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
-            None => 0,
-        };
-        if ok == 0 {
-            return Err(CoreError::Net("couldn't deliver the invite to any relay".into()));
-        }
+        self.deliver_to_card(&clean_relays(&card.body.relays), ours, env.mailbox, env.blob, "invite").await?;
         if first {
             self.emit(CoreEvent::Notice {
                 level: "info",
@@ -712,33 +700,23 @@ impl Core {
         let dm = self.found("Direct message", GovModel::FounderLed, true).await?;
         let link = self.create_invite(&hx(&dm), 1, 24 * 30).await?;
         let invite = Invite::decode(&link)?;
-        let (env, relays) = {
+        let (env, ours) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, String::new(), true, &card.body.vk.id());
             let body = DirectBody::Friend(payload);
             let sealed = card.body.kem.seal(FRIEND_INVITE_AAD, &postcard::to_stdvec(&body).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card_relays;
-            for r in &self.shared_relays(&st.profile.settings.relays) {
-                if !relays.contains(r) {
-                    relays.push(r.clone());
-                }
-            }
-            (inbox.seal(period_of(now_ms()), &Wire::FriendInvite(sealed)), relays)
+            (inbox.seal(period_of(now_ms()), &Wire::FriendInvite(sealed)), self.shared_relays(&st.profile.settings.relays))
         };
         self.remember_card(&dm, &card);
         let rec = FriendRec { me: true, them: false, sent: false, name: card.body.display_name.clone() };
         self.save_friend(&dm, &rec);
         self.inner.friends.lock().recs.insert(dm, rec);
-        let ok = match self.net() {
-            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
-            None => 0,
-        };
-        if ok == 0 {
-            return Err(CoreError::Net("couldn't deliver the friend request to any relay".into()));
-        }
+        let sent = self.deliver_to_card(&card_relays, ours, env.mailbox, env.blob, "friend request").await;
+        // The request is listed as pending either way, so say so.
         self.emit(CoreEvent::ConvListChanged);
+        sent?;
         Ok(hx(&dm))
     }
 }

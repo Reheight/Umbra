@@ -638,6 +638,27 @@ impl Core {
         self.inner.net.lock().clone()
     }
 
+    /// Deliver an envelope to someone's inbox: to the relays their contact
+    /// card names, and to this profile's own relays as a spare copy (they
+    /// may share some). It counts as delivered only when one of *theirs*
+    /// took it: a copy on a relay they never read reaches nobody.
+    pub(crate) async fn deliver_to_card(&self, theirs: &[String], ours: Vec<String>, mailbox: MailboxId, blob: Vec<u8>, what: &str) -> Result<()> {
+        let Some(n) = self.net() else {
+            return Err(CoreError::Net(format!("couldn't deliver the {what}: the network is off")));
+        };
+        let spare: Vec<String> = ours.into_iter().filter(|r| !theirs.contains(r)).collect();
+        if !spare.is_empty() {
+            let (n2, b2) = (n.clone(), blob.clone());
+            self.spawn_owned(async move {
+                n2.publish(&spare, mailbox, b2, false).await;
+            });
+        }
+        if n.publish(theirs, mailbox, blob, false).await == 0 {
+            return Err(CoreError::Net(format!("couldn't deliver the {what}: none of their relays answered ({})", theirs.join(", "))));
+        }
+        Ok(())
+    }
+
     /// (Re)create the network hub from current settings.
     async fn restart_net(&self) -> Result<()> {
         let settings = self.inner.st.lock().await.profile.settings.clone();
@@ -3442,28 +3463,16 @@ impl Core {
         let id = self.found("Direct message", GovModel::FounderLed, true).await?;
         let link = self.create_invite(&hx(&id), 1, 24 * 30).await?;
         let invite = Invite::decode(&link)?;
-        let (env, relays) = {
+        let (env, ours) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
             let greeting = greeting.chars().take(500).collect();
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card_relays;
-            for r in &self.shared_relays(&st.profile.settings.relays) {
-                if !relays.contains(r) {
-                    relays.push(r.clone());
-                }
-            }
-            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), relays)
+            (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), self.shared_relays(&st.profile.settings.relays))
         };
-        let ok = match self.net() {
-            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
-            None => 0,
-        };
-        if ok == 0 {
-            return Err(CoreError::Net("couldn't deliver the DM invite to any relay".into()));
-        }
+        self.deliver_to_card(&card_relays, ours, env.mailbox, env.blob, "DM invite").await?;
         self.remember_card(&id, &card);
         Ok(hx(&id))
     }
