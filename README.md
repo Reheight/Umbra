@@ -199,7 +199,7 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 | `--listen` | `0.0.0.0:7700` | HTTP + WebSocket address |
 | `--db` | — | SQLite file for stored blobs |
 | `--name` | `umbra-relay` | Name reported in `/v1/info` |
-| `--pow-bits` | `14` | Proof-of-work difficulty for writes |
+| `--pow-bits` | `14` | Base proof-of-work difficulty for writes: +1 bit per doubling past 4 KiB, at most 24. Stamps are bound to this relay and valid for ±10 minutes |
 | `--ttl-days` | `14` | How long blobs are kept |
 | `--max-mb` | `0` (no cap) | Storage cap; the oldest blobs are dropped to make room |
 | `--no-files` | off | Refuse blobs over 260 KiB (no attachments), and say so in `/v1/info` |
