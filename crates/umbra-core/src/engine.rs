@@ -134,6 +134,8 @@ const TYPING_LIVE_MS: u64 = 15_000;
 fn typing_is_live(ts: u64, now: u64) -> bool {
     now.saturating_sub(ts) <= TYPING_LIVE_MS && ts.saturating_sub(now) <= TYPING_LIVE_MS
 }
+/// How often one member's LedgerSync is answered by this device, at most.
+const SYNC_ANSWER_GAP_MS: u64 = 15_000;
 /// Shared blocklists: refresh interval, retry after a failure, size limits.
 const BLOCKLIST_REFRESH_MS: u64 = 6 * 3_600_000;
 const BLOCKLIST_RETRY_MS: u64 = 15 * 60_000;
@@ -243,7 +245,7 @@ impl From<JoinAccept> for Admission {
             community: a.community,
             genesis: a.genesis,
             routing: a.routing,
-            relays: a.relays,
+            relays: clean_relays(&a.relays),
             is_dm: a.is_dm,
             snapshot: None,
             ops: a.ledger,
@@ -259,7 +261,7 @@ impl Admission {
             community: head.community,
             genesis: head.genesis,
             routing: head.routing,
-            relays: head.relays,
+            relays: clean_relays(&head.relays),
             is_dm: head.is_dm,
             snapshot: bundle.snapshot,
             ops: bundle.ops,
@@ -858,12 +860,7 @@ impl Core {
                 let mut hashes = HashSet::new();
                 let mut ok = true;
                 for url in &lists {
-                    if !blocklist_url_ok(url) {
-                        tracing::warn!("blocklist skipped: its address must be https");
-                        ok = false;
-                        continue;
-                    }
-                    match umbra_net::relay::fetch_text(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
+                    match fetch_blocklist(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
                         Ok(text) => hashes.extend(parse_blocklist(&text)),
                         Err(e) => {
                             tracing::warn!(error = %e, "blocklist fetch failed");
@@ -1413,7 +1410,7 @@ impl Core {
                     outs.push(o);
                 }
                 let conv = st.convs.get_mut(id).expect("exists");
-                conv.rec.routing.push((from, secret));
+                conv.rec.add_routing(from, secret, true);
                 self.save_conv(conv);
                 self.refresh_subscriptions(st);
             }
@@ -1433,14 +1430,20 @@ impl Core {
         // After the upgrade, someone who sits in the encrypted group without
         // ever being admitted in the ledger is taken out again. The grace
         // period covers the moment between a commit and its Join op.
-        if state.proto >= PROTO_V4 {
+        // A DM is for its two people, whatever its protocol version.
+        if state.proto >= PROTO_V4 || state.is_dm {
             conv.strangers.retain(|m, _| in_group.contains(m) && !state.members.contains_key(m));
             for m in in_group.iter().filter(|m| **m != me && !state.members.contains_key(*m)) {
                 conv.strangers.entry(*m).or_insert(now);
             }
         }
+        // Once both people are in a DM, nobody else is waiting for a Join
+        // op: anyone else in its group goes at once.
+        let dm_full = state.is_dm && state.members.len() >= 2;
         let strangers = &conv.strangers;
-        let overdue = |m: &MemberId| strangers.get(m).is_some_and(|t| now.saturating_sub(*t) > debug::stranger_grace());
+        let overdue = |m: &MemberId| {
+            strangers.get(m).is_some_and(|t| dm_full || now.saturating_sub(*t) > debug::stranger_grace())
+        };
         let targets: Vec<MemberId> =
             in_group.into_iter().filter(|m| *m != me && (state.should_be_removed(m) || overdue(m))).collect();
         if targets.is_empty() {
@@ -1801,38 +1804,47 @@ impl Core {
                 outs.extend(self.sync_chans(st, id));
             }
             AppBody::LedgerSync { heads } => {
+                // Upgraded communities catch up with LedgerPull. Before that,
+                // one ask must not make every member send its whole ledger:
+                // a few answer, at most every few seconds per asker, with only
+                // what the asker's heads do not cover.
+                let me = conv.my_id();
+                if !known || sender == me || state.proto >= PROTO_V4 || heads.len() > 64 {
+                    return Handled::Done;
+                }
                 let my_heads: Vec<OpHash> = conv.ledger.heads().copied().collect();
-                if heads != my_heads && known {
-                    let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
-                    // Chunks of at most 200 ops or about 512 KB (emoji images).
-                    let mut chunk = Vec::new();
-                    let mut size = 0;
-                    for (i, op) in ops.iter().enumerate() {
-                        size += op.encode().len();
-                        chunk.push(op.clone());
-                        if chunk.len() >= 200 || size >= 512 * 1024 || i + 1 == ops.len() {
-                            if let Ok(o) = self.send_app(st, id, AppBody::Ledger(std::mem::take(&mut chunk))) {
-                                outs.push(o);
-                            }
-                            size = 0;
-                        }
-                    }
+                let answerers = state.members.len().div_ceil(3).max(1);
+                let chosen = (umbra_crypto::hash(&[&me, &msg.id])[0] as usize).is_multiple_of(answerers);
+                let now = now_ms();
+                let recent = conv.synced.get(&sender).is_some_and(|t| now.saturating_sub(*t) < SYNC_ANSWER_GAP_MS);
+                if heads == my_heads || !chosen || recent {
+                    return Handled::Done;
+                }
+                if conv.synced.len() >= 1024 {
+                    conv.synced.retain(|_, t| now.saturating_sub(*t) < SYNC_ANSWER_GAP_MS);
+                }
+                conv.synced.insert(sender, now);
+                let ops: Vec<SignedOp> = conv.ledger.missing_for(&heads).into_iter().cloned().collect();
+                if !ops.is_empty() {
+                    self.send_ops(st, id, ops, outs);
                 }
             }
             AppBody::RotateRouting { secret, from_period } => {
                 if !known {
                     return Handled::Defer;
                 }
-                // After the upgrade the new secret comes from whoever just
-                // removed someone, and never for a period far ahead.
-                if state.proto >= PROTO_V4
-                    && (conv.last_remover.is_some_and(|r| r != sender) || from_period > period_of(now_ms()) + 1)
+                // Never for a period further ahead than the next one. After
+                // the upgrade the new secret comes from whoever just removed
+                // someone.
+                if from_period > period_of(now_ms()) + 1
+                    || (state.proto >= PROTO_V4 && conv.last_remover.is_some_and(|r| r != sender))
                 {
                     return Handled::Done;
                 }
-                if !conv.rec.routing.iter().any(|(_, s)| *s == secret) {
-                    conv.rec.routing.push((from_period, secret));
-                    conv.rec.routing.sort_by_key(|(f, _)| *f);
+                let after_removal = conv.last_remover == Some(sender);
+                let before = conv.rec.routing.clone();
+                conv.rec.add_routing(from_period, secret, after_removal);
+                if conv.rec.routing != before {
                     self.save_conv(conv);
                     self.refresh_subscriptions(st);
                 }
@@ -1873,7 +1885,11 @@ impl Core {
                             }
                             None
                         }
-                        CallKind::Sealed(sealed) if sig.to == Some(me) => session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)),
+                        // What a modified client sends is cleaned here too:
+                        // its own addresses are not for the UI either.
+                        CallKind::Sealed(sealed) if sig.to == Some(me) => {
+                            session.and_then(|s| s.open(id, &channel, &sender, &me, &sealed)).and_then(calls::sanitize)
+                        }
                         // Only someone allowed to move members, in both channels.
                         CallKind::Move { to } => {
                             let may = |c: &ChannelId| state.channel_perms(&sender, c).contains(Perms::MOVE_MEMBERS);
@@ -2109,7 +2125,7 @@ impl Core {
             if head.chunks <= MAX_BUNDLE_CHUNKS {
                 for attempt in 0..8u64 {
                     tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
-                    bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &head.relays, &head.sha3).await;
+                    bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &clean_relays(&head.relays), &head.sha3).await;
                     if bundle.is_ok() {
                         break;
                     }
@@ -2193,6 +2209,10 @@ impl Core {
         let ledger = acc.ledger()?;
         if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
             return Err(CoreError::Denied("join accept does not show us as a member".into()));
+        }
+        // Back in a community we were in: its ledger must carry on from ours.
+        if st.convs.get(&acc.community).is_some_and(|old| !v4::extends(&old.ledger, &ledger)) {
+            return Err(CoreError::Denied("join accept: its ledger does not carry on from the one we hold".into()));
         }
         // A DM request names its sender by their contact card, which anyone
         // can copy. The person behind that card must really be in the DM.
@@ -2644,7 +2664,14 @@ impl Core {
                     c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
                 Self::mark_keys(c, &mut channels);
                 let me = c.my_id();
-                let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| s.members.keys().find(|m| **m != me).copied());
+                // The person whose card we hold, not whoever sorts first.
+                let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| {
+                    let others: Vec<MemberId> = s.members.keys().filter(|m| **m != me).copied().collect();
+                    self.dm_card(&c.rec.id, &me)
+                        .map(|k| k.body.vk.id())
+                        .filter(|id| s.members.contains_key(id))
+                        .or_else(|| if let [only] = others[..] { Some(only) } else { None })
+                });
                 let name = if c.rec.is_dm && peer.is_none() {
                     self.friend_name(&c.rec.id)
                         .or_else(|| self.dm_card(&c.rec.id, &me).map(|k| k.body.display_name))
@@ -2907,7 +2934,11 @@ impl Core {
         self.request_join(invite, false).await
     }
 
-    async fn request_join(&self, invite: Invite, is_dm: bool) -> Result<String> {
+    async fn request_join(&self, mut invite: Invite, is_dm: bool) -> Result<String> {
+        invite.relays = clean_relays(&invite.relays);
+        if invite.relays.is_empty() {
+            return Err(CoreError::BadInput("this invite names no usable relay".into()));
+        }
         let (out, pid) = {
             let mut st = self.inner.st.lock().await;
             match st.convs.get(&invite.community).map(|c| c.rec.status) {
@@ -3357,6 +3388,7 @@ impl Core {
         if card.body.vk.id() == self.inner.home.id() {
             return Err(CoreError::BadInput("that's your own card".into()));
         }
+        let card_relays = card_relays(&card)?;
         // Already talking to them (maybe in a DM closed since): go back there.
         let them = card.body.vk.id();
         let existing = {
@@ -3385,7 +3417,7 @@ impl Core {
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card.body.relays.clone();
+            let mut relays = card_relays;
             for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
@@ -3542,6 +3574,12 @@ impl Core {
         let id: ConvId = unhex(conv)?;
         let channel: ChannelId = unhex(channel)?;
         let st = self.inner.st.lock().await;
+        // Only someone who may join this channel's call now: not while timed
+        // out, nor without CONNECT there.
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        if !c.ledger.state().is_some_and(|s| s.can_connect(&c.my_id(), &channel, now_ms())) {
+            return Err(CoreError::Denied("you can't join voice here".into()));
+        }
         let g = self.call_group(&st, &id, &channel)?;
         let key = st.mls.export(g, "umbra-sframe-v1", &channel, 32)?;
         Ok(CallKeyDto { epoch: st.mls.epoch(g), key: base64::engine::general_purpose::STANDARD.encode(key) })
@@ -3668,15 +3706,168 @@ fn net_blocked(s: &Settings) -> Option<String> {
 /// Shared blocklists are fetched by every member, so the address must not be
 /// readable or changeable on the way: `https`, or an onion service. Plain
 /// `http` is left for this machine only (development).
-fn blocklist_url_ok(url: &str) -> bool {
+/// The most relays a community, an invite or a contact card may name.
+pub(crate) const MAX_NAMED_RELAYS: usize = 16;
+const MAX_RELAY_URL: usize = 256;
+
+/// Whether `url` may be used as a relay: an http(s) address with a host and
+/// no credentials. Relay lists come from ledgers, invites and contact cards,
+/// which anyone can write: nothing else is dialled.
+pub(crate) fn relay_url_ok(url: &str) -> bool {
+    if url.len() > MAX_RELAY_URL {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none()
+}
+
+/// The usable relays of a list someone else wrote, without repeats.
+pub(crate) fn clean_relays(relays: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in relays.iter().filter(|r| relay_url_ok(r)) {
+        if out.len() >= MAX_NAMED_RELAYS {
+            break;
+        }
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// Where to reach the owner of a contact card: its usable relays. A card
+/// that names none is refused.
+pub(crate) fn card_relays(card: &ContactCard) -> Result<Vec<String>> {
+    let relays = clean_relays(&card.body.relays);
+    if relays.is_empty() {
+        return Err(CoreError::BadInput("this contact card names no usable relay".into()));
+    }
+    Ok(relays)
+}
+
+/// The most blocklists a community may subscribe to.
+pub(crate) const MAX_BLOCKLISTS: usize = 16;
+
+/// Whether `ip` is this machine, its local network or otherwise not a public
+/// address: a blocklist URL is set by a moderator, and must not make every
+/// member's device reach into its own network (SSRF).
+pub(crate) fn internal_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || o[0] == 0
+                // Carrier-grade NAT, 100.64.0.0/10.
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                // IETF protocol assignments, 192.0.0.0/24.
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // Benchmarking, 198.18.0.0/15, and the reserved 240.0.0.0/4.
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return internal_ip(IpAddr::V4(v4));
+            }
+            let s = a.segments();
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                // IPv4-compatible (::a.b.c.d) and everything else in ::/96.
+                || s[..6].iter().all(|x| *x == 0)
+                // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10.
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                // NAT64 64:ff9b::/96 can lead to any IPv4 address.
+                || (s[0] == 0x64 && s[1] == 0xff9b)
+        }
+    }
+}
+
+/// Whether a host name means this machine or its network whatever DNS says.
+fn local_name(d: &str) -> bool {
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".internal") || !d.contains('.')
+}
+
+/// Whether a blocklist may be fetched from `url`, judged on the URL alone:
+/// https to a public host, or http to an onion service.
+pub(crate) fn blocklist_url_ok(url: &str) -> bool {
+    if url.len() > 1024 {
+        return false;
+    }
     let Ok(u) = url::Url::parse(url) else { return false };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if debug::local_blocklists() && matches!(u.scheme(), "http" | "https") {
+        return true;
+    }
     match (u.scheme(), u.host()) {
-        ("https", Some(_)) => true,
-        ("http", Some(url::Host::Domain(d))) => d.ends_with(".onion") || d == "localhost",
-        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
-        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        ("https", Some(url::Host::Domain(d))) => !local_name(d),
+        ("https", Some(url::Host::Ipv4(a))) => !internal_ip(a.into()),
+        ("https", Some(url::Host::Ipv6(a))) => !internal_ip(a.into()),
+        ("http", Some(url::Host::Domain(d))) => d.ends_with(".onion"),
         _ => false,
     }
+}
+
+/// Download a blocklist, never from an internal address. Without a proxy the
+/// host is resolved here, every address it resolves to is checked, and the
+/// connection goes only to those addresses (a second lookup could answer
+/// differently). Through a proxy, the proxy resolves the name and connects
+/// from where it is. Redirects are not followed.
+async fn fetch_blocklist(socks5: Option<&str>, url: &str, max: usize) -> std::result::Result<String, String> {
+    if !blocklist_url_ok(url) {
+        return Err("its address must be https to a public host".into());
+    }
+    let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+    umbra_net::init_tls();
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent("umbra")
+        .redirect(reqwest::redirect::Policy::none());
+    match socks5 {
+        Some(p) => {
+            let proxy = umbra_net::relay::normalize_proxy(p).map_err(|e| e.to_string())?;
+            b = b.proxy(reqwest::Proxy::all(proxy.as_str()).map_err(|e| e.to_string())?);
+        }
+        None => {
+            if let Some(url::Host::Domain(d)) = u.host() {
+                let port = u.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((d, port)).await.map_err(|e| e.to_string())?.collect();
+                if addrs.is_empty() {
+                    return Err("its host does not resolve".into());
+                }
+                if !debug::local_blocklists() && addrs.iter().any(|a| internal_ip(a.ip())) {
+                    return Err("its host resolves to an address on this machine or its network".into());
+                }
+                b = b.resolve_to_addrs(d, &addrs);
+            }
+        }
+    }
+    let client = b.build().map_err(|e| e.to_string())?;
+    let mut r = client.get(u).send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("status {}", r.status().as_u16()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("larger than {max} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn invite_routing(secret: &[u8; 32]) -> RoutingSecret {
@@ -3737,5 +3928,50 @@ mod clock_tests {
         assert!(!typing_is_live(now - TYPING_LIVE_MS - 1, now), "a replayed signal");
         assert!(!typing_is_live(now - 3_600_000, now));
         assert!(!typing_is_live(now + MAX_CLOCK_AHEAD_MS, now));
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn blocklists_only_from_public_https() {
+        for bad in [
+            "http://example.com/list.txt",
+            "https://127.0.0.1/x",
+            "https://localhost/x",
+            "https://foo.localhost/x",
+            "https://10.0.0.5/x",
+            "https://192.168.1.1/x",
+            "https://172.16.0.1/x",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/x",
+            "https://0.0.0.0/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[fd00::1]/x",
+            "https://[fe80::1]/x",
+            "https://2130706433/x",
+            "https://router/x",
+            "https://user:pw@example.com/x",
+            "file:///etc/hosts",
+            "ftp://example.com/x",
+        ] {
+            assert!(!blocklist_url_ok(bad), "{bad}");
+        }
+        for good in ["https://example.com/list.txt", "https://93.184.216.34/x", "http://abcdefghijklmnop.onion/list"] {
+            assert!(blocklist_url_ok(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn relays_only_http() {
+        assert!(relay_url_ok("http://127.0.0.1:8080") && relay_url_ok("https://relay.example"));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://127.0.0.1/x", "http://", "https://u:p@relay.example"] {
+            assert!(!relay_url_ok(bad), "{bad}");
+        }
+        let many: Vec<String> = (0..40).map(|i| format!("https://r{i}.example")).collect();
+        assert_eq!(clean_relays(&many).len(), MAX_NAMED_RELAYS);
     }
 }

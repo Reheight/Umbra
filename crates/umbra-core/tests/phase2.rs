@@ -195,6 +195,8 @@ async fn prefs_and_mute_survive_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_blocklist_stops_matching_files() {
+    // The list is served on loopback, which members otherwise refuse.
+    Core::debug_allow_local_blocklists();
     let relay = spawn_relay().await;
     let dir = tempfile::tempdir().unwrap();
     let alice = client(&dir, "alice", &relay).await;

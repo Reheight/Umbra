@@ -49,9 +49,34 @@ pub struct ConvRecord {
     pub last_self_update: u64,
 }
 
+/// Routing secrets kept per conversation, at most.
+pub const MAX_ROUTING: usize = 32;
+
 impl ConvRecord {
+    /// The secret to send under now: the latest one already in effect. A
+    /// secret announced for a later period does not count until then.
     pub fn current_routing(&self) -> RoutingSecret {
-        RoutingSecret(self.routing.last().expect("at least one routing secret").1)
+        let today = period_of(umbra_proto::now_ms());
+        let at = self.routing.iter().rposition(|(from, _)| *from <= today).unwrap_or(0);
+        RoutingSecret(self.routing.get(at).or(self.routing.last()).expect("at least one routing secret").1)
+    }
+
+    /// Take in a routing secret effective from `from`. `after_removal`: it
+    /// comes from whoever just removed someone, so any secret announced for
+    /// a later period was announced before the removal, possibly by the
+    /// removed member, and is dropped. At most [`MAX_ROUTING`] are kept,
+    /// the oldest going first.
+    pub fn add_routing(&mut self, from: u64, secret: [u8; 32], after_removal: bool) {
+        if after_removal {
+            self.routing.retain(|(f, _)| *f <= from);
+        }
+        if !self.routing.iter().any(|(_, s)| *s == secret) {
+            self.routing.push((from, secret));
+        }
+        // Stable: of two secrets for the same period, the later one counts.
+        self.routing.sort_by_key(|(f, _)| *f);
+        let extra = self.routing.len().saturating_sub(MAX_ROUTING);
+        self.routing.drain(..extra);
     }
 }
 
@@ -116,6 +141,8 @@ pub struct Conv {
     pub pulls: Vec<Pull>,
     /// When each member was last sent earlier messages.
     pub served: HashMap<MemberId, u64>,
+    /// When each member's LedgerSync was last answered.
+    pub synced: HashMap<MemberId, u64>,
     /// Ask for everything after this time, at the next tick.
     pub backfill_from: Option<u64>,
     pub seen_checked: bool,
@@ -197,6 +224,7 @@ impl Conv {
             history_kem: None,
             pulls: Vec::new(),
             served: HashMap::new(),
+            synced: HashMap::new(),
             backfill_from: None,
             seen_checked: false,
             seen_at: 0,
@@ -206,10 +234,9 @@ impl Conv {
     }
 
     pub fn relays(&self) -> Vec<String> {
-        match self.ledger.state() {
-            Some(s) if !s.relays.is_empty() => s.relays.clone(),
-            _ => self.rec.fallback_relays.clone(),
-        }
+        // Whatever a ledger or an invite names, only http(s) relays are used.
+        let named = self.ledger.state().map(|s| crate::engine::clean_relays(&s.relays)).unwrap_or_default();
+        if named.is_empty() { crate::engine::clean_relays(&self.rec.fallback_relays) } else { named }
     }
 
     /// The relay that orders commits: the first in the community's list.

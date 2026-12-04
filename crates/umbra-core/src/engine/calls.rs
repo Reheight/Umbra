@@ -60,16 +60,38 @@ pub(crate) fn relay_candidate(attr: &str) -> Option<String> {
     Some(format!("{prefix}{}", parts.join(" ")))
 }
 
-/// A session description with every candidate that is not relayed removed.
+/// `line` (`c=`, `o=` or `a=rtcp:`) with the address after its last
+/// `IN IP4`/`IN IP6` replaced by `v4`/`v6`. Unchanged if it names none.
+fn blank_address(line: &str, v4: &str, v6: &str) -> String {
+    let (at, addr) = match (line.rfind("IN IP4 "), line.rfind("IN IP6 ")) {
+        (Some(a), Some(b)) if b > a => (b, v6),
+        (Some(a), _) => (a, v4),
+        (None, Some(b)) => (b, v6),
+        (None, None) => return line.to_owned(),
+    };
+    // Anything after the address (a multicast TTL, a count) goes with it.
+    format!("{}{addr}", &line[..at + "IN IP4 ".len()])
+}
+
+/// A session description with every candidate that is not relayed removed,
+/// and the connection and origin addresses (which a browser fills with this
+/// device's own) replaced with ones that say nothing.
 pub(crate) fn relay_only_sdp(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
         let text = line.trim_end_matches(['\r', '\n']);
+        let end = &line[text.len()..];
         if text.starts_with("a=candidate:") {
             if let Some(c) = relay_candidate(text) {
                 out.push_str(&c);
-                out.push_str(&line[text.len()..]);
+                out.push_str(end);
             }
+        } else if text.starts_with("c=") || text.starts_with("a=rtcp:") {
+            out.push_str(&blank_address(text, "0.0.0.0", "::"));
+            out.push_str(end);
+        } else if text.starts_with("o=") {
+            out.push_str(&blank_address(text, "127.0.0.1", "::1"));
+            out.push_str(end);
         } else {
             out.push_str(line);
         }
@@ -240,6 +262,15 @@ fn same_relay(a: &str, b: &str) -> bool {
 }
 
 impl Core {
+    /// Whether this device's member may join a call anywhere in `conv` now.
+    async fn may_call(&self, conv: &str) -> Result<bool> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let (me, now) = (c.my_id(), super::now_ms());
+        Ok(c.ledger.state().is_some_and(|s| s.channels.keys().any(|ch| s.can_connect(&me, ch, now))))
+    }
+
     async fn conv_relays(&self, conv: &str) -> Result<(ConvId, Vec<String>)> {
         let id: ConvId = unhex(conv)?;
         let st = self.inner.st.lock().await;
@@ -252,6 +283,11 @@ impl Core {
     /// No STUN entry: calls only use relayed addresses, and a STUN query
     /// would show this device's address for nothing.
     pub async fn call_servers(&self, conv: &str) -> Result<CallServersDto> {
+        // TURN credentials cost the relay bandwidth: none for a member who
+        // can join no call here (timed out, or without CONNECT anywhere).
+        if !self.may_call(conv).await? {
+            return Err(CoreError::Denied("you can't join voice here".into()));
+        }
         let (_, relays) = self.conv_relays(conv).await?;
         let Some(net) = self.net() else { return Ok(CallServersDto::default()) };
         let path = self.call_path();
@@ -391,6 +427,18 @@ mod tests {
         assert_eq!(out.matches("a=candidate:").count(), 1);
         // Bare newlines too.
         assert_eq!(relay_only_sdp(&format!("v=0\na={HOST}\na=mid:0\n")), "v=0\na=mid:0\n");
+    }
+
+    #[test]
+    fn connection_and_origin_addresses_are_blanked() {
+        let sdp = "v=0\r\no=- 46117 2 IN IP4 192.168.1.20\r\ns=-\r\nm=audio 54321 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 192.168.1.20\r\na=rtcp:9 IN IP4 10.0.0.2\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP6 2001:db8::1\r\na=mid:1\r\n";
+        let out = relay_only_sdp(sdp);
+        for gone in ["192.168.1.20", "10.0.0.2", "2001:db8::1"] {
+            assert!(!out.contains(gone), "{gone} in {out}");
+        }
+        assert!(out.contains("o=- 46117 2 IN IP4 127.0.0.1\r\n"), "{out}");
+        assert!(out.contains("c=IN IP4 0.0.0.0\r\n") && out.contains("c=IN IP6 ::\r\n") && out.contains("a=rtcp:9 IN IP4 0.0.0.0\r\n"), "{out}");
+        assert!(out.ends_with("a=mid:1\r\n"));
     }
 
     #[test]

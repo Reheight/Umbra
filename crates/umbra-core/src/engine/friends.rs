@@ -515,7 +515,7 @@ impl Core {
             let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card.body.relays.clone();
+            let mut relays = clean_relays(&card.body.relays);
             for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
@@ -561,8 +561,13 @@ impl Core {
                 return Err(CoreError::BadInput("that's you".into()));
             }
             let m = s.members.get(&to).ok_or(CoreError::NotFound("member"))?;
+            // Only a DM in which they proved who they are with their card:
+            // anyone can write someone else's key into a DM's ledger.
             let existing = st.convs.values().find(|d| {
-                d.rec.is_dm && d.rec.status == ConvStatus::Active && d.ledger.state().is_some_and(|ds| ds.members.contains_key(&to))
+                d.rec.is_dm
+                    && d.rec.status == ConvStatus::Active
+                    && d.ledger.state().is_some_and(|ds| ds.members.contains_key(&to))
+                    && self.has_card(&d.rec.id, &to)
             });
             if let Some(d) = existing {
                 let dm = d.rec.id;
@@ -686,6 +691,7 @@ impl Core {
         if card.body.vk.id() == self.inner.home.id() {
             return Err(CoreError::BadInput("that's your own card".into()));
         }
+        let card_relays = card_relays(&card)?;
         // Already talking to them: say yes in that DM.
         let existing = {
             let st = self.inner.st.lock().await;
@@ -695,6 +701,7 @@ impl Core {
                     d.rec.is_dm
                         && d.rec.status == ConvStatus::Active
                         && d.ledger.state().is_some_and(|s| s.members.contains_key(&card.body.vk.id()))
+                        && self.has_card(&d.rec.id, &card.body.vk.id())
                 })
                 .map(|d| d.rec.id)
         };
@@ -712,7 +719,7 @@ impl Core {
             let body = DirectBody::Friend(payload);
             let sealed = card.body.kem.seal(FRIEND_INVITE_AAD, &postcard::to_stdvec(&body).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
-            let mut relays = card.body.relays.clone();
+            let mut relays = card_relays;
             for r in &self.shared_relays(&st.profile.settings.relays) {
                 if !relays.contains(r) {
                     relays.push(r.clone());
