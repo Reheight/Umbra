@@ -70,7 +70,9 @@
 	{#each app.list.pending as p (p.id)}
 		<button
 			class="group relative"
-			title="Joining {p.nameHint}… waiting for a member to admit you. Click to cancel."
+			title={p.waitUntil
+				? `${p.nameHint} still counts you in, and your seat there was in use lately. You are let back in once it has been quiet for a day; asked again ${new Date(p.waitUntil).toLocaleString()}. Click to cancel.`
+				: `Joining ${p.nameHint}… waiting for a member to admit you. Click to cancel.`}
 			aria-label="Cancel joining {p.nameHint}"
 			data-testid="pending-join"
 			onclick={() => cancelJoin(p.id, p.nameHint)}

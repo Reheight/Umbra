@@ -43,6 +43,15 @@ pub(super) fn last_leaves(c: &Conv) -> HashMap<MemberId, u64> {
     out
 }
 
+/// Whether this device is out of the community because of a leave signed
+/// with our own identity elsewhere (this device's own leave deletes the
+/// community at once, so it never gets here).
+pub(super) fn left_by_own_leave(c: &Conv) -> bool {
+    let me = c.my_id();
+    let Some(s) = c.ledger.state() else { return false };
+    !s.members.contains_key(&me) && !s.banned.contains_key(&me) && s.departed.contains(&me) && last_leaves(c).contains_key(&me)
+}
+
 /// `joined` if it came right after a leave at `left`.
 pub(super) fn rejoined(joined: u64, left: Option<u64>) -> Option<u64> {
     left.filter(|l| joined >= *l && joined - l <= REJOIN_WINDOW_MS).map(|_| joined)
@@ -58,7 +67,6 @@ pub(super) fn rejoined_at(c: &Conv, m: &MemberId) -> Option<u64> {
 impl Core {
     /// `m` was heard from in `conv` at `ts`.
     pub(super) fn note_active(&self, conv: &ConvId, m: MemberId, ts: u64) {
-        eprintln!("DBG note_active {} {} {}", hx(conv)[..6].to_string(), hx(&m)[..6].to_string(), ts);
         let key = active_key(conv, &m);
         let mut a = self.inner.active.lock();
         let e = a.entry((*conv, m)).or_insert_with(|| {
@@ -139,7 +147,7 @@ impl Core {
         self.emit(CoreEvent::Notice {
             level: "error",
             text: format!(
-                "Your account left {name} from another device, most likely to join it again there. If that was not you, someone has your recovery phrase and can act as you: this device is no longer in {name}."
+                "Your account left {name} from another device: one restored from your recovery phrase, or one of your linked devices. This device is no longer in it. If that was not you, someone has your recovery phrase and can act as you."
             ),
         });
     }
@@ -154,7 +162,6 @@ impl Core {
         let relays = self.reach_relays(st, &c.relays());
         // In use lately: maybe by its owner, and the one asking holds a
         // stolen recovery phrase. Not now.
-        eprintln!("DBG ask_for_leave {} {} last_active={} quiet={}", hx(conv_id)[..6].to_string(), hx(&mid)[..6].to_string(), self.last_active(conv_id, &mid), debug::rejoin_quiet());
         if let Some(until) = self.rejoin_wait(conv_id, &mid) {
             let env = reply_routing(&req.reply_secret).seal(period_of(now_ms()), &Wire::StillActive { until });
             return vec![Out { relays, env, gossip: false }];
@@ -182,14 +189,19 @@ impl Core {
             tracing::debug!(conv = %hx(conv_id), "a returning member's leave refused: their seat is in use");
             return;
         }
-        self.ingest_ops(st, conv_id, vec![op.clone()], mid, outs);
+        // The op goes to the group ahead of the commit that takes the old
+        // devices out, so they learn why before they are gone.
+        let mut after = Vec::new();
+        self.ingest_ops(st, conv_id, vec![op.clone()], mid, &mut after);
         if st.convs[conv_id].ledger.state().is_some_and(|s| s.members.contains_key(&mid)) {
             tracing::debug!(conv = %hx(conv_id), "a returning member's leave was not accepted");
+            outs.extend(after);
             return;
         }
         if let Ok(o) = self.send_app(st, conv_id, AppBody::Ledger(vec![op])) {
             outs.push(o);
         }
+        outs.extend(after);
         if let Some(req) = st.stale_joins.remove(&(*conv_id, mid)) {
             if let Err(e) = self.on_join_request(st, conv_id, req) {
                 tracing::debug!(error = %e, "held join request refused");

@@ -110,8 +110,13 @@ struct Inner {
     exit: Arc<ExitPolicy>,
     relays: Mutex<Vec<String>>,
     nodes: Mutex<Vec<NodeDescriptor>>,
-    /// Open circuits, by relay and length.
+    /// Open circuits, by relay and length. Held only to look up or change
+    /// the map, never while a circuit is built.
     pool: tokio::sync::Mutex<HashMap<(String, u16, usize), Arc<Circuit>>>,
+    /// One build at a time per relay and length, so callers for the same
+    /// relay share a build, and a relay that cannot be reached holds up no
+    /// other. With when the last build for it failed, and why.
+    building: Mutex<HashMap<(String, u16, usize), Arc<tokio::sync::Mutex<Option<(Instant, String)>>>>>,
     /// Media tunnels: where each one listens on loopback.
     tunnels: Mutex<HashMap<(String, u16, u16, usize), SocketAddr>>,
     /// The node every circuit of this session enters through.
@@ -212,6 +217,7 @@ impl HopNet {
             relays: Mutex::new(Vec::new()),
             nodes: Mutex::new(Vec::new()),
             pool: tokio::sync::Mutex::new(HashMap::new()),
+            building: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             guard: Mutex::new(None),
             avoid: Mutex::new(HashMap::new()),
@@ -405,13 +411,21 @@ impl Inner {
     /// A circuit to `host:port`: the one already open, or a new one.
     async fn circuit(self: &Arc<Self>, host: &str, port: u16, hops: usize) -> Result<Arc<Circuit>, HopError> {
         let key = (host.to_ascii_lowercase(), port, hops);
-        let mut pool = self.pool.lock().await;
-        if let Some(c) = pool.get(&key)
-            && !c.is_closed()
-        {
-            return Ok(c.clone());
+        if let Some(c) = self.pooled(&key).await {
+            return Ok(c);
         }
-        pool.remove(&key);
+        let asked = Instant::now();
+        let gate = self.building.lock().entry(key.clone()).or_default().clone();
+        let mut failed = gate.lock().await;
+        // Built, or given up on, while this one waited its turn.
+        if let Some(c) = self.pooled(&key).await {
+            return Ok(c);
+        }
+        if let Some((at, why)) = failed.as_ref()
+            && *at >= asked
+        {
+            return Err(HopError::BuildFailed(why.clone()));
+        }
         let mut last = HopError::NoExit;
         for _ in 0..BUILD_TRIES {
             let nodes = self.usable_nodes();
@@ -432,7 +446,8 @@ impl Inner {
                         self.guard.lock().get_or_insert(path[0].id());
                     }
                     *self.problem.lock() = None;
-                    pool.insert(key.clone(), c.clone());
+                    *failed = None;
+                    self.pool.lock().await.insert(key.clone(), c.clone());
                     // Watch without holding the circuit: dropping it from the
                     // pool has to be enough to tear it down.
                     let (me, watched, mut gone) = (Arc::downgrade(self), Arc::downgrade(&c), c.closed_watch());
@@ -467,7 +482,21 @@ impl Inner {
             }
         }
         *self.problem.lock() = Some(last.to_string());
+        *failed = Some((Instant::now(), last.to_string()));
         Err(last)
+    }
+
+    /// The open circuit for `key`, if there is one; a closed one is dropped.
+    async fn pooled(&self, key: &(String, u16, usize)) -> Option<Arc<Circuit>> {
+        let mut pool = self.pool.lock().await;
+        match pool.get(key) {
+            Some(c) if !c.is_closed() => Some(c.clone()),
+            Some(_) => {
+                pool.remove(key);
+                None
+            }
+            None => None,
+        }
     }
 
     /// Open a connection to `host:port` through a circuit.

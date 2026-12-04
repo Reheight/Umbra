@@ -1254,7 +1254,7 @@ impl Core {
             self.save_mls(st);
         }
         match res {
-            Ok(Incoming::Application { sender, data }) => match { eprintln!("DBG try_mls app {} from {}", hx(id)[..6].to_string(), hx(&sender)[..6].to_string()); AppMessage::decode(&data) } {
+            Ok(Incoming::Application { sender, data }) => match AppMessage::decode(&data) {
                 Ok(msg) => self.on_app(st, id, sender, msg, None, outs),
                 Err(_) => Handled::Done,
             },
@@ -1296,7 +1296,11 @@ impl Core {
             self.save_conv(conv);
             self.emit(CoreEvent::ConvUpdated { conv: hx(id) });
             self.emit(CoreEvent::ConvListChanged);
-            self.emit(CoreEvent::Notice { level: "info", text: format!("You were removed from {}", conv.name()) });
+            if rejoin::left_by_own_leave(conv) {
+                self.warn_left_elsewhere(st, id);
+            } else {
+                self.emit(CoreEvent::Notice { level: "info", text: format!("You were removed from {}", conv.name()) });
+            }
             self.refresh_subscriptions(st);
             return;
         }
@@ -1541,7 +1545,6 @@ impl Core {
         }
         let known = state.members.contains_key(&sender);
         let banned = state.banned.contains_key(&sender) || state.departed.contains(&sender);
-        eprintln!("DBG on_app {} {} known={known}", hx(id)[..6].to_string(), hx(&sender)[..6].to_string());
         if known {
             self.note_active(id, sender, msg.ts.min(now_ms()));
         }
@@ -1920,9 +1923,9 @@ impl Core {
             }
         }
         self.ledger_settled(st, id, settled, outs);
+        // Said when the commit that takes this device out arrives.
         if left_elsewhere && !rejoin::counts(st, id, &me) {
             effects.retain(|e| !matches!(e, Effect::MemberRemoved(m) if *m == me));
-            self.warn_left_elsewhere(st, id);
         }
         if changed {
             self.apply_effects(st, id, &effects, replayed);
@@ -2221,7 +2224,6 @@ impl Core {
     }
 
     fn put_message(&self, conv: &ConvId, m: &StoredMessage) {
-        eprintln!("DBG put_message {} {:?}", hx(conv)[..6].to_string(), m.text);
         let bytes = postcard::to_stdvec(m).expect("serializable");
         if let Err(e) = self.inner.store.put_message(conv, &m.channel, &m.id, m.lamport, m.ts, &bytes) {
             tracing::error!(error = %e, "store message");
@@ -2768,12 +2770,12 @@ impl Core {
         let id = hx(&self.found(name, GovModel::FounderLed, false).await?);
         // Nobody else is in it yet, so it can start on the current format
         // without a notice.
-        if false { self.with_conv_out(&id, |core, st, cid| {
+        self.with_conv_out(&id, |core, st, cid| {
             let (_, mut outs) = core.author_op(st, cid, OpKind::Upgrade { proto: PROTO_V4 })?;
             core.checkpoint_now(st, cid, &mut outs)?;
             Ok(((), outs))
         })
-        .await?; }
+        .await?;
         Ok(id)
     }
 
@@ -2942,13 +2944,23 @@ impl Core {
     /// The remaining members' clients then remove our MLS leaf.
     pub async fn leave(&self, conv: &str) -> Result<()> {
         let id: ConvId = unhex(conv)?;
+        // Everything of the community is deleted here once the others are
+        // told. If no relay carries the news, they would count this member
+        // in for good, and refuse every later attempt to rejoin. A live
+        // connection proves a relay is there; without one (it may only be
+        // between reconnects), ask the relays themselves.
+        let relays = {
+            let st = self.inner.st.lock().await;
+            st.convs.get(&id).filter(|c| c.rec.status == ConvStatus::Active).map(|c| c.relays())
+        };
+        let reachable = match &relays {
+            Some(r) => self.reaches_any(r) || self.answers_any(r).await,
+            None => true,
+        };
         let outs = {
             let mut st = self.inner.st.lock().await;
             let active = st.convs.get(&id).is_some_and(|c| c.rec.status == ConvStatus::Active);
-            // Everything of the community is deleted here once the others are
-            // told. If no relay carries the news, they would count this
-            // member in for good, and refuse every later attempt to rejoin.
-            if active && !self.reaches_any(&st.convs[&id].relays()) {
+            if active && !reachable {
                 return Err(CoreError::Net(
                     "none of this community's relays can be reached right now, so the others would not learn that you left. Try again once you are online.".into(),
                 ));
@@ -2992,6 +3004,24 @@ impl Core {
         let Some(net) = self.net() else { return false };
         let up = net.relay_status();
         relays.iter().any(|r| up.get(r.trim_end_matches('/')).copied().unwrap_or(false))
+    }
+
+    /// Whether any of `relays` answers a request now, within 20 seconds.
+    async fn answers_any(&self, relays: &[String]) -> bool {
+        let Some(net) = self.net() else { return false };
+        let asks = relays.iter().map(|r| {
+            let net = net.clone();
+            Box::pin(async move { matches!(tokio::time::timeout(Duration::from_secs(20), net.info(r)).await, Ok(Ok(_))) })
+        });
+        let mut asks: Vec<_> = asks.collect();
+        while !asks.is_empty() {
+            let (ok, _, rest) = futures_util::future::select_all(asks).await;
+            if ok {
+                return true;
+            }
+            asks = rest;
+        }
+        false
     }
 
     /// Like [`Self::flush`], for envelopes that must arrive although nothing

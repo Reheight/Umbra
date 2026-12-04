@@ -140,6 +140,13 @@ impl Core {
         .await
     }
 
+    /// For tests: a community on the older format, as made by earlier
+    /// versions of the app.
+    #[doc(hidden)]
+    pub async fn debug_create_old_community(&self, name: &str) -> Result<String> {
+        self.found(name, umbra_ledger::GovModel::FounderLed, false).await.map(|id| hx(&id))
+    }
+
     /// For tests: checkpoint now instead of waiting for a quiet moment.
     #[doc(hidden)]
     pub async fn debug_checkpoint(&self, conv: &str) -> Result<()> {

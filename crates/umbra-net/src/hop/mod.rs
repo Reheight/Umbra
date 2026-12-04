@@ -102,4 +102,7 @@ pub enum HopError {
     /// Building a circuit failed at the node with this place on the path.
     #[error("hop {} failed: {source}", index + 1)]
     HopFailed { index: usize, source: Box<HopError> },
+    /// A build for the same relay, which this request waited on, failed.
+    #[error("{0}")]
+    BuildFailed(String),
 }

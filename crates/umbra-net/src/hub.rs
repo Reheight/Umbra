@@ -43,6 +43,10 @@ pub enum NetEvent {
     Peers(usize),
 }
 
+/// How long [`NetHub::publish`] waits on the other relays once one has
+/// taken the blob.
+const PUBLISH_GRACE: Duration = Duration::from_secs(3);
+
 /// Looks up the last-seen sequence number for (relay, mailbox).
 pub type CursorFn = Arc<dyn Fn(&str, &MailboxId) -> u64 + Send + Sync>;
 
@@ -266,7 +270,10 @@ impl NetHub {
     }
 
     /// Fan a blob out to all `relays` concurrently (and gossip, if `gossip`).
-    /// Returns how many relays accepted it.
+    /// Returns how many relays accepted it. Once one has, the rest get
+    /// [`PUBLISH_GRACE`] to answer before this returns; the slow ones keep
+    /// trying in the background, so a relay that is down does not hold up
+    /// a message the others already carry.
     pub async fn publish(&self, relays: &[String], mailbox: MailboxId, blob: Vec<u8>, gossip: bool) -> usize {
         #[cfg(feature = "p2p")]
         if gossip
@@ -275,19 +282,41 @@ impl NetHub {
             }
         #[cfg(not(feature = "p2p"))]
         let _ = gossip;
-        let futs = relays.iter().map(|r| {
-            let blob = blob.clone();
-            async move {
-                match self.post(r, mailbox, blob).await {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for r in relays {
+            let (hub, r, blob, tx) = (self.clone(), r.clone(), blob.clone(), tx.clone());
+            tokio::spawn(async move {
+                let ok = match hub.post(&r, mailbox, blob).await {
                     Ok(_) => true,
                     Err(e) => {
                         tracing::warn!(relay = %r, error = %e, "publish failed");
                         false
                     }
+                };
+                let _ = tx.send(ok);
+            });
+        }
+        drop(tx);
+        let mut ok = 0;
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, rx.recv()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+                None => rx.recv().await,
+            };
+            match next {
+                Some(true) => {
+                    ok += 1;
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + PUBLISH_GRACE);
                 }
+                Some(false) => {}
+                None => break,
             }
-        });
-        futures_util::future::join_all(futs).await.into_iter().filter(|ok| *ok).count()
+        }
+        ok
     }
 
     /// One-off fetch from a specific relay (used for attachment chunks).

@@ -167,7 +167,8 @@ function memberDto(c: Conv, m: RawMember): Member {
 		owner: m.id === c.owner,
 		timeoutUntil: m.timeoutUntil,
 		fingerprint: m.fingerprint,
-		joined: m.joined
+		joined: m.joined,
+		rejoined: null
 	};
 }
 

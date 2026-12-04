@@ -77,6 +77,11 @@
 				</div>
 				{#if m.nick}<div class="text-sm text-muted">{m.displayName}</div>{/if}
 				<div class="text-xs text-faint">Joined {fmtDay(m.joined)}{m.owner ? ' · owner' : ''}</div>
+				{#if m.rejoined}
+					<div class="text-xs text-warn" title="They left and joined again right away. Usually a new device; it could also be someone else holding their recovery phrase. If it matters, check with them another way.">
+						Left and joined again {fmtDay(m.rejoined)}, maybe from a new device
+					</div>
+				{/if}
 				{#if m.timeoutUntil > Date.now()}
 					<div class="flex items-center gap-2 text-xs text-warn">
 						Timed out until {new Date(m.timeoutUntil).toLocaleTimeString()}

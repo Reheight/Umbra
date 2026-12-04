@@ -57,7 +57,7 @@ async fn says(from: &Core, to: &Core, conv: &str, channel: &str, text: &str) {
 async fn upgraded(dir: &tempfile::TempDir, relay: &str) -> (Core, Core, String, String, String) {
     let alice = client(dir, "alice", relay).await;
     let bob = client(dir, "bob", relay).await;
-    let conv = alice.create_community("Night Owls").await.unwrap();
+    let conv = alice.debug_create_old_community("Night Owls").await.unwrap();
     let general = alice.community(&conv).await.unwrap().channels.iter().find(|c| c.name == "general").unwrap().id.clone();
     let link = alice.create_invite(&conv, 10, 24).await.unwrap();
     bob.join(&link).await.unwrap();
@@ -76,6 +76,8 @@ async fn upgrade_checkpoints_and_joining_from_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
     assert!(texts(&bob, &conv, &general).await.iter().any(|t| t.contains("please update the app")), "the notice was posted");
+    let fresh = alice.create_community("Early Birds").await.unwrap();
+    assert_eq!(alice.community(&fresh).await.unwrap().proto, 4, "a new community starts on the current format");
 
     // The ledger grows, then two checkpoints let everyone drop the old part.
     for i in 0..6 {

@@ -153,6 +153,9 @@ export interface PendingJoin {
 	id: string;
 	nameHint: string;
 	since: number;
+	/** The community still counts this identity in and its seat was in use
+	 * lately: the join is asked again at this time (ms). 0: not waiting. */
+	waitUntil: number;
 }
 
 export type FriendState = 'friends' | 'outgoing' | 'incoming';
@@ -193,6 +196,9 @@ export interface Member {
 	timeoutUntil: number;
 	fingerprint: string;
 	joined: number;
+	/** Joined again right after leaving (ms): often a new device, possibly
+	 * someone else holding this identity. */
+	rejoined: number | null;
 }
 
 export interface Role {

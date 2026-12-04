@@ -46,6 +46,7 @@ impl Core {
         REJOIN_QUIET.store(ms, Ordering::Relaxed);
     }
 
+
     /// For tests: send any message body to the group as it is, with the
     /// clocks given, skipping every check and local effect.
     #[doc(hidden)]

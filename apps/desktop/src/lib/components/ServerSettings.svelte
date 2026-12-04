@@ -501,6 +501,7 @@
 											{#if m.nick}<span>{m.displayName} ·</span>{/if}
 											<span class="font-mono">{shortFp(m.fingerprint)}</span>
 											<span>· joined {fmtDay(m.joined)}</span>
+											{#if m.rejoined}<span class="text-warn" title="Left and joined again right away: usually a new device, possibly someone else holding their recovery phrase.">· rejoined</span>{/if}
 											{#each m.roles as rid (rid)}
 												{@const r = roleById(rid)}
 												{#if r}<span class="chip py-0" style:color={inkColor(r.color)}>{r.icon} {r.name}</span>{/if}
