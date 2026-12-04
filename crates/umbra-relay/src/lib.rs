@@ -774,8 +774,24 @@ async fn metrics(State(r): State<Shared>) -> String {
     )
 }
 
+/// Live connections at once. Each holds a place in the stream of new blobs.
+pub const MAX_WS_SESSIONS: u64 = 10_000;
+/// How long one message to a live connection may take. A client that reads
+/// slower than this is cut off (it catches up with /v1/fetch): otherwise it
+/// would hold every blob posted meanwhile in memory.
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn ws(State(r): State<Shared>, up: WebSocketUpgrade) -> Response {
+    if r.metrics.ws_clients.load(Ordering::Relaxed) >= MAX_WS_SESSIONS {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     up.max_message_size(64 * 1024).on_upgrade(move |sock| ws_session(r, sock))
+}
+
+/// Send one message, or give up on a client that does not take it in time.
+async fn ws_send<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, msg: &WsServerMsg) -> bool {
+    let out = postcard::to_stdvec(msg).unwrap_or_default();
+    matches!(tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(Message::Binary(out.into()))).await, Ok(Ok(())))
 }
 
 async fn ws_session(r: Shared, sock: WebSocket) {
@@ -802,8 +818,7 @@ async fn ws_session(r: Shared, sock: WebSocket) {
                     }
                     Ok(WsClientMsg::Unsubscribe(m)) => { for x in m { subs.remove(&x); } }
                     Ok(WsClientMsg::Ping(n)) => {
-                        let out = postcard::to_stdvec(&WsServerMsg::Pong(n)).unwrap_or_default();
-                        if sink.send(Message::Binary(out.into())).await.is_err() { break; }
+                        if !ws_send(&mut sink, &WsServerMsg::Pong(n)).await { break; }
                     }
                     Err(_) => break,
                 }
@@ -811,8 +826,7 @@ async fn ws_session(r: Shared, sock: WebSocket) {
             blob = rx.recv() => {
                 match blob {
                     Ok(b) if subs.contains(&b.mailbox) => {
-                        let out = postcard::to_stdvec(&WsServerMsg::Blob((*b).clone())).unwrap_or_default();
-                        if sink.send(Message::Binary(out.into())).await.is_err() { break; }
+                        if !ws_send(&mut sink, &WsServerMsg::Blob((*b).clone())).await { break; }
                     }
                     Ok(_) => {}
                     // Slow consumer: it will catch up via /v1/fetch using its cursors.

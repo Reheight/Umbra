@@ -103,3 +103,46 @@ async fn a08a_turn_credential_request_is_not_replayable() {
     assert_eq!(http(addr, "POST", "/v1/turn", &[(POW_HEADER, nonce.to_string())], &stamp).await, 200);
     relay.shutdown().await;
 }
+
+/// A-07: a WebSocket client that subscribes and then stops reading blocked
+/// its session in a send forever, and its place in the broadcast ring pinned
+/// up to 4096 blobs (gigabytes) in memory. A client that does not keep up
+/// is now cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a07_a_stalled_websocket_client_is_cut_off() {
+    use umbra_proto::relay_api::WsClientMsg;
+    let (relay, addr) = spawn(RelayConfig { pow_bits: 0, ..Default::default() }).await;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        b"GET /v1/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut buf).await.unwrap();
+        head.push(buf[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    let mb = [3u8; 32];
+    let msg = postcard::to_allocvec(&WsClientMsg::Subscribe(vec![mb])).unwrap();
+    // One masked binary frame (zero mask).
+    let mut frame = vec![0x82, 0x80 | msg.len() as u8, 0, 0, 0, 0];
+    frame.extend_from_slice(&msg);
+    s.write_all(&frame).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(relay.stats().ws_clients, 1);
+    // Far more than the socket buffers hold, and never read.
+    for i in 0..128u32 {
+        let mut b = vec![0u8; 1 << 20];
+        b[..4].copy_from_slice(&i.to_be_bytes());
+        relay.store(mb, b).unwrap();
+    }
+    let t = std::time::Instant::now();
+    while relay.stats().ws_clients > 0 && t.elapsed() < Duration::from_secs(40) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(relay.stats().ws_clients, 0, "a client that stopped reading still holds its session after {:?}", t.elapsed());
+    drop(s);
+}
