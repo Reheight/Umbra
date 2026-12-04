@@ -96,7 +96,7 @@
 										>
 										{#if canPin}
 											<button
-												class="text-faint opacity-0 group-hover:opacity-100 hover:text-danger"
+												class="self-center text-faint opacity-0 group-hover:opacity-100 hover:text-danger"
 												title="Unpin"
 												onclick={async () => {
 													await app.act({ type: 'unpin', channel: m.channel, message: m.id }, 'Message unpinned');

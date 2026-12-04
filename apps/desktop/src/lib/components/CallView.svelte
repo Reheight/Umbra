@@ -41,7 +41,7 @@
 		<div class="flex flex-col gap-3 text-sm" data-testid="media-permission">
 			{#each kinds as k (k)}
 				<div class="flex items-start gap-3 rounded-lg bg-bg-0 p-3">
-					<Icon name={k === 'mic' ? 'mic' : 'video'} size={18} class="mt-0.5 text-accent" />
+					<Icon name={k === 'mic' ? 'mic' : 'video'} size={18} class="shrink-0 text-accent" />
 					<div>
 						<div class="font-semibold">{k === 'mic' ? 'Microphone' : 'Camera'}</div>
 						<div class="text-muted">
@@ -95,7 +95,7 @@
 					<Avatar id={myId} name={myName} size={88} />
 				{/if}
 				<span class="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/60 px-2 py-0.5 text-sm text-white">
-					{#if call.muted}<Icon name="micoff" size={13} class="text-danger" />{/if}
+					{#if call.muted}<Icon name="micoff" size={13} class="shrink-0 text-danger" />{/if}
 					{myName} (you){call.screen ? ' · sharing screen' : ''}
 				</span>
 			</div>
@@ -107,7 +107,7 @@
 						<Avatar id={p.id} name={p.name} size={88} />
 					{/if}
 					<span class="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/60 px-2 py-0.5 text-sm text-white">
-						{#if p.muted}<Icon name="micoff" size={13} class="text-danger" />{/if}
+						{#if p.muted}<Icon name="micoff" size={13} class="shrink-0 text-danger" />{/if}
 						{p.name}
 						{#if p.state !== 'connected'}<span class="text-xs text-warn">{p.state}</span>{/if}
 						<span class="text-[0.65rem] text-white/60" data-peer-stats={p.id}>{Math.round((p.rxAudio + p.rxVideo) / 1024)} KB in</span>

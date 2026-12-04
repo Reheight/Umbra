@@ -222,7 +222,7 @@
 			<div class="flex items-baseline gap-2">
 				<button class="font-semibold hover:underline" style:color={nameColor} onclick={() => (app.modal = { kind: 'member', member: msg.author })} use:contextmenu={() => memberMenu(msg.author)}>{msg.authorName}</button>
 				<span class="text-[0.7rem] text-faint" title={fmtFull(msg.ts)}>{fmtStamp(msg.ts)}</span>
-				{#if msg.pinned}<span class="text-faint" title="Pinned"><Icon name="pin" size={12} /></span>{/if}
+				{#if msg.pinned}<span class="self-center text-faint" title="Pinned"><Icon name="pin" size={12} /></span>{/if}
 			</div>
 		{/if}
 
@@ -233,7 +233,7 @@
 		{:else if msg.retracted}
 			<p class="text-sm text-faint italic">Message deleted by its author</p>
 		{:else if msg.removedByMods && !canModerate}
-			<p class="flex items-center gap-1.5 text-sm text-faint italic"><Icon name="eyeoff" size={14} /> Removed by community moderation</p>
+			<p class="flex items-start gap-1.5 text-sm text-faint italic"><Icon name="eyeoff" size={14} class="mt-0.5 shrink-0" /> Removed by community moderation</p>
 		{:else if editing}
 			<!-- svelte-ignore a11y_autofocus -->
 			<textarea class="input mt-1 min-h-10 resize-none text-[0.95rem]" bind:value={draft} onkeydown={editKey} autofocus rows={Math.min(8, draft.split('\n').length)}></textarea>
@@ -247,7 +247,7 @@
 				{#if msg.edited}<span class="ml-1 text-[0.65rem] text-faint" title="Edited {fmtFull(msg.edited)}">(edited)</span>{/if}
 			</div>
 			{#if msg.removedByMods}
-				<p class="mt-0.5 flex items-center gap-1 text-[0.7rem] text-warn"><Icon name="eyeoff" size={12} /> Hidden from members by moderation (visible to you as a moderator)</p>
+				<p class="mt-0.5 flex items-start gap-1 text-[0.7rem] text-warn"><Icon name="eyeoff" size={12} class="mt-px shrink-0" /> Hidden from members by moderation (visible to you as a moderator)</p>
 			{/if}
 		{/if}
 

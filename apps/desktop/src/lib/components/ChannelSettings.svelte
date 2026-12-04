@@ -150,7 +150,7 @@
 					class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
 					onclick={() => (tab = id as typeof tab)}
 				>
-					<Icon name={icon} size={17} class="opacity-70" />{l}
+					<Icon name={icon} size={17} class="shrink-0 opacity-70" />{l}
 				</button>
 			{/each}
 			{#if canManage}
@@ -167,7 +167,7 @@
 							}
 						)}
 				>
-					<Icon name="trash" size={17} class="opacity-70" />Delete {cat ? 'category' : 'channel'}
+					<Icon name="trash" size={17} class="shrink-0 opacity-70" />Delete {cat ? 'category' : 'channel'}
 				</button>
 			{/if}
 		</nav>

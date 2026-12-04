@@ -132,14 +132,14 @@
 		<div class="flex min-h-0 flex-1">
 			<ServerRail />
 			{#if app.list.convs.length === 0 && app.list.pending.length === 0}
-				<div class="sheet my-2 mr-2 grid flex-1 place-items-center overflow-y-auto p-6">
-					<div class="w-full max-w-xl text-center">
+				<div class="sheet my-2 mr-2 flex flex-1 overflow-y-auto p-6">
+					<div class="m-auto w-full max-w-xl text-center">
 						<div class="mx-auto mb-4 grid size-16 place-items-center rounded-[20px] bg-bg-3"><Logo size={40} /></div>
 						<h1 class="text-2xl font-semibold tracking-tight">You are not in any community yet</h1>
 						<p class="mx-auto mt-2 max-w-md text-muted">There is no directory. Communities are found only through invite links, and people only through contact cards.</p>
 						<div class="mt-6 grid gap-3 text-left sm:grid-cols-3">
 							{#each [['create', 'plus', 'Create', 'Start a community with your own roles and channels.'], ['join', 'link', 'Join', 'Paste an invite link someone gave you.'], ['dm', 'message', 'Message', 'Start a private conversation from a contact card.']] as [m, icon, t, d] (m)}
-								<button class="rounded-xl border border-line p-4 transition hover:border-accent hover:bg-accent/5" onclick={() => (app.modal = m as 'create' | 'join' | 'dm')}>
+								<button class="flex flex-col items-start rounded-xl border border-line p-4 text-left transition hover:border-accent hover:bg-accent/5" onclick={() => (app.modal = m as 'create' | 'join' | 'dm')}>
 									<Icon name={icon} size={20} class="text-accent" />
 									<div class="mt-2 font-semibold">{t}</div>
 									<div class="mt-0.5 text-xs text-muted">{d}</div>

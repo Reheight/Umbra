@@ -173,10 +173,10 @@
 	}
 </script>
 
-<div class="relative grid h-full place-items-center overflow-y-auto bg-bg-0 p-6">
+<div class="relative flex h-full overflow-y-auto bg-bg-0 p-6">
 	<div class="pointer-events-none absolute inset-0 opacity-60" style="background: radial-gradient(60rem 30rem at 20% 0%, color-mix(in oklab, var(--color-accent) 14%, transparent), transparent 60%), radial-gradient(50rem 30rem at 90% 100%, color-mix(in oklab, var(--color-secure) 8%, transparent), transparent 60%)"></div>
 
-	<div class="pop card relative w-full max-w-[460px] p-7 shadow-2xl shadow-black/25">
+	<div class="pop card relative m-auto w-full max-w-[460px] p-7 shadow-2xl shadow-black/25">
 		<div class="mb-6 flex items-center gap-3">
 			<div class="grid size-11 place-items-center rounded-[14px] bg-bg-3"><Logo size={30} /></div>
 			<div>
@@ -198,7 +198,7 @@
 			</div>
 			{#if app.demo}
 				<p class="mt-5 flex items-start gap-2 rounded-lg bg-bg-3 p-3 text-xs text-muted">
-					<Icon name="info" size={15} class="mt-px shrink-0 text-secure" />
+					<Icon name="info" size={14} class="shrink-0 text-secure" />
 					Browser demo mode: data is simulated in memory. Run the desktop app for real encryption and networking.
 				</p>
 			{/if}
@@ -361,7 +361,7 @@
 		{:else}
 			<form class="flex flex-col gap-4" onsubmit={unlock}>
 				{#if app.lockReason && LOCK_REASON[app.lockReason]}
-					<p class="flex items-center gap-2 rounded-lg bg-bg-3 p-2.5 text-sm text-muted" data-testid="lock-reason"><Icon name="clock" size={15} class="shrink-0 text-secure" /> {LOCK_REASON[app.lockReason]}</p>
+					<p class="flex items-start gap-2 rounded-lg bg-bg-3 p-2.5 text-sm text-muted" data-testid="lock-reason"><Icon name="clock" size={15} class="mt-0.5 shrink-0 text-secure" /> {LOCK_REASON[app.lockReason]}</p>
 				{/if}
 				<div>
 					<label class="label" for="unlock">Passphrase</label>
@@ -369,7 +369,7 @@
 					<input id="unlock" type="password" class="input" bind:value={pass} autofocus autocomplete="current-password" />
 				</div>
 				{#if needsKey}
-					<p class="flex items-center gap-2 text-sm text-muted"><Icon name="key" size={15} class="text-secure" /> This profile also needs its security key. You will be asked to touch it.</p>
+					<p class="flex items-start gap-2 text-sm text-muted"><Icon name="key" size={15} class="mt-0.5 shrink-0 text-secure" /> This profile also needs its security key. You will be asked to touch it.</p>
 				{/if}
 				{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
 				{#if wait > 0}<p class="rounded-lg bg-warn/10 p-2.5 text-sm text-warn">Too many failed attempts. Try again in {wait} s.</p>{/if}

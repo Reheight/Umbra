@@ -72,14 +72,14 @@
 
 	<div class="mt-5 flex flex-col gap-2 text-xs text-muted">
 		<p class="flex items-start gap-2 rounded-lg bg-bg-0 p-3">
-			<Icon name="info" size={15} class="mt-px shrink-0 text-secure" />
+			<Icon name="info" size={14} class="shrink-0 text-secure" />
 			<span>
 				To restore, choose <b class="text-text">Restore from a backup file</b> on the welcome screen of a fresh install. Your recovery phrase alone restores your identity but not your
 				memberships; a backup restores both.
 			</span>
 		</p>
 		<p class="flex items-start gap-2 rounded-lg bg-warn/10 p-3 text-warn">
-			<Icon name="info" size={15} class="mt-px shrink-0" />
+			<Icon name="info" size={14} class="shrink-0" />
 			<span>
 				A backup is a copy of this device, not a second device. After restoring, stop using the old copy: two copies running at once will fall out of step and lose messages. Group keys
 				move on over time, so a backup older than about two weeks may need fresh invites.

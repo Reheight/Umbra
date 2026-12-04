@@ -73,7 +73,7 @@
 	</p>
 	{#if replaced}
 		<p class="mb-3 flex items-start gap-2 rounded-lg bg-bg-0 p-3 text-xs text-muted">
-			<Icon name="info" size={15} class="mt-px shrink-0 text-secure" />
+			<Icon name="info" size={14} class="shrink-0 text-secure" />
 			Your proxy is used in place of hops, and this device does not relay for others while a proxy is set: listing it would tell relays where it is.
 		</p>
 	{/if}

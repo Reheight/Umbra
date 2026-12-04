@@ -330,15 +330,6 @@
 .md del {
 	color: var(--color-muted);
 }
-.md .spoiler {
-	background: var(--color-bg-4);
-	color: transparent;
-	border-radius: 0.2rem;
-	cursor: pointer;
-}
-.md .spoiler:hover {
-	color: inherit;
-}
 
 @keyframes shimmer {
 	0%,

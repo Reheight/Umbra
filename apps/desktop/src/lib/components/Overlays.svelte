@@ -52,7 +52,7 @@
 			<a class="icon-btn text-white/80 hover:text-white" href={lb.src} download={lb.name} title="Save image"><Icon name="download" size={18} /></a>
 			<button class="icon-btn text-white/80 hover:text-white" onclick={() => (app.lightbox = null)} title="Close (Esc)"><Icon name="x" size={20} /></button>
 		</div>
-		<button class="grid min-h-0 flex-1 place-items-center p-6" onclick={() => (app.lightbox = null)} aria-label="Close">
+		<button class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] place-items-center p-6" onclick={() => (app.lightbox = null)} aria-label="Close">
 			<img src={lb.src} alt={lb.name} class="max-h-full max-w-full rounded object-contain shadow-2xl" />
 		</button>
 	</div>

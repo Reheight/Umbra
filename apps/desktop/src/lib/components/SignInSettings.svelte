@@ -90,7 +90,7 @@
 		<div class="mb-5 flex flex-col gap-2">
 			{#if !has('hello')}
 				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy || !info.helloAvailable} onclick={() => enroll('hello')}>
-					<Icon name="fingerprint" size={18} class="mt-0.5 text-accent" />
+					<Icon name="fingerprint" size={18} class="shrink-0 text-accent" />
 					<span>
 						<span class="font-semibold">Unlock with Windows Hello</span>
 						<span class="block text-muted">
@@ -101,7 +101,7 @@
 			{/if}
 			{#if !has('device')}
 				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy} onclick={() => enroll('device')}>
-					<Icon name="monitor" size={18} class="mt-0.5 text-accent" />
+					<Icon name="monitor" size={18} class="shrink-0 text-accent" />
 					<span>
 						<span class="font-semibold">Stay signed in on this device</span>
 						<span class="block text-muted">Opens with no prompt. The key sits in your operating system's credential store, so <span class="text-warn">anyone using your computer account can open Umbra</span>.</span>
@@ -110,7 +110,7 @@
 			{/if}
 			<div class="rounded-lg border border-line p-3 text-sm">
 				<div class="flex items-start gap-3">
-					<Icon name="key" size={18} class="mt-0.5 text-accent" />
+					<Icon name="key" size={18} class="shrink-0 text-accent" />
 					<span>
 						<span class="font-semibold">Add a security key</span>
 						<span class="block text-muted">

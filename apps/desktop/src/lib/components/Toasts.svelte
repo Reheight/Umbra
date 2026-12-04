@@ -10,7 +10,7 @@
 		<div class="pop pointer-events-auto flex items-start gap-2 rounded-lg border bg-bg-3 px-3 py-2.5 text-sm shadow-xl shadow-black/40 {tone[t.level]}" role="status">
 			<span class="mt-0.5"><Icon name={t.level === 'info' ? 'info' : 'alert'} size={16} /></span>
 			<span class="flex-1 break-words text-text">{t.text}</span>
-			<button class="text-faint hover:text-text" onclick={() => (app.toasts = app.toasts.filter((x) => x.id !== t.id))} aria-label="Dismiss">
+			<button class="mt-0.5 text-faint hover:text-text" onclick={() => (app.toasts = app.toasts.filter((x) => x.id !== t.id))} aria-label="Dismiss">
 				<Icon name="x" size={14} />
 			</button>
 		</div>

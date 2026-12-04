@@ -284,7 +284,7 @@
 						>
 							<span class="relative shrink-0">
 								<Icon name={icon(ch)} size={17} class="opacity-70" />
-								{#if ch.private}<Icon name="lock" size={9} class="absolute -right-1 -bottom-0.5 rounded-sm bg-bg-2 text-muted" />{/if}
+								{#if ch.private}<Icon name="lock" size={9} class="absolute -right-1 -bottom-0.5 rounded-sm text-muted {active ? 'bg-bg-3' : 'bg-bg-0 group-hover:bg-[color-mix(in_oklab,var(--color-bg-3)_70%,var(--color-bg-0))]'}" />{/if}
 							</span>
 							<span class="flex-1 truncate">{ch.name}</span>
 							{#if muted}<Icon name="belloff" size={12} class="shrink-0 text-faint" />{/if}
@@ -321,7 +321,7 @@
 									>
 										<Avatar id={p.id} name={p.name} size={22} ring={peer?.speaking || (p.id === c.myId && call.speaking)} />
 										<span class="truncate">{p.name}</span>
-										{#if peer?.muted || (p.id === c.myId && call.muted)}<Icon name="micoff" size={13} class="text-danger" />{/if}
+										{#if peer?.muted || (p.id === c.myId && call.muted)}<Icon name="micoff" size={13} class="shrink-0 text-danger" />{/if}
 									</div>
 								{/each}
 							</div>
@@ -340,7 +340,7 @@
 						<Icon name="shieldcheck" size={15} />
 						{call.connecting ? 'Connecting…' : call.peers.length === 0 ? 'Waiting for others' : 'Voice connected'}
 					</div>
-					<button class="truncate text-xs text-muted hover:underline" onclick={() => (call.expanded = true)}>{call.channelName} · SFrame epoch {call.epoch}</button>
+					<button class="block w-full truncate text-left text-xs text-muted hover:underline" onclick={() => (call.expanded = true)}>{call.channelName} · SFrame epoch {call.epoch}</button>
 				</div>
 				<button class="icon-btn {call.video ? 'text-accent' : ''}" title={call.video ? 'Turn off camera' : 'Turn on camera'} onclick={() => call.toggleVideo()}><Icon name={call.video ? 'video' : 'videooff'} size={17} /></button>
 				<button class="icon-btn {call.screen ? 'text-secure' : ''}" title={call.screen ? 'Stop sharing' : 'Share your screen'} onclick={() => call.toggleScreen()}><Icon name="monitor" size={17} /></button>
