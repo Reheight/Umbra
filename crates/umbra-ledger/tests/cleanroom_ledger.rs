@@ -688,14 +688,14 @@ fn simulate(v4: bool, steps: &[Step]) -> Sim {
                 }
             }
         }
-        if let Some(from) = s.sync {
-            if from != s.replica {
-                let ops = known[from].clone();
-                for op in &ops {
-                    let _ = reps[s.replica].insert(op.clone());
-                }
-                known[s.replica].extend(ops);
+        if let Some(from) = s.sync
+            && from != s.replica
+        {
+            let ops = known[from].clone();
+            for op in &ops {
+                let _ = reps[s.replica].insert(op.clone());
             }
+            known[s.replica].extend(ops);
         }
     }
     // Finally every replica receives everything.
