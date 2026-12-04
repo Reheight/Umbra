@@ -1428,14 +1428,20 @@ impl Core {
         // After the upgrade, someone who sits in the encrypted group without
         // ever being admitted in the ledger is taken out again. The grace
         // period covers the moment between a commit and its Join op.
-        if state.proto >= PROTO_V4 {
+        // A DM is for its two people, whatever its protocol version.
+        if state.proto >= PROTO_V4 || state.is_dm {
             conv.strangers.retain(|m, _| in_group.contains(m) && !state.members.contains_key(m));
             for m in in_group.iter().filter(|m| **m != me && !state.members.contains_key(*m)) {
                 conv.strangers.entry(*m).or_insert(now);
             }
         }
+        // Once both people are in a DM, nobody else is waiting for a Join
+        // op: anyone else in its group goes at once.
+        let dm_full = state.is_dm && state.members.len() >= 2;
         let strangers = &conv.strangers;
-        let overdue = |m: &MemberId| strangers.get(m).is_some_and(|t| now.saturating_sub(*t) > debug::stranger_grace());
+        let overdue = |m: &MemberId| {
+            strangers.get(m).is_some_and(|t| dm_full || now.saturating_sub(*t) > debug::stranger_grace())
+        };
         let targets: Vec<MemberId> =
             in_group.into_iter().filter(|m| *m != me && (state.should_be_removed(m) || overdue(m))).collect();
         if targets.is_empty() {

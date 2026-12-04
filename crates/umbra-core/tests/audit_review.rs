@@ -258,3 +258,34 @@ async fn b01_former_owner_cannot_roll_back_with_forged_snapshot() {
     }
 }
 
+// ================================================================= C-DM-03 (encrypted group)
+
+/// One party of a DM forces a third person's device into the DM's encrypted
+/// group with no ledger decision. The other party takes it out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c_dm_03_forced_third_leaf_removed_from_dm_group() {
+    let r = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &r.url).await;
+    let bob = client(&dir, "bob", &r.url).await;
+    let carol = client(&dir, "carol", &r.url).await;
+    let dm = alice.start_dm(&bob.profile().await.card, "hi").await.unwrap();
+    eventually("request arrives", || async { !bob.conversations().await.2.is_empty() }).await;
+    let req = bob.conversations().await.2.remove(0);
+    bob.accept_dm(&req.id).await.unwrap();
+    for c in [&alice, &bob] {
+        eventually("both in the DM", || async {
+            c.conversations().await.0.iter().any(|s| s.id == dm && s.status == "active" && s.peer.is_some())
+        })
+        .await;
+    }
+    eventually("two in the group", || async { bob.debug_group(&dm).await.is_ok_and(|g| g.members == 2) }).await;
+    let epoch = bob.debug_group(&dm).await.unwrap().epoch;
+    let kp = carol.debug_key_package(&dm).await.unwrap();
+    alice.debug_force_add(&dm, kp).await.unwrap();
+    let changed = within(Duration::from_secs(30), || async { bob.debug_group(&dm).await.is_ok_and(|g| g.epoch > epoch) }).await;
+    assert!(changed, "INCONCLUSIVE: the forced add never reached bob's copy of the group");
+    let removed = within(Duration::from_secs(60), || async { bob.debug_group(&dm).await.is_ok_and(|g| g.members == 2) }).await;
+    assert!(removed, "a third member's leaf forced into a DM's encrypted group is still there after 60 s");
+    assert!(active(&bob, &dm).await, "bob lost the DM");
+}
