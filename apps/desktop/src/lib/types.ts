@@ -449,6 +449,8 @@ export interface Message {
 	retracted: boolean;
 	mine: boolean;
 	/** Someone else's message that mentions or replies to the local user. */
+	/** The author is blocked on this device: collapse it, never notify. */
+	blocked: boolean;
 	mentionsMe: boolean;
 	pinned: boolean;
 }

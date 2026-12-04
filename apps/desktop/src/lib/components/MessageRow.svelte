@@ -21,7 +21,7 @@
 	let showBlocked = $state(false);
 
 	const editing = $derived(app.editing === msg.id);
-	const blockedAuthor = $derived(!msg.mine && app.isBlocked(msg.author));
+	const blockedAuthor = $derived(!msg.mine && (msg.blocked || app.isBlocked(msg.author)));
 	// Editing can start elsewhere (the ↑ key, the menu): load the text then.
 	let seededFor = '';
 	// Custom emojis are edited as `:name:`, and turned back on save.

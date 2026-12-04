@@ -1857,8 +1857,8 @@ impl Core {
                 if sender == me || !(sig.to.is_none() || sig.to == Some(me)) || !state.can_connect(&sender, &sig.channel, now_ms()) {
                     return Handled::Done;
                 }
-                // Someone you blocked can't ring you.
-                if state.is_dm && self.blocked(&sender) {
+                // Someone you blocked can't ring you, in a DM or a community.
+                if self.blocked(&sender) {
                     return Handled::Done;
                 }
                 let from_name = state.members[&sender].shown_name().to_owned();
@@ -2372,12 +2372,21 @@ impl Core {
             reactions: m
                 .reactions
                 .iter()
-                .map(|(e, who)| ReactionDto { emoji: e.clone(), count: who.len(), mine: who.contains(&me) })
+                // Reactions of people you blocked don't count on your side.
+                .map(|(e, who)| ReactionDto {
+                    emoji: e.clone(),
+                    count: who.iter().filter(|w| !self.blocked(w)).count(),
+                    mine: who.contains(&me),
+                })
+                .filter(|r| r.count > 0)
                 .collect(),
             removed_by_mods: removed,
             retracted: m.retracted,
             mine,
-            mentions_me: mentions_me && !mine,
+            // A blocked member's message is kept, so unblocking shows it
+            // again, but it is flagged and never mentions you.
+            blocked: !mine && self.blocked(&m.author),
+            mentions_me: mentions_me && !mine && !self.blocked(&m.author),
             pinned: state.is_some_and(|s| s.channels.get(&m.channel).is_some_and(|c| c.pins.contains(&m.id))),
         }
     }

@@ -664,6 +664,9 @@ pub struct MessageDto {
     pub removed_by_mods: bool,
     pub retracted: bool,
     pub mine: bool,
+    /// The author is blocked on this device. The message is kept (unblocking
+    /// shows it again) but the UI collapses it and nothing notifies.
+    pub blocked: bool,
     /// Someone else's message that @-mentions the local user or replies to them.
     pub mentions_me: bool,
     pub pinned: bool,

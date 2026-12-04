@@ -623,7 +623,7 @@ export class App {
 				case 'messageUpserted': {
 					const added = this.upsert(e.conv, e.message);
 					// Someone you blocked never lights up a badge or a notification.
-					if (added && !e.message.mine && !this.isBlocked(e.message.author)) {
+					if (added && !e.message.mine && !e.message.blocked && !this.isBlocked(e.message.author)) {
 						const k = key(e.conv, e.message.channel);
 						const visible = e.conv === this.activeConv && e.message.channel === this.activeChannel && this.view === 'chat' && document.hasFocus();
 						if (!visible) {

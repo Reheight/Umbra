@@ -426,6 +426,7 @@ export function mockBackend(): Backend {
 				removedByMods: i === 40,
 				retracted: false,
 				mine: a.id === me,
+				blocked: false,
 				mentionsMe: a.id !== me && /@you\b/.test(body),
 				pinned: i === 12
 			});
@@ -540,6 +541,7 @@ export function mockBackend(): Backend {
 			removedByMods: false,
 			retracted: false,
 			mine: a.id === me,
+			blocked: false,
 			mentionsMe: a.id !== me && /@you\b/.test(text),
 			pinned: false
 		};

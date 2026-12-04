@@ -988,7 +988,11 @@ async fn c_dm_04_blocked_member_produces_no_events() {
     let mut leaks = Vec::new();
     for e in &evs {
         match e {
-            CoreEvent::MessageUpserted { message, .. } if message.author == mid => leaks.push(format!("message {:?}", message.text)),
+            // Owner decision (audit): a blocked member's message is kept and
+            // flagged, not dropped, so unblocking shows it again.
+            CoreEvent::MessageUpserted { message, .. } if message.author == mid && (!message.blocked || message.mentions_me) => {
+                leaks.push(format!("unflagged message {:?}", message.text))
+            }
             CoreEvent::MessageUpserted { message, .. } if message.id == target && !message.reactions.is_empty() => {
                 leaks.push("reaction on alice's message".into())
             }
@@ -998,8 +1002,9 @@ async fn c_dm_04_blocked_member_produces_no_events() {
             _ => {}
         }
     }
-    if has(&bob, &conv, &general, "blocked-text").await {
-        leaks.push("message listed in messages()".into());
+    let listed = bob.messages(&conv, &general, None, 100).await.unwrap();
+    if listed.iter().any(|m| m.text == "blocked-text" && !m.blocked) {
+        leaks.push("message listed in messages() without the blocked flag".into());
     }
     if !requests_from(&bob, "mallory").await.is_empty() {
         leaks.push("request listed in conversations()".into());
