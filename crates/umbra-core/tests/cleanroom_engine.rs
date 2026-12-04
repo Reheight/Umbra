@@ -1102,10 +1102,10 @@ async fn c_dm_06_close_dm_sends_nothing_and_reopens_with_history() {
         alice.conversations().await.0.iter().any(|s| s.id == dm) || !requests_from(&alice, "bob").await.is_empty()
     })
     .await;
-    if !alice.conversations().await.0.iter().any(|s| s.id == dm && s.status == "active") {
-        if let Some(req) = requests_from(&alice, "bob").await.into_iter().next() {
-            alice.accept_dm(&req.id).await.unwrap();
-        }
+    if !alice.conversations().await.0.iter().any(|s| s.id == dm && s.status == "active")
+        && let Some(req) = requests_from(&alice, "bob").await.into_iter().next()
+    {
+        alice.accept_dm(&req.id).await.unwrap();
     }
     eventually("the new message is there", || async {
         let Ok(c) = alice.community(&dm).await else { return false };
@@ -1422,9 +1422,8 @@ async fn c_ledger_15c_at_most_100_emojis_on_ledger_ops() {
     // then the 101st.
     let mut parent = f.parent;
     let mut parent_ts = f.parent_ts;
-    let mut lamport = f.lamport;
     let mut batch = Vec::new();
-    for i in 0..101u32 {
+    for (i, lamport) in (0..101u32).zip(f.lamport..) {
         let img = png((i % 251) as u8, 40 + i as usize);
         assert!(umbra_ledger::valid_emoji_image(&img, false).is_ok(), "INCONCLUSIVE: test image is not a valid emoji");
         let ts = now().max(parent_ts);
@@ -1439,7 +1438,6 @@ async fn c_ledger_15c_at_most_100_emojis_on_ledger_ops() {
         .sign(&f.persona.sig);
         parent = op.hash();
         parent_ts = ts;
-        lamport += 1;
         batch.push(op);
         if batch.len() == 10 {
             send_ops(&mallory, &conv, std::mem::take(&mut batch)).await;

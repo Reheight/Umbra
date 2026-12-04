@@ -201,12 +201,12 @@ fn problems(html: &str) -> Vec<String> {
             if n == "style" || n == "srcdoc" || n == "formaction" || n == "xlink:href" || n == "action" || n == "http-equiv" {
                 out.push(format!("dangerous attribute {n} in {}", t.raw));
             }
-            if ["href", "src", "action", "background", "poster", "data", "cite", "srcset", "lowsrc", "dynsrc"].contains(&n.as_str()) {
-                if let Some(s) = effective_scheme(v) {
-                    let ok = matches!(s.as_str(), "http" | "https" | "mailto") || (n == "src" && s == "data" && decode_entities(v).trim().to_ascii_lowercase().starts_with("data:image/") && !decode_entities(v).to_ascii_lowercase().contains("svg"));
-                    if !ok {
-                        out.push(format!("{n} with scheme {s:?}: {}", t.raw));
-                    }
+            if ["href", "src", "action", "background", "poster", "data", "cite", "srcset", "lowsrc", "dynsrc"].contains(&n.as_str())
+                && let Some(s) = effective_scheme(v)
+            {
+                let ok = matches!(s.as_str(), "http" | "https" | "mailto") || (n == "src" && s == "data" && decode_entities(v).trim().to_ascii_lowercase().starts_with("data:image/") && !decode_entities(v).to_ascii_lowercase().contains("svg"));
+                if !ok {
+                    out.push(format!("{n} with scheme {s:?}: {}", t.raw));
                 }
             }
         }
@@ -389,11 +389,11 @@ async fn c_ui_03_mention_names_escaped() {
             }
         }
         // Nickname as the mention name too.
-        if f.core.set_nickname(&f.conv, name).await.is_ok() {
-            if let Some(html) = render(&f, &format!("@{name}")).await {
-                for p in problems(&html) {
-                    bad.push(format!("nickname {name:?} → {html:?}: {p}"));
-                }
+        if f.core.set_nickname(&f.conv, name).await.is_ok()
+            && let Some(html) = render(&f, &format!("@{name}")).await
+        {
+            for p in problems(&html) {
+                bad.push(format!("nickname {name:?} → {html:?}: {p}"));
             }
         }
         f.core.shutdown();
