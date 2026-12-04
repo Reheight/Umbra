@@ -14,12 +14,14 @@
 	const m = $derived(c?.members.find((x) => x.id === member));
 	const perms = $derived(c?.myPerms ?? 0);
 	const self = $derived(member === c?.myId);
-	const iOwn = $derived(!!c && c.owner === c.myId);
+	/** A DM is two equals: no moderation, roles, nicknaming the other side or ownership to hand over. */
+	const dm = $derived(!!c?.isDm);
+	const iOwn = $derived(!!c && !dm && c.owner === c.myId);
 	/** Their rank: the owner outranks everyone, otherwise their highest role. */
 	const theirRank = $derived(m ? (m.owner ? OWNER_RANK : Math.max(0, ...m.roles.map((id) => c?.roles.find((r) => r.id === id)?.position ?? 0))) : 0);
 	/** Discord's rule: you can only act on members below you. */
-	const above = $derived(!!c && !self && !m?.owner && (iOwn || c.myRank > theirRank));
-	const assignable = $derived(c?.roles.filter((r) => r.id !== EVERYONE) ?? []);
+	const above = $derived(!!c && !dm && !self && !m?.owner && (iOwn || c.myRank > theirRank));
+	const assignable = $derived(dm ? [] : (c?.roles.filter((r) => r.id !== EVERYONE) ?? []));
 	let reason = $state('');
 	let seconds = $state(600);
 	let nick = $state('');
@@ -56,7 +58,7 @@
 			});
 	}
 
-	const canNick = $derived(self ? hasPerm(perms, P.CHANGE_NICKNAME) || hasPerm(perms, P.MANAGE_NICKNAMES) : above && hasPerm(perms, P.MANAGE_NICKNAMES));
+	const canNick = $derived(dm ? false : self ?hasPerm(perms, P.CHANGE_NICKNAME) || hasPerm(perms, P.MANAGE_NICKNAMES) : above && hasPerm(perms, P.MANAGE_NICKNAMES));
 	let seeded = false;
 	$effect.pre(() => {
 		if (m && !seeded) {
