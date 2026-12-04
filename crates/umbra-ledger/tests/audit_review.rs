@@ -321,3 +321,19 @@ fn b10_editing_everyone_cannot_grant_bits_added_after_the_check() {
     // Within what they hold, still fine.
     assert_eq!(c.act(Some(0), Action::EditRole { id: EVERYONE_ROLE, name: String::new(), color: 0, perms: base - Perms::INVITE }), None);
 }
+
+// ================================================================ B-11
+
+#[test]
+fn b11_a_timed_out_member_cannot_admit_anyone() {
+    let mut c = C::new(2);
+    let m = C::id(Some(0));
+    assert_eq!(c.act(None, Action::Timeout { member: m, until_ts: c.t + DAY, reason: String::new() }), None);
+    let newcomer = C::key(Some(4)).verifying_key().clone();
+    // INVITE comes with @everyone, and the invite is valid.
+    let r = c.op(Some(0), OpKind::Join { member: newcomer.clone(), display_name: "n".into(), invite: INV });
+    assert_eq!(r, Some(Reject::TimedOut));
+    assert!(!c.st().members.contains_key(&newcomer.id()));
+    // Someone not timed out still can.
+    assert_eq!(c.op(Some(1), OpKind::Join { member: newcomer, display_name: "n".into(), invite: INV }), None);
+}

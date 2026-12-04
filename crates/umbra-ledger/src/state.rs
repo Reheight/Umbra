@@ -714,6 +714,10 @@ impl State {
                 if !self.perms(&author).contains(Perms::INVITE) {
                     return Err(Reject::MissingPerm(Perms::INVITE));
                 }
+                // As for creating an invite: a timed-out member admits nobody.
+                if self.is_timed_out(&author, ts) {
+                    return Err(Reject::TimedOut);
+                }
                 let mid = member.id();
                 if self.banned.contains_key(&mid) {
                     return Err(Reject::Banned);
