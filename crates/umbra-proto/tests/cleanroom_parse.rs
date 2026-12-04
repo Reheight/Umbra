@@ -301,7 +301,7 @@ proptest! {
     #[test]
     fn c_parse_04_pad_roundtrip(data in proptest::collection::vec(any::<u8>(), 0..20_000)) {
         let p = pad(&data);
-        prop_assert!(BUCKETS.contains(&p.len()) || p.len() % BUCKETS[BUCKETS.len() - 1] == 0, "pad({}) = {} not a bucket", data.len(), p.len());
+        prop_assert!(BUCKETS.contains(&p.len()) || p.len().is_multiple_of(BUCKETS[BUCKETS.len() - 1]), "pad({}) = {} not a bucket", data.len(), p.len());
         prop_assert_eq!(unpad(&p).unwrap(), &data[..]);
     }
 }
@@ -458,7 +458,7 @@ fn c_parse_04_pad_sizes_only_from_buckets() {
         let data = vec![0xa5u8; n];
         let p = pad(&data);
         assert!(p.len() >= n + 4, "pad({n}) = {} too short for the length header", p.len());
-        let in_bucket = BUCKETS.contains(&p.len()) || (p.len() > top && p.len() % top == 0);
+        let in_bucket = BUCKETS.contains(&p.len()) || (p.len() > top && p.len().is_multiple_of(top));
         assert!(in_bucket, "pad({n}) produced {} bytes, not a documented bucket", p.len());
         // Smallest bucket that fits.
         let expect = BUCKETS.iter().copied().find(|&b| b >= n + 4).unwrap_or_else(|| (n + 4).div_ceil(top) * top);
