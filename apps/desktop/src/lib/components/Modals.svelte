@@ -34,6 +34,7 @@
 				cName = '';
 				await app.refreshList();
 				await app.openConv(id);
+				app.showMain();
 			}
 		});
 	}

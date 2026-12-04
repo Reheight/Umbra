@@ -44,6 +44,7 @@
 				run: async () => {
 					if (!current) await app.openConv(c.id);
 					await app.openChannel(ch.id);
+					app.showMain();
 				}
 			}));
 	}
@@ -57,7 +58,7 @@
 		}
 		for (const c of others) out.push(...channelItems(c, false));
 		for (const c of app.communities) out.push({ key: `c:${c.id}`, icon: 'users', label: c.name, hint: 'Community', run: () => app.openConv(c.id) });
-		for (const d of app.dms) out.push({ key: `d:${d.id}`, icon: 'message', label: d.name, hint: 'Direct message', run: () => app.openConv(d.id) });
+		for (const d of app.dms) out.push({ key: `d:${d.id}`, icon: 'message', label: d.name, hint: 'Direct message', run: () => (app.openConv(d.id), app.showMain()) });
 		out.push(
 			{ key: 'a:settings', icon: 'settings', label: 'Open settings', hint: 'Ctrl ,', run: () => (app.modal = 'settings') },
 			{ key: 'a:theme', icon: 'monitor', label: `Switch to ${look.resolved === 'dark' ? 'light' : 'dark'} theme`, hint: 'Action', run: () => look.setTheme(look.resolved === 'dark' ? 'light' : 'dark') },
@@ -115,7 +116,7 @@
 	}
 </script>
 
-<div class="fixed inset-0 z-[55] flex items-start justify-center bg-black/50 p-4 pt-[14vh] backdrop-blur-[2px]" role="presentation" onmousedown={(e) => e.target === e.currentTarget && close()}>
+<div class="fixed inset-0 z-[55] flex items-start justify-center bg-black/50 p-4 pt-[14vh] backdrop-blur-[2px] max-md:px-2 max-md:pt-[max(1rem,env(safe-area-inset-top))]" role="presentation" onmousedown={(e) => e.target === e.currentTarget && close()}>
 	<div class="pop card flex max-h-[60vh] w-full max-w-xl flex-col overflow-hidden shadow-2xl shadow-black/30" role="dialog" aria-modal="true" aria-label="Quick switcher" data-testid="quick-switcher">
 		<div class="flex items-center gap-2.5 border-b border-line px-4">
 			<Icon name="search" size={18} class="shrink-0 text-faint" />

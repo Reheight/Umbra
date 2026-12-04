@@ -64,16 +64,82 @@ export function clean(entries: MenuEntry[]): (MenuItem | '-')[] {
 
 export const menu = new Menu();
 
-/** `use:contextmenu={() => items}` on any element. */
+/** How long a finger rests before the menu opens, and how far it may drift. */
+const HOLD_MS = 500;
+const HOLD_SLOP = 10;
+/** When a long-press last opened a menu: the browser's own contextmenu event and the click that follow it are swallowed. */
+let pressedAt = 0;
+const justPressed = () => performance.now() - pressedAt < 900;
+
+if (typeof window !== 'undefined') {
+	// The finger lifting after a long-press would click whatever is under it,
+	// possibly an item of the menu that just opened.
+	window.addEventListener(
+		'click',
+		(e) => {
+			if (justPressed()) {
+				e.preventDefault();
+				e.stopPropagation();
+				pressedAt = 0;
+			}
+		},
+		true
+	);
+}
+
+/**
+ * `use:contextmenu={() => items}` on any element: right-click, the
+ * context-menu key, Shift+F10, or a long-press on touch screens.
+ */
 export function contextmenu(node: HTMLElement, build: () => MenuEntry[]) {
 	let get = build;
 	const onContext = (e: MouseEvent) => {
+		// Android also fires contextmenu on a long-press we already handled.
+		if (justPressed()) {
+			e.preventDefault();
+			e.stopPropagation();
+			return;
+		}
 		const items = get();
 		if (!clean(items).length) return;
 		e.preventDefault();
 		e.stopPropagation();
 		menu.show(e.clientX, e.clientY, items);
 	};
+	// Long-press. Only the innermost element with a menu takes the press
+	// (a member name inside a message row), as with right-click.
+	let hold: ReturnType<typeof setTimeout> | undefined;
+	let start = { x: 0, y: 0 };
+	const cancel = () => {
+		clearTimeout(hold);
+		hold = undefined;
+	};
+	const onDown = (e: PointerEvent) => {
+		if (e.pointerType === 'mouse' || !e.isPrimary) return;
+		const claimed = e as PointerEvent & { umbraHold?: boolean };
+		if (claimed.umbraHold) return;
+		claimed.umbraHold = true;
+		start = { x: e.clientX, y: e.clientY };
+		cancel();
+		hold = setTimeout(() => {
+			hold = undefined;
+			const items = get();
+			if (!clean(items).length) return;
+			pressedAt = performance.now();
+			navigator.vibrate?.(10);
+			menu.show(start.x, start.y, items);
+		}, HOLD_MS);
+	};
+	const onMove = (e: PointerEvent) => {
+		if (hold && Math.hypot(e.clientX - start.x, e.clientY - start.y) > HOLD_SLOP) cancel();
+	};
+	// No iOS link/image callout over the menu.
+	node.style.setProperty('-webkit-touch-callout', 'none');
+	node.addEventListener('pointerdown', onDown);
+	node.addEventListener('pointermove', onMove);
+	node.addEventListener('pointerup', cancel);
+	node.addEventListener('pointercancel', cancel);
+	node.addEventListener('pointerleave', cancel);
 	// Shift+F10 and the context-menu key, for keyboard users.
 	const onKey = (e: KeyboardEvent) => {
 		if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
@@ -91,8 +157,14 @@ export function contextmenu(node: HTMLElement, build: () => MenuEntry[]) {
 			get = b;
 		},
 		destroy() {
+			cancel();
 			node.removeEventListener('contextmenu', onContext);
 			node.removeEventListener('keydown', onKey);
+			node.removeEventListener('pointerdown', onDown);
+			node.removeEventListener('pointermove', onMove);
+			node.removeEventListener('pointerup', cancel);
+			node.removeEventListener('pointercancel', cancel);
+			node.removeEventListener('pointerleave', cancel);
 		}
 	};
 }

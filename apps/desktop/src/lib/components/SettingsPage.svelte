@@ -23,6 +23,8 @@
 
 	type Tab = 'identity' | 'look' | 'notify' | 'voice' | 'network' | 'security' | 'devices' | 'backup' | 'storage' | 'updates' | 'about' | 'keys' | 'advanced' | 'relay';
 	let tab = $state<Tab>('identity');
+	/** Phones show the section list or one section, with a back button. */
+	let showNav = $state(true);
 	// label, icon, one-line description shown in the page header
 	const TABS: Record<Tab, [string, string, string]> = {
 		identity: ['Identity', 'fingerprint', 'Your name, fingerprint and contact card'],
@@ -101,8 +103,8 @@
 
 <svelte:window onkeydown={(e) => e.key === 'Escape' && !app.switcher && onclose()} />
 
-<div class="pop fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="Settings" data-testid="settings-page">
-	<nav class="flex w-64 shrink-0 flex-col gap-0.5 overflow-y-auto px-3 py-3" aria-label="Settings sections">
+<div class="pop safe-pad fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="Settings" data-testid="settings-page">
+	<nav class="flex w-64 shrink-0 flex-col gap-0.5 overflow-y-auto px-3 py-3 {showNav ? 'max-md:w-auto max-md:flex-1' : 'max-md:hidden'}" aria-label="Settings sections">
 		<div class="mb-1 flex h-11 items-center gap-1.5">
 			<button class="icon-btn" onclick={onclose} aria-label="Back to conversations" title="Back (Esc)"><Icon name="chevron" size={18} class="rotate-90" /></button>
 			<h1 class="text-[1.02rem] font-semibold tracking-tight">Settings</h1>
@@ -111,7 +113,7 @@
 			<div class="eyebrow px-2.5 pt-3 pb-1">{group}</div>
 			{#each ids as id (id)}
 				{@const [label, icon] = TABS[id]}
-				<button class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" aria-current={tab === id ? 'page' : undefined} onclick={() => (tab = id)}>
+				<button class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" aria-current={tab === id ? 'page' : undefined} onclick={() => ((tab = id), (showNav = false))}>
 					<Icon name={icon} size={17} class="shrink-0 opacity-70" />{label}
 				</button>
 			{/each}
@@ -122,15 +124,16 @@
 		</button>
 	</nav>
 
-	<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col">
-		<header class="bar">
-			<h2 class="font-semibold tracking-tight">{TABS[tab][0]}</h2>
-			<div class="mx-2 h-5 w-px bg-line"></div>
-			<p class="min-w-0 flex-1 truncate text-sm text-muted">{TABS[tab][2]}</p>
+	<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col max-md:m-0 max-md:rounded-none {showNav ? 'max-md:hidden' : ''}">
+		<header class="bar max-md:px-3">
+			<button class="icon-btn -ml-2 shrink-0 md:hidden" onclick={() => (showNav = true)} aria-label="Back to sections" title="Back"><Icon name="chevron" size={18} class="rotate-90" /></button>
+			<h2 class="min-w-0 max-md:flex-1 max-md:truncate font-semibold tracking-tight">{TABS[tab][0]}</h2>
+			<div class="mx-2 h-5 w-px bg-line max-md:hidden"></div>
+			<p class="min-w-0 flex-1 truncate text-sm text-muted max-md:hidden">{TABS[tab][2]}</p>
 			<button class="icon-btn" onclick={onclose} aria-label="Close settings" title="Close (Esc)"><Icon name="x" /></button>
 		</header>
 		<div class="min-h-0 flex-1 overflow-y-auto">
-			<div class="mx-auto w-full max-w-2xl px-6 py-6">
+			<div class="mx-auto w-full max-w-2xl px-6 py-6 max-md:px-4">
 				{#if tab === 'look'}
 					<AppearanceSettings />
 				{:else if tab === 'identity' && p}

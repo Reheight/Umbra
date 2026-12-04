@@ -8,7 +8,9 @@
 	import { emojiImage, emojiName, squareWebp, toBase64 } from '#lib/images.ts';
 	import { emojis } from '#lib/cemoji.svelte.ts';
 
-	let { tab: start = 'overview', role: startRole, onclose }: { tab?: ServerTab; role?: string; onclose: () => void } = $props();
+	let { tab: asked, role: startRole, onclose }: { tab?: ServerTab; role?: string; onclose: () => void } = $props();
+	// svelte-ignore state_referenced_locally
+	const start: ServerTab = asked ?? 'overview';
 
 	const c = $derived(app.community);
 	const perms = $derived(c?.myPerms ?? 0);
@@ -37,6 +39,10 @@
 	];
 	// svelte-ignore state_referenced_locally
 	let tab = $state<ServerTab>(start);
+	/** Phones show the section list or one section, with a back button. */
+	// Opened on a particular section (a link from elsewhere): show it.
+	// svelte-ignore state_referenced_locally
+	let showNav = $state(!asked);
 	const now = $derived(Date.now());
 
 	// ---- overview
@@ -278,8 +284,8 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && !app.switcher && onclose()} />
 
 {#if c}
-	<div class="pop fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="Community settings" data-testid="server-settings">
-		<nav class="flex w-64 shrink-0 flex-col gap-0.5 overflow-y-auto px-3 py-3" aria-label="Community settings sections">
+	<div class="pop safe-pad fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="Community settings" data-testid="server-settings">
+		<nav class="flex w-64 shrink-0 flex-col gap-0.5 overflow-y-auto px-3 py-3 {showNav ? 'max-md:w-auto max-md:flex-1' : 'max-md:hidden'}" aria-label="Community settings sections">
 			<div class="mb-1 flex h-11 items-center gap-1.5">
 				<button class="icon-btn" onclick={onclose} aria-label="Back to conversations" title="Back (Esc)"><Icon name="chevron" size={18} class="rotate-90" /></button>
 				<h1 class="truncate text-[1.02rem] font-semibold tracking-tight">{c.name}</h1>
@@ -293,7 +299,7 @@
 					<button
 						class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : id === 'danger' && !owner ? 'text-danger hover:bg-danger/10' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
 						aria-current={tab === id ? 'page' : undefined}
-						onclick={() => (tab = id)}
+						onclick={() => ((tab = id), (showNav = false))}
 					>
 						<Icon name={icon} size={17} class="shrink-0 opacity-70" />{label}
 					</button>
@@ -302,17 +308,18 @@
 			{/each}
 		</nav>
 
-		<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col">
-			<header class="bar">
-				<h2 class="font-semibold tracking-tight">{TABS[tab][0]}</h2>
-				<div class="mx-2 h-5 w-px bg-line"></div>
-				<p class="min-w-0 flex-1 truncate text-sm text-muted">{TABS[tab][2]}</p>
+		<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col max-md:m-0 max-md:rounded-none {showNav ? 'max-md:hidden' : ''}">
+			<header class="bar max-md:px-3">
+				<button class="icon-btn -ml-2 shrink-0 md:hidden" onclick={() => (showNav = true)} aria-label="Back to sections" title="Back"><Icon name="chevron" size={18} class="rotate-90" /></button>
+				<h2 class="min-w-0 max-md:flex-1 max-md:truncate font-semibold tracking-tight">{TABS[tab][0]}</h2>
+				<div class="mx-2 h-5 w-px bg-line max-md:hidden"></div>
+				<p class="min-w-0 flex-1 truncate text-sm text-muted max-md:hidden">{TABS[tab][2]}</p>
 				<button class="icon-btn" onclick={onclose} aria-label="Close community settings" title="Close (Esc)"><Icon name="x" /></button>
 			</header>
 			<div class="min-h-0 flex-1 overflow-y-auto">
 				{#if tab === 'roles'}
-					<div class="flex h-full min-h-0">
-						<div class="flex w-64 shrink-0 flex-col border-r border-line">
+					<div class="flex h-full min-h-0 max-md:h-auto max-md:flex-col">
+						<div class="flex w-64 shrink-0 flex-col border-r border-line max-md:max-h-64 max-md:w-auto max-md:border-r-0 max-md:border-b">
 							<div class="flex items-center gap-2 p-3">
 								<span class="eyebrow flex-1">Roles · {roles.length}</span>
 								{#if can(P.MANAGE_ROLES)}<button class="btn py-1 text-xs" onclick={newRole} data-testid="new-role"><Icon name="plus" size={14} /> Create</button>{/if}

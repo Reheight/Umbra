@@ -6,7 +6,9 @@
 	import Avatar from './Avatar.svelte';
 
 	/** Settings for one channel, or (with `category`) one category. */
-	let { channel, category, tab: start = 'overview', onclose }: { channel?: string; category?: string; tab?: 'overview' | 'permissions'; onclose: () => void } = $props();
+	let { channel, category, tab: asked, onclose }: { channel?: string; category?: string; tab?: 'overview' | 'permissions'; onclose: () => void } = $props();
+	// svelte-ignore state_referenced_locally
+	const start = asked ?? 'overview';
 
 	const c = $derived(app.community);
 	const ch = $derived(channel ? (c?.channels.find((x) => x.id === channel) ?? null) : null);
@@ -19,6 +21,10 @@
 
 	// svelte-ignore state_referenced_locally
 	let tab = $state<'overview' | 'permissions'>(start);
+	/** Phones show the section list or one section, with a back button. */
+	// Opened on a particular section (a link from elsewhere): show it.
+	// svelte-ignore state_referenced_locally
+	let showNav = $state(!asked);
 	const TRI: [-1 | 0 | 1, string, string, string][] = [
 		[-1, 'x', 'Deny', 'bg-danger text-white'],
 		[0, 'slash', 'Inherit', 'bg-bg-4 text-text'],
@@ -138,8 +144,8 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
 
 {#if c && (ch || cat)}
-	<div class="pop fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="{label} settings" data-testid="channel-settings">
-		<nav class="flex w-64 shrink-0 flex-col gap-0.5 px-3 py-3" aria-label="Channel settings sections">
+	<div class="pop safe-pad fixed inset-0 z-40 flex bg-bg-0" role="dialog" aria-modal="true" aria-label="{label} settings" data-testid="channel-settings">
+		<nav class="flex w-64 shrink-0 flex-col gap-0.5 px-3 py-3 {showNav ? 'max-md:w-auto max-md:flex-1' : 'max-md:hidden'}" aria-label="Channel settings sections">
 			<div class="mb-1 flex h-11 items-center gap-1.5">
 				<button class="icon-btn" onclick={onclose} aria-label="Back" title="Back (Esc)"><Icon name="chevron" size={18} class="rotate-90" /></button>
 				<h1 class="truncate font-semibold tracking-tight">{label}</h1>
@@ -148,7 +154,7 @@
 			{#each [['overview', 'Overview', 'settings'], ['permissions', 'Permissions', 'lock']] as [id, l, icon] (id)}
 				<button
 					class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left {tab === id ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
-					onclick={() => (tab = id as typeof tab)}
+					onclick={() => ((tab = id as typeof tab), (showNav = false))}
 				>
 					<Icon name={icon} size={17} class="shrink-0 opacity-70" />{l}
 				</button>
@@ -172,11 +178,12 @@
 			{/if}
 		</nav>
 
-		<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col">
-			<header class="bar">
-				<h2 class="font-semibold tracking-tight">{tab === 'overview' ? 'Overview' : 'Permissions'}</h2>
-				<div class="mx-2 h-5 w-px bg-line"></div>
-				<p class="min-w-0 flex-1 truncate text-sm text-muted">{label}</p>
+		<div class="sheet my-2 mr-2 flex min-w-0 flex-1 flex-col max-md:m-0 max-md:rounded-none {showNav ? 'max-md:hidden' : ''}">
+			<header class="bar max-md:px-3">
+				<button class="icon-btn -ml-2 shrink-0 md:hidden" onclick={() => (showNav = true)} aria-label="Back to sections" title="Back"><Icon name="chevron" size={18} class="rotate-90" /></button>
+				<h2 class="min-w-0 max-md:flex-1 max-md:truncate font-semibold tracking-tight">{tab === 'overview' ? 'Overview' : 'Permissions'}</h2>
+				<div class="mx-2 h-5 w-px bg-line max-md:hidden"></div>
+				<p class="min-w-0 flex-1 truncate text-sm text-muted max-md:hidden">{label}</p>
 				<button class="icon-btn" onclick={onclose} aria-label="Close" title="Close (Esc)"><Icon name="x" /></button>
 			</header>
 			<div class="min-h-0 flex-1 overflow-y-auto">
@@ -237,8 +244,8 @@
 							<button class="btn {isPrivate ? 'btn-primary' : ''}" disabled={!canManage} onclick={() => setPrivate(!isPrivate)}>{isPrivate ? 'Private' : 'Make private'}</button>
 						</div>
 
-						<div class="flex min-h-0 gap-5">
-							<div class="w-60 shrink-0">
+						<div class="flex min-h-0 gap-5 max-md:flex-col">
+							<div class="w-60 shrink-0 max-md:w-auto">
 								<div class="eyebrow mb-2">Roles and members</div>
 								{#each targets as t (t.kind + t.id)}
 									<button

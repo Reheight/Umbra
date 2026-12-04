@@ -62,6 +62,16 @@
 	}
 	html {
 		color-scheme: dark;
+		/* No double-tap zoom on phones; text size is the app's own setting. */
+		touch-action: manipulation;
+		-webkit-text-size-adjust: 100%;
+		text-size-adjust: 100%;
+	}
+	body {
+		/* The visible height on phones, without the browser's toolbars. */
+		height: 100dvh;
+		/* Clear the notch and home indicator when installed (viewport-fit=cover). */
+		padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 	}
 	/* Everything is sized in rem, so density is one root font size. */
 	html[data-density='compact'],
@@ -92,7 +102,30 @@
 	}
 }
 
+/* iOS zooms into any focused field under 16px. On touch screens fields are
+   16px; outside a layer so it beats text-sm and friends. */
+@media (pointer: coarse) {
+	input,
+	textarea,
+	select,
+	[contenteditable='true'] {
+		font-size: 16px !important;
+	}
+}
+
 @layer components {
+	/* Full-screen pages sit above the body's safe-area padding: clear the
+	   notch and home indicator themselves. */
+	.safe-pad {
+		padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+	}
+	/* Bigger targets for fingers. */
+	@media (pointer: coarse) {
+		.icon-btn {
+			width: 2.5rem !important;
+			height: 2.5rem !important;
+		}
+	}
 	.btn {
 		display: inline-flex;
 		align-items: center;

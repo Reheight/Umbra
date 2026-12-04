@@ -76,6 +76,12 @@ export class App {
 	activeConv = $state<string | null>(null);
 	/** The Friends page is open (no conversation selected). */
 	friendsOpen = $state(false);
+	/**
+	 * Phones show one pane at a time: the list (community rail and channels
+	 * or DMs) or the open conversation. True shows the list. Wider screens
+	 * show both and ignore this.
+	 */
+	mobileNav = $state(true);
 	friendTab = $state<'online' | 'all' | 'pending' | 'add'>('all');
 	activeChannel = $state<string | null>(null);
 	view = $state<View>('chat');
@@ -398,6 +404,22 @@ export class App {
 		emojis.refreshSoon();
 		const first = this.list.convs.find((c) => c.status === 'active') ?? this.list.convs[0];
 		if (first) await this.openConv(first.id);
+		else {
+			// A new profile: start on Friends (add a friend, your contact
+			// card, create or join a community), on phones too.
+			this.openFriends();
+			this.mobileNav = false;
+		}
+	}
+
+	/** On a phone, show the open conversation or Friends instead of the list. */
+	showMain() {
+		this.mobileNav = false;
+	}
+
+	/** On a phone, go back to the list of communities, channels and DMs. */
+	showNav() {
+		this.mobileNav = true;
 	}
 
 	async refreshList() {

@@ -190,7 +190,7 @@ export function messageAction(id: string): MenuItem | null {
 		icon: 'message',
 		run: () =>
 			dm
-				? app.openConv(dm.id)
+				? (app.openConv(dm.id), app.showMain())
 				: app.prompt(
 						`Message ${m.name}`,
 						`They get a message request with this text, sealed so only they can read it. Accepting shows them your profile name and safety number.`,

@@ -30,9 +30,13 @@
 	const myId = $derived(app.community?.myId ?? '');
 	const myName = $derived(app.community?.members.find((m) => m.id === myId)?.name ?? app.profile?.displayName ?? 'You');
 	const tiles = $derived(1 + call.peers.length);
-	const cols = $derived(tiles <= 1 ? 1 : tiles <= 4 ? 2 : 3);
+	/** Phones fit two tiles across at most, and scroll when there are more. */
+	let narrow = $state(typeof matchMedia === 'function' && matchMedia('(max-width: 767px)').matches);
+	const cols = $derived(tiles <= 1 ? 1 : tiles <= 4 || narrow ? 2 : 3);
 	const localVideo = $derived(call.screen ? call.screenStream : call.video ? call.local : null);
 </script>
+
+<svelte:window onresize={() => (narrow = matchMedia('(max-width: 767px)').matches)} />
 
 {#if call.permRequest}
 	{@const kinds = call.permRequest.kinds}
@@ -68,7 +72,7 @@
 {/each}
 
 {#if call.active && call.expanded}
-	<div class="pop fixed inset-0 z-40 flex flex-col bg-bg-0">
+	<div class="pop safe-pad fixed inset-0 z-40 flex flex-col bg-bg-0">
 		<header class="flex h-[3.25rem] items-center gap-3 px-4">
 			<Icon name="volume" size={18} class="text-faint" />
 			<span class="font-semibold">{call.channelName}</span>
@@ -87,7 +91,7 @@
 			<button class="icon-btn" onclick={() => (call.expanded = false)} title="Minimize"><Icon name="x" /></button>
 		</header>
 
-		<div class="grid min-h-0 flex-1 gap-3 px-3 pb-3" style="grid-template-columns:repeat({cols},minmax(0,1fr));grid-auto-rows:minmax(0,1fr)">
+		<div class="grid min-h-0 flex-1 gap-3 overflow-y-auto px-3 pb-3 max-md:gap-2 max-md:px-2" style="grid-template-columns:repeat({cols},minmax(0,1fr));grid-auto-rows:{narrow && tiles > 4 ? 'minmax(9rem,1fr)' : 'minmax(0,1fr)'}">
 			<div class="relative grid place-items-center overflow-hidden rounded-2xl border border-line bg-bg-2 {call.speaking ? 'ring-2 ring-secure' : ''}">
 				{#if localVideo}
 					<video autoplay playsinline muted use:media={localVideo} class="h-full w-full object-cover {call.screen ? 'object-contain' : '-scale-x-100'}"></video>
@@ -120,7 +124,7 @@
 			{/each}
 		</div>
 
-		<footer class="mx-auto mb-4 flex items-center justify-center gap-2 rounded-full border border-line bg-bg-2 p-2 shadow-lg shadow-black/20">
+		<footer class="mx-auto mb-4 flex items-center justify-center gap-2 rounded-full max-md:mb-2 max-md:gap-1.5 border border-line bg-bg-2 p-2 shadow-lg shadow-black/20">
 			<button class="grid size-12 place-items-center rounded-full {call.muted ? 'bg-text text-bg-0' : 'bg-bg-3 hover:bg-bg-4'}" onclick={() => call.toggleMute()} title="Mute">
 				<Icon name={call.muted ? 'micoff' : 'mic'} />
 			</button>

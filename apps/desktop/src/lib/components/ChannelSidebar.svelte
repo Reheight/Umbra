@@ -35,7 +35,10 @@
 			if (!hasPerm(ch.myPerms, P.CONNECT_VOICE)) return app.toast('warn', 'You do not have permission to join voice');
 			if (call.channel === ch.id) call.expanded = true;
 			else call.join(app.activeConv!, ch.id, ch.name);
-		} else app.openChannel(ch.id);
+		} else {
+			app.openChannel(ch.id);
+			app.showMain();
+		}
 	}
 
 	// ---- drag to reorder (Manage channels) ----
@@ -140,7 +143,7 @@
 	}
 </script>
 
-<aside class="flex w-60 shrink-0 flex-col">
+<aside class="flex w-60 shrink-0 flex-col max-md:w-auto max-md:min-w-0 max-md:flex-1">
 	{#if isDm || !c || app.friendsOpen}
 		<header class="flex h-[3.75rem] items-center px-2">
 			<button class="flex h-8 flex-1 items-center gap-2 rounded-lg bg-bg-3 px-2.5 text-left text-sm text-muted hover:bg-bg-4" onclick={() => (app.modal = 'dm')}>
@@ -150,7 +153,10 @@
 		<div class="flex-1 overflow-y-auto px-2 py-3">
 			<button
 				class="mb-2 flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left font-medium {app.friendsOpen ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}"
-				onclick={() => app.openFriends()}
+				onclick={() => {
+					app.openFriends();
+					app.showMain();
+				}}
 				data-testid="friends-button"
 			>
 				<Icon name="users" size={20} />
@@ -190,7 +196,7 @@
 			<div class="eyebrow mt-1 px-2 pb-1">Direct messages</div>
 			{#each app.dms as d (d.id)}
 				{@const active = d.id === app.activeConv}
-				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => app.openConv(d.id)} use:contextmenu={() => dmMenu(d)}>
+				<button class="mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left {active ? 'bg-bg-3 text-text' : 'text-muted hover:bg-bg-3/70 hover:text-text'}" onclick={() => (app.openConv(d.id), app.showMain())} use:contextmenu={() => dmMenu(d)}>
 					<Avatar id={d.id} name={d.name} size={32} />
 					<span class="flex-1 truncate">{d.name}</span>
 					{#if d.friend === 'friends'}<Icon name="usercheck" size={13} class="shrink-0 text-faint" />{/if}

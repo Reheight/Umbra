@@ -24,7 +24,21 @@
 	$effect(() => {
 		void app.activeConv;
 		query = '';
+		searchOpen = false;
+		membersSheet = false;
 	});
+
+	// Phones: search sits behind an icon, and the member list is a sheet
+	// over the chat instead of a column beside it.
+	let searchOpen = $state(false);
+	let membersSheet = $state(false);
+	let searchInput = $state<HTMLInputElement>();
+	const phone = () => matchMedia('(max-width: 767px)').matches;
+	function closeSearch() {
+		query = '';
+		searchOpen = false;
+		app.searchResults = null;
+	}
 
 	let pinBox = $state<HTMLDivElement>();
 	const canPin = $derived(hasPerm(ch?.myPerms ?? 0, P.MANAGE_MESSAGES));
@@ -40,17 +54,20 @@
 <svelte:window onmousedown={outside} />
 
 <section class="flex min-w-0 flex-1 flex-col bg-bg-2">
-	<header class="bar">
+	<header class="bar relative max-md:gap-1 max-md:px-2">
+		<button class="icon-btn shrink-0 md:hidden" aria-label="Back to conversations" title="Back" onclick={() => app.showNav()} data-testid="mobile-back">
+			<Icon name="chevron" size={18} class="rotate-90" />
+		</button>
 		{#if isDm}
 			<Avatar id={app.activeConv ?? ''} name={app.conv?.name ?? ''} size={24} />
-			<h2 class="font-semibold tracking-tight" use:contextmenu={() => (app.conv ? dmMenu(app.conv) : [])}>{app.conv?.name}</h2>
+			<h2 class="min-w-0 truncate font-semibold tracking-tight" use:contextmenu={() => (app.conv ? dmMenu(app.conv) : [])}>{app.conv?.name}</h2>
 			{#if app.conv?.friend === 'friends'}<span class="chip text-secure"><Icon name="usercheck" size={13} /> Friend</span>{/if}
 		{:else if ch}
 			<Icon name={ch.kind === 'announcement' ? 'megaphone' : 'hash'} size={20} class="text-faint" />
-			<h2 class="font-semibold tracking-tight" use:contextmenu={() => channelMenu(ch)}>{ch.name}</h2>
+			<h2 class="min-w-0 truncate font-semibold tracking-tight" use:contextmenu={() => channelMenu(ch)}>{ch.name}</h2>
 			{#if ch.topic}
-				<div class="mx-2 h-5 w-px bg-line"></div>
-				<p class="truncate text-sm text-muted" title={ch.topic}>{ch.topic}</p>
+				<div class="mx-2 h-5 w-px bg-line max-md:hidden"></div>
+				<p class="truncate text-sm text-muted max-md:hidden" title={ch.topic}>{ch.topic}</p>
 			{/if}
 		{/if}
 		<div class="flex-1"></div>
@@ -62,11 +79,11 @@
 			{#if c.status === 'active' && c.friend !== 'friends'}
 				<button class="btn py-1 text-xs" onclick={() => app.setFriend(c.id, c.friend !== 'outgoing')} data-testid="dm-friend">
 					<Icon name={c.friend === 'outgoing' ? 'userminus' : 'userplus'} size={14} />
-					{c.friend === 'incoming' ? 'Accept friend request' : c.friend === 'outgoing' ? 'Cancel friend request' : 'Add friend'}
+					<span class="max-md:hidden">{c.friend === 'incoming' ? 'Accept friend request' : c.friend === 'outgoing' ? 'Cancel friend request' : 'Add friend'}</span>
 				</button>
 				{#if c.friend === 'incoming'}
 					<button class="btn py-1 text-xs" onclick={() => app.setFriend(c.id, false)} data-testid="dm-friend-decline">
-						<Icon name="userminus" size={14} /> Decline
+						<Icon name="userminus" size={14} /> <span class="max-md:hidden">Decline</span>
 					</button>
 				{/if}
 			{/if}
@@ -80,7 +97,7 @@
 					<Icon name="pin" size={19} />
 				</button>
 				{#if app.pins}
-					<div class="pop absolute top-10 right-0 z-30 flex max-h-[70vh] w-96 flex-col rounded-xl border border-line bg-bg-1 shadow-xl shadow-black/40" role="dialog" aria-label="Pinned messages">
+					<div class="pop absolute top-10 right-0 z-30 flex max-h-[70vh] w-96 flex-col max-md:fixed max-md:inset-x-2 max-md:top-14 max-md:w-auto rounded-xl border border-line bg-bg-1 shadow-xl shadow-black/40" role="dialog" aria-label="Pinned messages">
 						<header class="flex items-center gap-2 border-b border-line px-4 py-3">
 							<Icon name="pin" size={16} class="text-accent" />
 							<h3 class="flex-1 text-sm font-semibold">Pinned in #{ch.name}</h3>
@@ -116,7 +133,7 @@
 								<div class="p-6 text-center">
 									<Icon name="pin" size={28} class="mx-auto mb-2 text-faint" />
 									<p class="text-sm text-muted">Nothing is pinned here yet.</p>
-									{#if canPin}<p class="mt-1 text-xs text-faint">Right-click a message and choose Pin message.</p>{/if}
+									{#if canPin}<p class="mt-1 text-xs text-faint">Right-click or long-press a message and choose Pin message.</p>{/if}
 								</div>
 							{/each}
 						</div>
@@ -125,11 +142,32 @@
 			</div>
 		{/if}
 		{#if !isDm}
-			<button class="icon-btn {app.showMembers ? 'on' : ''}" title="Member list" onclick={() => (app.showMembers = !app.showMembers)}><Icon name="users" size={19} /></button>
+			<button
+				class="icon-btn {app.showMembers ? 'on' : ''}"
+				title="Member list"
+				onclick={() => (phone() ? (membersSheet = true) : (app.showMembers = !app.showMembers))}
+				data-testid="members-button"><Icon name="users" size={19} /></button
+			>
 		{/if}
-		<div class="relative">
-			<input class="h-8 w-40 rounded-lg border border-line bg-bg-1 pr-7 pl-2.5 text-sm transition-all outline-none placeholder:text-faint focus:w-60" placeholder="Search" bind:value={query} oninput={search} />
-			<span class="pointer-events-none absolute top-2 right-2 text-faint"><Icon name="search" size={15} /></span>
+		<button
+			class="icon-btn md:hidden"
+			title="Search"
+			aria-label="Search"
+			onclick={() => {
+				searchOpen = true;
+				queueMicrotask(() => searchInput?.focus());
+			}}><Icon name="search" size={19} /></button
+		>
+		<div class="relative {searchOpen ? 'max-md:absolute max-md:inset-x-2 max-md:top-1/2 max-md:z-20 max-md:flex max-md:-translate-y-1/2 max-md:items-center max-md:gap-1 max-md:bg-bg-2' : 'max-md:hidden'}">
+			<input
+				bind:this={searchInput}
+				class="h-8 w-40 rounded-lg border border-line bg-bg-1 pr-7 pl-2.5 text-sm transition-all outline-none placeholder:text-faint focus:w-60 max-md:h-10 max-md:w-auto! max-md:flex-1"
+				placeholder="Search"
+				bind:value={query}
+				oninput={search}
+			/>
+			<span class="pointer-events-none absolute top-2 right-2 text-faint max-md:hidden"><Icon name="search" size={15} /></span>
+			<button class="icon-btn md:hidden" aria-label="Close search" onclick={closeSearch}><Icon name="x" size={18} /></button>
 		</div>
 	</header>
 
@@ -195,17 +233,10 @@
 		</div>
 
 		{#if app.searchResults}
-			<aside class="flex w-96 shrink-0 flex-col border-l border-line bg-bg-1">
+			<aside class="flex w-96 shrink-0 flex-col border-l border-line bg-bg-1 safe-pad max-md:fixed max-md:inset-0 max-md:z-30 max-md:w-auto max-md:border-0">
 				<header class="flex items-center gap-2 px-4 py-3">
 					<h3 class="flex-1 text-sm font-semibold">{app.searchResults.length} result{app.searchResults.length === 1 ? '' : 's'}</h3>
-					<button
-						class="icon-btn"
-						aria-label="Close search"
-						onclick={() => {
-							query = '';
-							app.searchResults = null;
-						}}><Icon name="x" size={16} /></button
-					>
+					<button class="icon-btn" aria-label="Close search" onclick={closeSearch}><Icon name="x" size={16} /></button>
 				</header>
 				<p class="px-4 pb-2 text-[0.7rem] text-faint">Searched locally on this device. Nothing leaves your machine.</p>
 				<div class="flex-1 overflow-y-auto px-2 pb-3">
@@ -223,7 +254,18 @@
 				</div>
 			</aside>
 		{:else if app.showMembers && !isDm}
-			<MemberList />
+			<div class="flex max-md:hidden"><MemberList /></div>
+		{/if}
+		{#if membersSheet && !isDm}
+			<div class="safe-pad fixed inset-0 z-30 flex flex-col bg-bg-1 md:hidden" role="dialog" aria-modal="true" aria-label="Members">
+				<header class="bar">
+					<h3 class="flex-1 font-semibold">Members</h3>
+					<button class="icon-btn" aria-label="Close members" onclick={() => (membersSheet = false)}><Icon name="x" size={18} /></button>
+				</header>
+				<div class="flex min-h-0 flex-1 [&>aside]:w-full [&>aside]:border-0">
+					<MemberList />
+				</div>
+			</div>
 		{/if}
 	</div>
 </section>
