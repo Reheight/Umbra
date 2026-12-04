@@ -423,8 +423,25 @@ async fn set_status(inner: &Inner, url: &str, connected: bool, error: Option<Str
     }
 }
 
+/// Longest a connection step may take before the connection counts as dead.
+const STEP_LIMIT: Duration = Duration::from_secs(20);
+/// Catching up can move many blobs; it still has to end.
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(120);
+/// Pings go out this often; the relay answers each one.
+const PING_EVERY: Duration = Duration::from_secs(25);
+/// Nothing at all from the relay for this long (two unanswered pings): the
+/// connection is dead, whatever the socket says.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+/// `fut`, or [`RelayError::Timeout`] once `limit` has passed.
+async fn within<T>(limit: Duration, what: &'static str, fut: impl Future<Output = Result<T, RelayError>>) -> Result<T, RelayError> {
+    rt::timeout(limit, fut).await.unwrap_or(Err(RelayError::Timeout(what)))
+}
+
 /// Maintain one relay connection: subscribe, catch up, stream; reconnect with
-/// jittered exponential backoff.
+/// jittered exponential backoff. Every step has a time limit and a silent
+/// connection is dropped, so an outage (or a proxy holding a dead connection
+/// open) never leaves the loop waiting forever.
 async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
     let mut backoff = Duration::from_millis(500);
     let mut mb_rx = inner.mailboxes.subscribe();
@@ -433,23 +450,30 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
             if pow.lock().is_none() {
                 // A relay on another proof-of-work version can still be read
                 // from; writing to it fails with the reason when tried.
-                *pow.lock() = PowParams::from_info(&client.info().await?).ok();
+                let info = within(STEP_LIMIT, "asking the relay for its details", client.info()).await?;
+                *pow.lock() = PowParams::from_info(&info).ok();
             }
-            let mut ws = client.connect_ws().await?;
             let mut subscribed: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();
-            ws_send(&mut ws, &WsClientMsg::Subscribe(subscribed.iter().copied().collect())).await?;
+            let mut ws = within(STEP_LIMIT, "connecting", async {
+                let mut ws = client.connect_ws().await?;
+                ws_send(&mut ws, &WsClientMsg::Subscribe(subscribed.iter().copied().collect())).await?;
+                Ok(ws)
+            })
+            .await?;
             set_status(&inner, &client.base, true, None).await;
             backoff = Duration::from_millis(500);
-            catch_up(&inner, &client, &subscribed.iter().copied().collect::<Vec<_>>()).await?;
-            let mut ping = rt::interval(Duration::from_secs(25));
+            within(CATCH_UP_LIMIT, "catching up", catch_up(&inner, &client, &subscribed.iter().copied().collect::<Vec<_>>())).await?;
+            let mut ping = rt::interval(PING_EVERY);
+            let mut heard = rt::Instant::now();
             loop {
                 tokio::select! {
                     msg = ws_recv(&mut ws) => match msg {
                         Some(Ok(WsServerMsg::Blob(b))) => {
+                            heard = rt::Instant::now();
                             let _ = inner.events.send(NetEvent::Blob {
                                 source: Source::Relay(client.base.clone()), mailbox: b.mailbox, seq: b.seq, blob: b.blob }).await;
                         }
-                        Some(Ok(WsServerMsg::Pong(_))) => {}
+                        Some(Ok(WsServerMsg::Pong(_))) => heard = rt::Instant::now(),
                         Some(Err(e)) => return Err(e),
                         None => return Ok(()),
                     },
@@ -458,12 +482,17 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
                         let new: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();
                         let added: Vec<_> = new.difference(&subscribed).copied().collect();
                         let removed: Vec<_> = subscribed.difference(&new).copied().collect();
-                        if !added.is_empty() { ws_send(&mut ws, &WsClientMsg::Subscribe(added.clone())).await?; }
-                        if !removed.is_empty() { ws_send(&mut ws, &WsClientMsg::Unsubscribe(removed)).await?; }
+                        if !added.is_empty() { within(STEP_LIMIT, "subscribing", ws_send(&mut ws, &WsClientMsg::Subscribe(added.clone()))).await?; }
+                        if !removed.is_empty() { within(STEP_LIMIT, "unsubscribing", ws_send(&mut ws, &WsClientMsg::Unsubscribe(removed))).await?; }
                         subscribed = new;
-                        if !added.is_empty() { catch_up(&inner, &client, &added).await?; }
+                        if !added.is_empty() { within(CATCH_UP_LIMIT, "catching up", catch_up(&inner, &client, &added)).await?; }
                     }
-                    _ = ping.tick() => ws_send(&mut ws, &WsClientMsg::Ping(umbra_proto::now_ms())).await?,
+                    _ = ping.tick() => {
+                        if heard.elapsed() > SILENCE_LIMIT {
+                            return Err(RelayError::Timeout("waiting for the relay (no answer to pings)"));
+                        }
+                        within(STEP_LIMIT, "pinging", ws_send(&mut ws, &WsClientMsg::Ping(umbra_proto::now_ms()))).await?;
+                    }
                 }
             }
         }

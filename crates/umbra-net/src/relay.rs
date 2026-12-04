@@ -43,6 +43,11 @@ pub enum RelayError {
     /// The relay's answer ran past what this kind of answer can honestly be.
     #[error("the relay's answer is larger than {0} bytes")]
     TooLarge(usize),
+    /// A step that should take seconds did not finish: the connection is
+    /// dead even if nothing said so (a proxy in front can keep it looking
+    /// open, and a browser's fetch has no time limit of its own).
+    #[error("timed out {0}")]
+    Timeout(&'static str),
 }
 
 /// Largest answers read from a relay, by kind. A relay is not trusted to
