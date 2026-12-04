@@ -399,12 +399,16 @@ impl State {
     /// overwrites. Without VIEW_CHANNEL a member has nothing in the channel.
     pub fn channel_perms(&self, member: &MemberId, channel: &ChannelId) -> Perms {
         let Some(ch) = self.channels.get(channel) else { return Perms::empty() };
+        self.perms_with(member, self.overwrites(ch))
+    }
+
+    /// Permissions under one set of overwrites (a channel's or a category's).
+    fn perms_with(&self, member: &MemberId, ows: &BTreeMap<Target, Overwrite>) -> Perms {
         let base = self.perms(member);
         if base.contains(Perms::ADMIN) {
             return base;
         }
         let Some(m) = self.members.get(member) else { return Perms::empty() };
-        let ows = self.overwrites(ch);
         let mut p = base;
         if let Some(o) = ows.get(&Target::Role(EVERYONE_ROLE)) {
             apply_ow(&mut p, *o);
@@ -421,6 +425,59 @@ impl State {
             apply_ow(&mut p, *o);
         }
         if !p.contains(Perms::VIEW_CHANNEL) { Perms::empty() } else { p }
+    }
+
+    /// Permissions over everything a scope covers: a channel's own, or for
+    /// a category what its overwrites give and what the member has in every
+    /// channel inside it.
+    pub fn scope_perms(&self, member: &MemberId, scope: &Scope) -> Perms {
+        match scope {
+            Scope::Channel(id) => self.channel_perms(member, id),
+            Scope::Category(id) => {
+                let Some(cat) = self.categories.get(id) else { return Perms::empty() };
+                let own = self.perms_with(member, &cat.overwrites);
+                self.channels.values().filter(|c| c.category == Some(*id)).fold(own, |p, c| p & self.channel_perms(member, &c.id))
+            }
+        }
+    }
+
+    /// The scopes whose permissions an action needs, besides the community's.
+    fn action_scopes(action: &Action) -> Vec<Scope> {
+        match action {
+            Action::SetOverwrite { scope, .. } | Action::ClearOverwrite { scope, .. } => vec![*scope],
+            Action::DeleteChannel { id } => vec![Scope::Channel(*id)],
+            Action::MoveChannel { id, category, sync, .. } => {
+                let mut v = vec![Scope::Channel(*id)];
+                if let (true, Some(c)) = (sync, category) {
+                    v.push(Scope::Category(*c));
+                }
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The overwrite bits an action changes: whatever would differ in some
+    /// target's allow or deny once it is applied.
+    fn overwrite_change(&self, action: &Action) -> Perms {
+        let diff = |a: Overwrite, b: Overwrite| (a.allow ^ b.allow) | (a.deny ^ b.deny);
+        let map = |scope: &Scope| match scope {
+            Scope::Channel(id) => self.channels.get(id).map(|c| self.overwrites(c)),
+            Scope::Category(id) => self.categories.get(id).map(|c| &c.overwrites),
+        };
+        let old = |scope: &Scope, target: &Target| map(scope).and_then(|m| m.get(target)).copied().unwrap_or_default();
+        match action {
+            Action::SetOverwrite { scope, target, allow, deny } => diff(old(scope, target), Overwrite { allow: *allow, deny: *deny }),
+            Action::ClearOverwrite { scope, target } => diff(old(scope, target), Overwrite::default()),
+            Action::MoveChannel { id, category: Some(cat), sync: true, .. } => {
+                let (Some(from), Some(to)) = (map(&Scope::Channel(*id)), map(&Scope::Category(*cat))) else { return Perms::empty() };
+                from.keys()
+                    .chain(to.keys())
+                    .map(|t| diff(from.get(t).copied().unwrap_or_default(), to.get(t).copied().unwrap_or_default()))
+                    .fold(Perms::empty(), |a, b| a | b)
+            }
+            _ => Perms::empty(),
+        }
     }
 
     /// Whether a member without any roles could see the channel. A channel
@@ -527,7 +584,27 @@ impl State {
             None => self.perms(author),
         };
         let needed = action.required_perm();
-        if p.contains(needed) { Ok(()) } else { Err(Reject::MissingPerm(needed)) }
+        if !p.contains(needed) {
+            return Err(Reject::MissingPerm(needed));
+        }
+        // Changing a channel's permissions, moving or deleting it needs the
+        // permission in that channel (in every channel of a category), and
+        // seeing it: server-wide MANAGE_CHANNELS does not reach a channel
+        // the member is kept out of.
+        for scope in Self::action_scopes(action) {
+            let exists = match scope {
+                Scope::Channel(id) => self.channels.contains_key(&id),
+                Scope::Category(id) => self.categories.contains_key(&id),
+            };
+            if !exists {
+                return Err(Reject::NotFound);
+            }
+            let need = needed | Perms::VIEW_CHANNEL;
+            if !self.scope_perms(author, &scope).allows(need) {
+                return Err(Reject::MissingPerm(need));
+            }
+        }
+        Ok(())
     }
 
     /// Discord's hierarchy: nobody but the owner may act on a member whose
@@ -582,11 +659,27 @@ impl State {
         }
         let granted = match action {
             Action::CreateRole { perms, .. } | Action::EditRole { perms, .. } => *perms,
-            Action::SetOverwrite { allow, deny, .. } => *allow | *deny,
             _ => Perms::empty(),
         };
         if !my_perms.contains(granted) {
             return Err(Reject::MissingPerm(granted.difference(my_perms)));
+        }
+        // Nobody but the owner edits their own overwrite: clearing a deny
+        // aimed at them lets them back in as surely as an allow does.
+        if let Action::SetOverwrite { target: Target::Member(t), .. } | Action::ClearOverwrite { target: Target::Member(t), .. } = action
+            && t == author
+        {
+            return Err(Reject::Invalid("you cannot change your own permission overwrite"));
+        }
+        // Overwrite bits changed must be ones the author holds where they apply.
+        let changed = self.overwrite_change(action);
+        if !changed.is_empty() {
+            for scope in Self::action_scopes(action) {
+                let here = self.scope_perms(author, &scope);
+                if !here.contains(changed) {
+                    return Err(Reject::MissingPerm(changed.difference(here)));
+                }
+            }
         }
         Ok(())
     }

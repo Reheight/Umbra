@@ -1,0 +1,158 @@
+//! Reproductions of confirmed audit findings, each fixed in the ledger.
+
+use std::sync::OnceLock;
+
+use umbra_crypto::sig::HybridSigningKey;
+use umbra_ledger::*;
+
+const T0: u64 = 1_700_000_000_000;
+const DAY: u64 = 86_400_000;
+const COMM: [u8; 32] = [43; 32];
+const INV: [u8; 16] = [9; 16];
+
+fn keys() -> &'static Vec<HybridSigningKey> {
+    static K: OnceLock<Vec<HybridSigningKey>> = OnceLock::new();
+    K.get_or_init(|| (0..8u8).map(|i| HybridSigningKey::from_seed(&[100 + i; 32])).collect())
+}
+
+/// A community owned by `keys()[0]` with `n` more members `keys()[1..=n]`.
+struct C {
+    l: Ledger,
+    t: u64,
+}
+
+impl C {
+    fn make(n: usize, is_dm: bool) -> Self {
+        let owner = &keys()[0];
+        let (mut l, _) = Ledger::found(
+            owner,
+            COMM,
+            Founding { name: "T".into(), model: GovModel::FounderLed, founder_name: "owner".into(), relays: vec![], is_dm },
+            T0,
+        );
+        l.author(owner, OpKind::CreateInvite { id: INV, secret: [0; 32], max_uses: 100, expires_ts: T0 + 30 * DAY }, T0 + 1);
+        for i in 0..n {
+            let k = &keys()[1 + i];
+            let (_, out) = l.author(owner, OpKind::Join { member: k.verifying_key().clone(), display_name: format!("m{i}"), invite: INV }, T0 + 2 + i as u64);
+            assert!(out.rejected.is_empty(), "setup join rejected: {:?}", out.rejected);
+        }
+        Self { l, t: T0 + 100 }
+    }
+    fn new(n: usize) -> Self {
+        Self::make(n, false)
+    }
+    /// `None` is the owner, `Some(i)` member `i`.
+    fn key(who: Option<usize>) -> &'static HybridSigningKey {
+        &keys()[who.map_or(0, |i| i + 1)]
+    }
+    fn id(who: Option<usize>) -> MemberId {
+        Self::key(who).verifying_key().id()
+    }
+    fn op(&mut self, who: Option<usize>, kind: OpKind) -> Option<Reject> {
+        self.t += 1;
+        let (sop, out) = self.l.author(Self::key(who), kind, self.t);
+        let h = sop.hash();
+        out.rejected.into_iter().find(|x| x.0 == h).map(|x| x.1).or_else(|| self.l.rejection(&h).cloned())
+    }
+    fn act(&mut self, who: Option<usize>, a: Action) -> Option<Reject> {
+        self.op(who, OpKind::Act(a))
+    }
+    fn st(&self) -> &State {
+        self.l.state().unwrap()
+    }
+    fn role(&mut self, id: u8, perms: Perms) -> RoleId {
+        let r = [id; 16];
+        assert_eq!(self.act(None, Action::CreateRole { id: r, name: format!("r{id}"), color: 0, perms }), None, "setup role");
+        r
+    }
+    fn give(&mut self, who: usize, role: RoleId) {
+        assert_eq!(self.act(None, Action::AssignRole { member: Self::id(Some(who)), role }), None, "setup assign");
+    }
+    fn general(&self) -> ChannelId {
+        derived_id(&COMM, "general")
+    }
+    fn text_category(&self) -> CategoryId {
+        derived_id(&COMM, "category:text")
+    }
+}
+
+// ================================================================ B-03
+
+/// A moderator with server-wide MANAGE_CHANNELS, denied a private channel.
+fn staff_channel() -> (C, ChannelId, MemberId) {
+    let mut c = C::new(2);
+    let r = c.role(20, Perms::MANAGE_CHANNELS | Perms::MANAGE_ROLES);
+    c.give(0, r);
+    let staff = [77; 16];
+    let cat = c.text_category();
+    assert_eq!(
+        c.act(None, Action::CreateChannelIn { id: staff, name: "staff".into(), kind: ChannelKind::Text, topic: String::new(), category: Some(cat) }),
+        None
+    );
+    let m = C::id(Some(0));
+    assert_eq!(
+        c.act(None, Action::SetOverwrite { scope: Scope::Channel(staff), target: Target::Member(m), allow: Perms::empty(), deny: Perms::VIEW_CHANNEL }),
+        None
+    );
+    assert!(!c.st().can_view(&m, &staff));
+    (c, staff, m)
+}
+
+#[test]
+fn b03_moderator_cannot_grant_themselves_a_private_channel() {
+    let (mut c, staff, m) = staff_channel();
+    let r = c.act(
+        Some(0),
+        Action::SetOverwrite { scope: Scope::Channel(staff), target: Target::Member(m), allow: Perms::VIEW_CHANNEL, deny: Perms::empty() },
+    );
+    assert!(r.is_some(), "moderator granted themselves VIEW_CHANNEL");
+    assert!(!c.st().can_view(&m, &staff));
+}
+
+#[test]
+fn b03_moderator_cannot_reach_a_hidden_channel_other_ways() {
+    let (mut c, staff, m) = staff_channel();
+    let cat = c.text_category();
+    let attempts = [
+        ("clear own overwrite", Action::ClearOverwrite { scope: Scope::Channel(staff), target: Target::Member(m) }),
+        (
+            "open to @everyone",
+            Action::SetOverwrite { scope: Scope::Channel(staff), target: Target::Role(EVERYONE_ROLE), allow: Perms::VIEW_CHANNEL, deny: Perms::empty() },
+        ),
+        ("move and sync", Action::MoveChannel { id: staff, category: Some(cat), position: 0, sync: true }),
+        ("delete", Action::DeleteChannel { id: staff }),
+        (
+            "category overwrite over a hidden channel",
+            Action::SetOverwrite { scope: Scope::Category(cat), target: Target::Role(EVERYONE_ROLE), allow: Perms::empty(), deny: Perms::SEND_MESSAGES },
+        ),
+    ];
+    for (n, a) in attempts {
+        let before = c.st().digest();
+        let r = c.act(Some(0), a);
+        assert!(r.is_some() && c.st().digest() == before, "{n}: accepted");
+    }
+    assert!(!c.st().can_view(&m, &staff));
+    assert!(c.st().channels.contains_key(&staff));
+}
+
+#[test]
+fn b03_moderator_still_manages_channels_they_can_see() {
+    let (mut c, _, m) = staff_channel();
+    let g = c.general();
+    let other = C::id(Some(1));
+    // Overwrites for others, within what the moderator holds there.
+    assert_eq!(
+        c.act(Some(0), Action::SetOverwrite { scope: Scope::Channel(g), target: Target::Member(other), allow: Perms::empty(), deny: Perms::SEND_MESSAGES }),
+        None
+    );
+    assert_eq!(c.act(Some(0), Action::ClearOverwrite { scope: Scope::Channel(g), target: Target::Member(other) }), None);
+    // But not a bit they lack in that channel, nor anything on their own overwrite.
+    assert!(c
+        .act(Some(0), Action::SetOverwrite { scope: Scope::Channel(g), target: Target::Member(other), allow: Perms::MANAGE_MESSAGES, deny: Perms::empty() })
+        .is_some());
+    assert!(c
+        .act(Some(0), Action::SetOverwrite { scope: Scope::Channel(g), target: Target::Member(m), allow: Perms::empty(), deny: Perms::empty() })
+        .is_some());
+    assert_eq!(c.act(Some(0), Action::MoveChannel { id: g, category: None, position: 0, sync: false }), None);
+    assert_eq!(c.act(Some(0), Action::DeleteChannel { id: g }), None);
+}
