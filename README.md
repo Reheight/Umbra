@@ -26,6 +26,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 - [Releases and updates](#releases-and-updates)
 - [Known limitations](#known-limitations)
 - [On liability](#on-liability)
+- [License](#license)
 
 ---
 
@@ -405,3 +406,28 @@ Using a ledger does not put anyone above the law. The design reduces exposure st
 - Communities can limit what is kept and for how long.
 
 Anyone deploying or operating Umbra should get their own legal advice.
+
+---
+
+## License
+
+Umbra is **source-available** under the [Umbra Terms 1.0](LICENSE.md). Individuals also get the PolyForm Noncommercial License 1.0.0.
+
+**Individuals** (a person acting only for themselves) may:
+
+- Fork, modify, and share it at no charge, including changed versions.
+- Use it for personal projects, hobbies, study, research, and experiments.
+
+**Organizations** (any company, nonprofit, school, or group, and any government, agency, military, intelligence or law-enforcement body, plus anyone acting for one) may only:
+
+- Run the official, unmodified release builds from the [releases page](https://github.com/Reheight/Umbra/releases) to talk among their own people and with those they deal with.
+
+Organizations may not modify it, build it from source, run unofficial builds, redistribute it, sell it, or host it for others. Individuals using it commercially get only the organizations' rights. Anything else needs a separate written license.
+
+**Nobody may** use Umbra, a version of it, or knowledge of its code to poison or forge network state, disrupt networks they don't run, deanonymize or surveil users, or break its encryption or governance. Doing so ends all your rights under the license at once. Good-faith security research on your own network, or with the operator's permission, is allowed if you report what you find privately first.
+
+Umbra also includes third-party components under their own licenses (MIT, Apache-2.0, BSD, MPL-2.0 and others). The Umbra Terms do not limit your rights in those components. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them, with their license texts and where to get their source, and ships with every release.
+
+Anyone you share a copy with must also get the license terms and the `Required Notice:` lines at the top of [LICENSE.md](LICENSE.md).
+
+For other licensing, open an issue or contact the maintainer.
