@@ -275,3 +275,29 @@ fn a_dm_keeps_its_two_people_and_the_ops_dm_flows_use() {
         assert!(c.act(who, a).is_some());
     }
 }
+
+// ================================================================ B-09
+
+#[test]
+fn b09_a_low_moderator_cannot_ban_a_departed_higher_member() {
+    let mut c = C::new(3);
+    let admin = c.role(30, Perms::ADMIN);
+    let mods = c.role(31, Perms::BAN | Perms::KICK);
+    c.give(0, admin);
+    c.give(1, mods);
+    let boss = C::id(Some(0));
+    assert_eq!(c.op(Some(0), OpKind::Leave), None);
+    // Banning them while away would keep the admin out for good.
+    assert_eq!(c.act(Some(1), Action::Ban { member: boss, reason: String::new() }), Some(Reject::Outranked));
+    assert!(c.st().banned.is_empty());
+    // A peer at their own level kicked out is equally out of reach.
+    let peer = C::id(Some(2));
+    assert_eq!(c.act(None, Action::Kick { member: peer, reason: String::new() }), None);
+    assert_eq!(c.act(Some(1), Action::Ban { member: peer, reason: String::new() }), Some(Reject::Outranked));
+    // The moderator can still ban members (which removes them), and
+    // people who were never here; the owner can ban anyone who left.
+    let stranger = C::id(Some(4));
+    assert_eq!(c.act(Some(1), Action::Ban { member: stranger, reason: String::new() }), None);
+    assert_eq!(c.act(None, Action::Ban { member: boss, reason: String::new() }), None);
+    assert_eq!(c.act(None, Action::Ban { member: peer, reason: String::new() }), None);
+}

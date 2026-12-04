@@ -628,6 +628,17 @@ impl State {
         {
             return Err(Reject::Outranked);
         }
+        // Someone who left or was kicked has no roles any more, so their
+        // rank cannot be checked; they may have outranked the author. Only
+        // the owner acts on them (a ban, in practice). A moderator bans
+        // while the person is still a member, which also removes them.
+        if let Some(t) = target_member
+            && t != author
+            && !self.members.contains_key(t)
+            && self.departed.contains(t)
+        {
+            return Err(Reject::Outranked);
+        }
         let role = match action {
             Action::AssignRole { role, .. }
             | Action::UnassignRole { role, .. }
