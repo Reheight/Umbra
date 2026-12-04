@@ -294,7 +294,7 @@ fn c_crypto_07_mnemonic_roundtrip_and_rejections() {
         }
     }
     // Shorter valid BIP39 lengths would give a root with < 256 bits.
-    let twelve = format!("{} about", vec!["abandon"; 11].join(" "));
+    let twelve = format!("{} about", ["abandon"; 11].join(" "));
     let r12 = RootSecret::from_mnemonic(&twelve);
     assert!(r12.is_err(), "12-word (128-bit) phrase accepted as a root secret");
     assert!(RootSecret::from_mnemonic("").is_err());
@@ -687,5 +687,5 @@ fn c_crypto_14_hash_is_length_prefixed() {
     // A part that itself looks like a length prefix.
     let mut forged = 1u64.to_le_bytes().to_vec();
     forged.push(b'b');
-    assert_ne!(hash(&[b"a", b"b"]), hash(&[&[b'a'][..], &forged[..0]]));
+    assert_ne!(hash(&[b"a", b"b"]), hash(&[&b"a"[..], &forged[..0]]));
 }

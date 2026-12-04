@@ -49,7 +49,7 @@ fn c_store_01_no_plaintext_values_on_disk() {
     {
         let s = Store::open(&p, "pw", P).unwrap();
         s.put_raw("pref", b"SECRET-PREF-VALUE-123").unwrap();
-        s.put(&"profile", &"Display Name Zebra-Quokka".to_string()).unwrap();
+        s.put("profile", &"Display Name Zebra-Quokka".to_string()).unwrap();
         s.put_message(&CONV, &CHAN, &[2; 16], 1, 2, b"MESSAGE-PLAINTEXT-XYZZY").unwrap();
         s.put_op(&CONV, &[4; 32], b"OP-PLAINTEXT-PLUGH").unwrap();
         s.file_put(&[3; 32], &CONV, b"FILE-PLAINTEXT-FROTZ", 1).unwrap();
