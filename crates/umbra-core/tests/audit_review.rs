@@ -258,6 +258,67 @@ async fn b01_former_owner_cannot_roll_back_with_forged_snapshot() {
     }
 }
 
+// ================================================================= B-05
+
+/// A DM's other party writes a third person into the DM's ledger. Messaging
+/// or befriending that person must not land in this DM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b05_dm_with_someone_written_in_is_not_reused_for_them() {
+    let r = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mallory, root) = client_with_root(&dir, "mallory", &r.url).await;
+    let alice = client(&dir, "alice", &r.url).await;
+    let bob = client(&dir, "bob", &r.url).await;
+    let (conv, _general) = found(&alice, &[&bob, &mallory]).await;
+    let bob_id = my_id(&bob, &conv).await;
+
+    // Mallory and Alice talk in a DM.
+    let dm = mallory.start_dm(&alice.profile().await.card, "hi").await.unwrap();
+    eventually("request arrives", || async { !alice.conversations().await.2.is_empty() }).await;
+    let req = alice.conversations().await.2.remove(0);
+    alice.accept_dm(&req.id).await.unwrap();
+    for c in [&alice, &mallory] {
+        eventually("both in the DM", || async { c.conversations().await.0.iter().any(|s| s.id == dm && s.status == "active" && s.peer.is_some()) }).await;
+    }
+    let mallory_dm_id = my_id(&mallory, &dm).await;
+
+    // Bob's keys: his community persona from the community's ledger, his
+    // home persona from his card.
+    let (_, community_ops) = ledger_of(&mallory, &conv).await;
+    let bob_vk = community_ops
+        .iter()
+        .find(|o| hex::encode(o.author_id()) == bob_id)
+        .map(|o| o.op.author.clone())
+        .or_else(|| {
+            community_ops.iter().find_map(|o| match &o.op.kind {
+                OpKind::Join { member, .. } if hex::encode(member.id()) == bob_id => Some(member.clone()),
+                _ => None,
+            })
+        })
+        .expect("INCONCLUSIVE: bob's key is not in the community ledger");
+    let bob_card = bob.profile().await.card;
+    let bob_home = ContactCard::decode(&bob_card).unwrap().body.vk;
+
+    // Mallory writes both into the DM's ledger.
+    let persona = persona_in(&mallory, &root, &dm).await;
+    let (mut l, _) = ledger_of(&mallory, &dm).await;
+    let invite: [u8; 16] = umbra_crypto::random_bytes();
+    let (a, _) = l.author(&persona.sig, OpKind::CreateInvite { id: invite, secret: [7; 32], max_uses: 5, expires_ts: now() + 3_600_000 }, now());
+    let (b, _) = l.author(&persona.sig, OpKind::Join { member: bob_vk, display_name: "bob".into(), invite }, now());
+    let (c, _) = l.author(&persona.sig, OpKind::Join { member: bob_home, display_name: "bob".into(), invite }, now());
+    mallory.debug_send_app(&dm, AppBody::Ledger(vec![a, b, c]), None, None).await.unwrap();
+    let written = within(Duration::from_secs(20), || async { alice.community(&dm).await.is_ok_and(|c| c.members.len() > 2) }).await;
+    eprintln!("b05: third party written into alice's copy of the DM: {written}");
+
+    // Alice messages Bob from the community, and befriends him by card.
+    let to_bob = alice.message_member(&conv, &bob_id, false, "hello bob").await.unwrap();
+    assert_ne!(to_bob, dm, "a message to bob went into mallory's DM, because mallory wrote bob into it");
+    let friend = alice.add_friend(&bob_card).await.unwrap();
+    assert_ne!(friend, dm, "a friend request to bob went into mallory's DM, because mallory wrote bob into it");
+    let peer = alice.conversations().await.0.into_iter().find(|s| s.id == dm).and_then(|s| s.peer);
+    assert_eq!(peer.as_deref(), Some(mallory_dm_id.as_str()), "the DM shows someone other than the person it was opened with");
+}
+
 // ================================================================= C-DM-03 (encrypted group)
 
 /// One party of a DM forces a third person's device into the DM's encrypted

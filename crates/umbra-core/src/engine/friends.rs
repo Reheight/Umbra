@@ -561,8 +561,13 @@ impl Core {
                 return Err(CoreError::BadInput("that's you".into()));
             }
             let m = s.members.get(&to).ok_or(CoreError::NotFound("member"))?;
+            // Only a DM in which they proved who they are with their card:
+            // anyone can write someone else's key into a DM's ledger.
             let existing = st.convs.values().find(|d| {
-                d.rec.is_dm && d.rec.status == ConvStatus::Active && d.ledger.state().is_some_and(|ds| ds.members.contains_key(&to))
+                d.rec.is_dm
+                    && d.rec.status == ConvStatus::Active
+                    && d.ledger.state().is_some_and(|ds| ds.members.contains_key(&to))
+                    && self.has_card(&d.rec.id, &to)
             });
             if let Some(d) = existing {
                 let dm = d.rec.id;
@@ -696,6 +701,7 @@ impl Core {
                     d.rec.is_dm
                         && d.rec.status == ConvStatus::Active
                         && d.ledger.state().is_some_and(|s| s.members.contains_key(&card.body.vk.id()))
+                        && self.has_card(&d.rec.id, &card.body.vk.id())
                 })
                 .map(|d| d.rec.id)
         };

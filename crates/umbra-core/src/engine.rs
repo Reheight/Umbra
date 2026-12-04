@@ -2647,7 +2647,14 @@ impl Core {
                     c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
                 Self::mark_keys(c, &mut channels);
                 let me = c.my_id();
-                let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| s.members.keys().find(|m| **m != me).copied());
+                // The person whose card we hold, not whoever sorts first.
+                let peer = c.ledger.state().filter(|s| s.is_dm).and_then(|s| {
+                    let others: Vec<MemberId> = s.members.keys().filter(|m| **m != me).copied().collect();
+                    self.dm_card(&c.rec.id, &me)
+                        .map(|k| k.body.vk.id())
+                        .filter(|id| s.members.contains_key(id))
+                        .or_else(|| if let [only] = others[..] { Some(only) } else { None })
+                });
                 let name = if c.rec.is_dm && peer.is_none() {
                     self.friend_name(&c.rec.id)
                         .or_else(|| self.dm_card(&c.rec.id, &me).map(|k| k.body.display_name))
