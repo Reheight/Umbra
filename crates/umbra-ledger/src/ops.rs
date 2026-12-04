@@ -285,6 +285,41 @@ pub const MAX_EMOJI_ANIMATED: usize = 128 * 1024;
 /// Custom emojis one community may hold.
 pub const MAX_EMOJIS: usize = 100;
 
+/// Longest name (community, channel, category, role, nickname, display
+/// name), in characters. Shown names are cut shorter still.
+pub const MAX_NAME_CHARS: usize = 100;
+/// Longest channel topic or moderation reason, in characters.
+pub const MAX_TEXT_CHARS: usize = 1024;
+/// Longest community rules, in characters.
+pub const MAX_RULES_CHARS: usize = 8000;
+/// Longest role icon, in characters.
+pub const MAX_ROLE_ICON_CHARS: usize = 32;
+/// Most relays or blocklists a community may name.
+pub const MAX_URLS: usize = 16;
+/// Longest relay address, in bytes.
+pub const MAX_RELAY_URL: usize = 512;
+/// Longest blocklist address, in bytes.
+pub const MAX_BLOCKLIST_URL: usize = 1024;
+
+/// Whether `s` is at most `max` characters.
+pub fn fits(s: &str, max: usize) -> bool {
+    s.len() <= max || (s.len() <= max * 4 && s.chars().count() <= max)
+}
+
+/// An http(s) address with a host, no spaces or control characters, at most
+/// `max` bytes. The app checks more before dialling one.
+pub fn valid_url(url: &str, max: usize) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &url[8..]
+    } else if lower.starts_with("http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    url.len() <= max && !rest.is_empty() && !rest.starts_with('/') && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// A custom emoji's id: derived from its image, so anyone holding the bytes
 /// can check they belong to the id.
 pub type EmojiId = [u8; 16];
@@ -361,6 +396,46 @@ impl Action {
             | MoveChannel { .. }
             | SetOverwrite { .. }
             | ClearOverwrite { .. } => Perms::MANAGE_CHANNELS,
+        }
+    }
+
+    /// Whether the action's text and lists are within the limits every
+    /// member holds it to. Depends on the action alone.
+    pub fn check_limits(&self) -> Result<(), &'static str> {
+        use Action::*;
+        let name = |s: &str| if fits(s, MAX_NAME_CHARS) { Ok(()) } else { Err("that name is too long") };
+        let text = |s: &str| if fits(s, MAX_TEXT_CHARS) { Ok(()) } else { Err("that text is too long") };
+        let urls = |v: &[String], max: usize| {
+            if v.len() > MAX_URLS {
+                Err("at most 16 addresses")
+            } else if v.iter().any(|u| !valid_url(u, max)) {
+                Err("not an http(s) address")
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            CreateChannel { name: n, topic, category, .. } | EditChannel { name: n, topic, category, .. } => {
+                name(n)?;
+                name(category)?;
+                text(topic)
+            }
+            CreateChannelIn { name: n, topic, .. } | EditChannelInfo { name: n, topic, .. } => {
+                name(n)?;
+                text(topic)
+            }
+            CreateRole { name: n, .. }
+            | EditRole { name: n, .. }
+            | Rename { name: n }
+            | CreateCategory { name: n, .. }
+            | EditCategory { name: n, .. }
+            | SetNickname { nick: n, .. } => name(n),
+            Kick { reason, .. } | Ban { reason, .. } | Timeout { reason, .. } | DeleteMessage { reason, .. } => text(reason),
+            SetRules { rules } => if fits(rules, MAX_RULES_CHARS) { Ok(()) } else { Err("the rules are too long") },
+            SetRoleStyle { icon, .. } => if fits(icon, MAX_ROLE_ICON_CHARS) { Ok(()) } else { Err("that role icon is too long") },
+            SetRelays { relays } => urls(relays, MAX_RELAY_URL),
+            SetBlocklists { lists } => urls(lists, MAX_BLOCKLIST_URL),
+            _ => Ok(()),
         }
     }
 

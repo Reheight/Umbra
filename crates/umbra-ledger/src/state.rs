@@ -700,6 +700,9 @@ impl State {
         match &sop.op.kind {
             OpKind::Genesis { .. } => unreachable!(),
             OpKind::Join { member, display_name, invite } => {
+                if !crate::fits(display_name, crate::MAX_NAME_CHARS) {
+                    return Err(Reject::Invalid("that name is too long"));
+                }
                 if !self.perms(&author).contains(Perms::INVITE) {
                     return Err(Reject::MissingPerm(Perms::INVITE));
                 }
@@ -742,6 +745,9 @@ impl State {
                 effects.push(Effect::AccessChanged);
             }
             OpKind::SetProfile { display_name } => {
+                if !crate::fits(display_name, crate::MAX_NAME_CHARS) {
+                    return Err(Reject::Invalid("that name is too long"));
+                }
                 self.members.get_mut(&author).ok_or(Reject::NotMember)?.display_name = sanitize_name(display_name);
             }
             OpKind::CreateInvite { id, secret, max_uses, expires_ts } => {
@@ -767,6 +773,7 @@ impl State {
                 self.invites.remove(id);
             }
             OpKind::Act(action) => {
+                action.check_limits().map_err(Reject::Invalid)?;
                 if self.is_timed_out(&author, ts) {
                     return Err(Reject::TimedOut);
                 }

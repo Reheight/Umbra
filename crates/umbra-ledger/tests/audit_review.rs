@@ -178,3 +178,55 @@ fn timeout_cap_and_icon_format_are_enforced_by_the_ledger() {
         assert_eq!(c.act(None, Action::SetIcon { icon: good.to_vec() }), None, "rejected {good:?}");
     }
 }
+
+// ================================================================ C-LEDGER-15 (free text, relays, blocklists)
+
+#[test]
+fn free_text_relays_and_blocklists_are_capped_by_the_ledger() {
+    let mut c = C::new(1);
+    let m = C::id(Some(0));
+    let g = c.general();
+    let long = |n: usize| "é".repeat(n);
+    let too_long = [
+        Action::Rename { name: long(101) },
+        Action::SetRules { rules: "x".repeat(8001) },
+        Action::CreateRole { id: [3; 16], name: long(101), color: 0, perms: Perms::empty() },
+        Action::SetNickname { member: m, nick: long(101) },
+        Action::CreateCategory { id: [4; 16], name: long(101) },
+        Action::EditChannelInfo { id: g, name: "ok".into(), topic: long(1025) },
+        Action::CreateChannelIn { id: [5; 16], name: long(101), kind: ChannelKind::Text, topic: String::new(), category: None },
+        Action::CreateChannel { id: [6; 16], name: "ok".into(), kind: ChannelKind::Text, topic: String::new(), category: long(101) },
+        Action::Timeout { member: m, until_ts: c.t + DAY, reason: long(1025) },
+        Action::DeleteMessage { channel: g, message: [1; 16], reason: long(1025) },
+        Action::SetRelays { relays: vec!["file:///etc/passwd".into()] },
+        Action::SetRelays { relays: vec!["javascript:alert(1)".into()] },
+        Action::SetRelays { relays: vec![format!("https://{}", "a".repeat(600))] },
+        Action::SetRelays { relays: (0..17).map(|i| format!("https://r{i}.example")).collect() },
+        Action::SetBlocklists { lists: vec!["ftp://lists.example/x".into()] },
+        Action::SetBlocklists { lists: vec!["https://".into()] },
+        Action::Ban { member: m, reason: long(1025) },
+    ];
+    for a in too_long {
+        let before = c.st().digest();
+        let n = format!("{a:?}").chars().take(80).collect::<String>();
+        assert!(c.act(None, a).is_some() && c.st().digest() == before, "accepted: {n}");
+    }
+    let r = c.op(Some(0), OpKind::SetProfile { display_name: long(101) });
+    assert!(r.is_some(), "SetProfile with a 101-character name accepted");
+    // At the limits, all fine.
+    let ok = [
+        Action::Rename { name: long(100) },
+        Action::SetRules { rules: "é".repeat(8000) },
+        Action::SetNickname { member: m, nick: long(100) },
+        Action::EditChannelInfo { id: g, name: "ok".into(), topic: long(1024) },
+        Action::SetRelays { relays: (0..16).map(|i| format!("https://r{i}.example:7700/")).collect() },
+        Action::SetRelays { relays: vec!["http://127.0.0.1:7700".into()] },
+        Action::SetBlocklists { lists: vec!["https://lists.example/block.txt".into()] },
+        Action::SetBlocklists { lists: vec![] },
+        Action::Kick { member: m, reason: long(1024) },
+    ];
+    for a in ok {
+        let n = format!("{a:?}").chars().take(80).collect::<String>();
+        assert_eq!(c.act(None, a), None, "rejected: {n}");
+    }
+}
