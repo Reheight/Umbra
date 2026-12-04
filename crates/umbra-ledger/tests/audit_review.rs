@@ -337,3 +337,44 @@ fn b11_a_timed_out_member_cannot_admit_anyone() {
     // Someone not timed out still can.
     assert_eq!(c.op(Some(1), OpKind::Join { member: newcomer, display_name: "n".into(), invite: INV }), None);
 }
+
+// ================================================================ B-01 (ledger part)
+
+#[test]
+fn b01_a_snapshot_at_the_lamport_limit_is_refused() {
+    let owner = &keys()[0];
+    let (l, genesis) = Ledger::found(
+        owner,
+        COMM,
+        Founding { name: "T".into(), model: GovModel::FounderLed, founder_name: "owner".into(), relays: vec![], is_dm: false },
+        T0,
+    );
+    // An owner-signed spine whose checkpoint sits at u64::MAX, signing a
+    // state that matches it.
+    let mut state = State::genesis(&genesis).unwrap();
+    state.proto = PROTO_V4;
+    let op = |parents: Vec<OpHash>, lamport: u64, kind: OpKind| {
+        Op { community: COMM, parents, lamport, ts: T0 + 1, author: owner.verifying_key().clone(), kind }.sign(owner)
+    };
+    let up = op(vec![genesis.hash()], u64::MAX - 1, OpKind::Upgrade { proto: PROTO_V4 });
+    let cp = op(vec![up.hash()], u64::MAX, OpKind::Checkpoint { prev: up.hash(), state_hash: state.digest() });
+    let snap = Snapshot { spine: vec![genesis, up, cp], state };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(mut p) = Ledger::from_snapshot(COMM, l.genesis_hash(), snap, true) else { return true };
+        // Accepted: authoring on it must at least not overflow.
+        let _ = p.author_checked(owner, OpKind::SetProfile { display_name: "x".into() }, T0 + 10);
+        false
+    }));
+    assert_eq!(r.ok(), Some(true), "a snapshot at lamport u64::MAX was taken (and authoring on it panicked or was refused)");
+}
+
+#[test]
+fn b01_an_op_at_the_lamport_limit_is_refused() {
+    let mut c = C::new(0);
+    let owner = &keys()[0];
+    let (parents, _, ts) = c.l.clock(c.t);
+    let sop = Op { community: COMM, parents, lamport: u64::MAX, ts, author: owner.verifying_key().clone(), kind: OpKind::Leave }.sign(owner);
+    assert!(matches!(c.l.insert(sop), Err(LedgerError::BadClock)));
+    // The ledger is still usable.
+    assert_eq!(c.act(None, Action::SetRules { rules: "ok".into() }), None);
+}

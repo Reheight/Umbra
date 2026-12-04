@@ -163,6 +163,10 @@ impl Ledger {
             if sop.op.lamport <= lamport {
                 return Err(Bad("out of order"));
             }
+            // Nothing could be built on it: the next lamport would overflow.
+            if sop.op.lamport == u64::MAX {
+                return Err(Bad("clock at its limit"));
+            }
             lamport = sop.op.lamport;
             if last.is_some() {
                 return Err(Bad("a checkpoint that is not the last op"));
@@ -354,7 +358,8 @@ impl Ledger {
             .iter()
             .filter_map(|p| self.clocks.get(p))
             .fold((0u64, 0u64), |(l, t), (pl, pt)| (l.max(*pl), t.max(*pt)));
-        (parents, lamport + 1, ts.max(now_ms))
+        // No held op has lamport u64::MAX (see `add_ready`), so this never saturates.
+        (parents, lamport.saturating_add(1), ts.max(now_ms))
     }
 
     fn build(&self, key: &HybridSigningKey, kind: OpKind, now_ms: u64) -> SignedOp {
@@ -465,8 +470,10 @@ impl Ledger {
         let is_root = sop.op.parents.is_empty();
         let (max_l, max_t) =
             sop.op.parents.iter().map(|p| self.clocks[p]).fold((0, 0), |(l, t), (pl, pt)| (l.max(pl), t.max(pt)));
-        let expected_l = if is_root { 0 } else { max_l + 1 };
-        if sop.op.lamport != expected_l || sop.op.ts < max_t {
+        let expected_l = if is_root { Some(0) } else { max_l.checked_add(1) };
+        // An op at u64::MAX could never have a child: refuse it, so that
+        // authoring on top of what is held never overflows.
+        if Some(sop.op.lamport) != expected_l || sop.op.lamport == u64::MAX || sop.op.ts < max_t {
             return Err(LedgerError::BadClock);
         }
         if is_root && (!matches!(sop.op.kind, OpKind::Genesis { .. }) || self.base.is_some()) {
