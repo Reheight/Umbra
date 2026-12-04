@@ -284,9 +284,9 @@ fn c_store_04_require_key_removes_other_slots_and_passphrase_alone_fails() {
     let (dev, key) = {
         let s = Store::open(&p, "pw", P).unwrap();
         s.put_raw("x", b"y").unwrap();
-        let dev = s.add_slot("dev", SlotParams::Device { account: "acct".into() }, &dev_secret).unwrap();
+        let dev = s.add_slot("pw", "dev", SlotParams::Device { account: "acct".into() }, &dev_secret).unwrap();
         let key = s
-            .add_slot("key", SlotParams::Fido2 { credential_id: vec![1, 2, 3], salt: [5; 32], rp_id: "umbra".into() }, &key_secret)
+            .add_slot("pw", "key", SlotParams::Fido2 { credential_id: vec![1, 2, 3], salt: [5; 32], rp_id: "umbra".into() }, &key_secret)
             .unwrap();
         // Both work standalone before require_key.
         s.require_key("pw", P, key, &key_secret).unwrap();
@@ -317,7 +317,7 @@ fn c_store_05_old_passphrase_stops_working_after_change() {
     {
         let s = Store::open(&p, "old-pass", P).unwrap();
         s.put_raw("x", b"y").unwrap();
-        s.change_passphrase("new-pass", P).unwrap();
+        s.change_passphrase("old-pass", "new-pass", P).unwrap();
     }
     assert!(Store::open(&p, "old-pass", P).is_err(), "old passphrase still opens after change_passphrase");
     let s = Store::open(&p, "new-pass", P).unwrap();
@@ -329,7 +329,7 @@ fn c_store_05_relax_key_requires_current_passphrase() {
     let (_d, p) = fresh();
     let key_secret = [0x22u8; 32];
     let s = Store::open(&p, "pw", P).unwrap();
-    let key = s.add_slot("key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
+    let key = s.add_slot("pw", "key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
     s.require_key("pw", P, key, &key_secret).unwrap();
     assert!(s.relax_key("wrong", P, Some(&key_secret)).is_err(), "relax_key accepted a wrong passphrase (it re-wraps under it and drops the key requirement)");
     assert!(s.relax_key("wrong", P, None).is_err(), "relax_key (drop key) accepted a wrong passphrase");
@@ -343,9 +343,9 @@ fn c_store_05_change_passphrase_requires_key_when_required() {
     let (_d, p) = fresh();
     let key_secret = [0x22u8; 32];
     let s = Store::open(&p, "pw", P).unwrap();
-    let key = s.add_slot("key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
+    let key = s.add_slot("pw", "key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
     s.require_key("pw", P, key, &key_secret).unwrap();
-    let r = s.change_passphrase_with("new", P, Some(&[0x33; 32]));
+    let r = s.change_passphrase_with("pw", "new", P, Some(&[0x33; 32]));
     assert!(r.is_err(), "change_passphrase_with accepted a wrong hardware-key secret");
     drop(s);
     assert!(
@@ -573,7 +573,7 @@ fn c_store_05_require_key_verifies_current_passphrase() {
     {
         let s = Store::open(&p, "pw", P).unwrap();
         s.put_raw("x", b"y").unwrap();
-        let key = s.add_slot("key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
+        let key = s.add_slot("pw", "key", SlotParams::Fido2 { credential_id: vec![1], salt: [5; 32], rp_id: "umbra".into() }, &key_secret).unwrap();
         if s.require_key("wrong", P, key, &key_secret).is_err() {
             return;
         }
