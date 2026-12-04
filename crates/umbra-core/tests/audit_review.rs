@@ -319,6 +319,34 @@ async fn b05_dm_with_someone_written_in_is_not_reused_for_them() {
     assert_eq!(peer.as_deref(), Some(mallory_dm_id.as_str()), "the DM shows someone other than the person it was opened with");
 }
 
+// ================================================================= B-06
+
+/// One member asking for "everything" over and over must not make every
+/// other member send its whole ledger each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b06_ledger_sync_does_not_make_everyone_resend_the_ledger() {
+    let r = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &r.url).await;
+    let bob = client(&dir, "bob", &r.url).await;
+    let carol = client(&dir, "carol", &r.url).await;
+    let mallory = client(&dir, "mallory", &r.url).await;
+    let (conv, general) = found(&alice, &[&bob, &carol, &mallory]).await;
+    flush(&alice, &[&bob, &carol, &mallory], &conv, &general).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    const ASKS: usize = 10;
+    let from = Instant::now();
+    for _ in 0..ASKS {
+        mallory.debug_send_app(&conv, AppBody::LedgerSync { heads: vec![] }, None, None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let posts = r.posts_between(from, Instant::now());
+    let answers = posts.saturating_sub(ASKS);
+    eprintln!("b06: {posts} posts after {ASKS} asks");
+    assert!(answers < ASKS, "{ASKS} empty LedgerSync messages from one member drew {answers} posts from the others");
+}
+
 // ================================================================= C-DM-03 (encrypted group)
 
 /// One party of a DM forces a third person's device into the DM's encrypted

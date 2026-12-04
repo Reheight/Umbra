@@ -116,6 +116,8 @@ pub struct Conv {
     pub pulls: Vec<Pull>,
     /// When each member was last sent earlier messages.
     pub served: HashMap<MemberId, u64>,
+    /// When each member's LedgerSync was last answered.
+    pub synced: HashMap<MemberId, u64>,
     /// Ask for everything after this time, at the next tick.
     pub backfill_from: Option<u64>,
     pub seen_checked: bool,
@@ -197,6 +199,7 @@ impl Conv {
             history_kem: None,
             pulls: Vec::new(),
             served: HashMap::new(),
+            synced: HashMap::new(),
             backfill_from: None,
             seen_checked: false,
             seen_at: 0,

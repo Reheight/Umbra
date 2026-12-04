@@ -134,6 +134,8 @@ const TYPING_LIVE_MS: u64 = 15_000;
 fn typing_is_live(ts: u64, now: u64) -> bool {
     now.saturating_sub(ts) <= TYPING_LIVE_MS && ts.saturating_sub(now) <= TYPING_LIVE_MS
 }
+/// How often one member's LedgerSync is answered by this device, at most.
+const SYNC_ANSWER_GAP_MS: u64 = 15_000;
 /// Shared blocklists: refresh interval, retry after a failure, size limits.
 const BLOCKLIST_REFRESH_MS: u64 = 6 * 3_600_000;
 const BLOCKLIST_RETRY_MS: u64 = 15 * 60_000;
@@ -1802,22 +1804,29 @@ impl Core {
                 outs.extend(self.sync_chans(st, id));
             }
             AppBody::LedgerSync { heads } => {
+                // Upgraded communities catch up with LedgerPull. Before that,
+                // one ask must not make every member send its whole ledger:
+                // a few answer, at most every few seconds per asker, with only
+                // what the asker's heads do not cover.
+                let me = conv.my_id();
+                if !known || sender == me || state.proto >= PROTO_V4 || heads.len() > 64 {
+                    return Handled::Done;
+                }
                 let my_heads: Vec<OpHash> = conv.ledger.heads().copied().collect();
-                if heads != my_heads && known {
-                    let ops: Vec<SignedOp> = conv.ledger.ops().cloned().collect();
-                    // Chunks of at most 200 ops or about 512 KB (emoji images).
-                    let mut chunk = Vec::new();
-                    let mut size = 0;
-                    for (i, op) in ops.iter().enumerate() {
-                        size += op.encode().len();
-                        chunk.push(op.clone());
-                        if chunk.len() >= 200 || size >= 512 * 1024 || i + 1 == ops.len() {
-                            if let Ok(o) = self.send_app(st, id, AppBody::Ledger(std::mem::take(&mut chunk))) {
-                                outs.push(o);
-                            }
-                            size = 0;
-                        }
-                    }
+                let answerers = state.members.len().div_ceil(3).max(1);
+                let chosen = (umbra_crypto::hash(&[&me, &msg.id])[0] as usize).is_multiple_of(answerers);
+                let now = now_ms();
+                let recent = conv.synced.get(&sender).is_some_and(|t| now.saturating_sub(*t) < SYNC_ANSWER_GAP_MS);
+                if heads == my_heads || !chosen || recent {
+                    return Handled::Done;
+                }
+                if conv.synced.len() >= 1024 {
+                    conv.synced.retain(|_, t| now.saturating_sub(*t) < SYNC_ANSWER_GAP_MS);
+                }
+                conv.synced.insert(sender, now);
+                let ops: Vec<SignedOp> = conv.ledger.missing_for(&heads).into_iter().cloned().collect();
+                if !ops.is_empty() {
+                    self.send_ops(st, id, ops, outs);
                 }
             }
             AppBody::RotateRouting { secret, from_period } => {
