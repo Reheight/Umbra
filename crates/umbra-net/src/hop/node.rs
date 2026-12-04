@@ -137,6 +137,36 @@ pub struct Node {
     extended: AtomicU64,
     exits: AtomicU64,
     cells: AtomicU64,
+    /// Circuit openings already seen under this node's key.
+    seen: parking_lot::Mutex<SeenCreates>,
+}
+
+/// Most circuit openings remembered. The layer keys come from the opening
+/// alone, so a recorded one sent again would rebuild a circuit with the same
+/// keys and counters: it is refused while remembered. The oldest are
+/// forgotten first; the key itself lasts only until the node stops.
+const SEEN_CREATES: usize = 1 << 18;
+
+#[derive(Default)]
+struct SeenCreates {
+    set: HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl SeenCreates {
+    /// Remember `h`; false if it was already remembered.
+    fn insert(&mut self, h: [u8; 32]) -> bool {
+        if !self.set.insert(h) {
+            return false;
+        }
+        self.order.push_back(h);
+        if self.order.len() > SEEN_CREATES
+            && let Some(old) = self.order.pop_front()
+        {
+            self.set.remove(&old);
+        }
+        true
+    }
 }
 
 enum ExitEvent {
@@ -247,6 +277,7 @@ impl Node {
             extended: AtomicU64::new(0),
             exits: AtomicU64::new(0),
             cells: AtomicU64::new(0),
+            seen: parking_lot::Mutex::new(SeenCreates::default()),
         })
     }
 
@@ -317,6 +348,9 @@ impl Node {
         let (mut r, mut w) = tokio::io::split(io);
         let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_cell(&mut r)).await.map_err(|_| HopError::Timeout)??;
         let Cell::Create(create) = first else { return Err(HopError::Protocol) };
+        if !self.seen.lock().insert(umbra_crypto::hash(&[b"umbra-hop-create-seen", &create])) {
+            return Err(HopError::Refused("circuit opening replayed"));
+        }
         let keys = onion::accept(&self.onion, &create).map_err(|_| HopError::Handshake)?;
         write_cell(&mut w, &Cell::Created(*keys.confirm())).await?;
         self.circuits.fetch_add(1, Ordering::Relaxed);
