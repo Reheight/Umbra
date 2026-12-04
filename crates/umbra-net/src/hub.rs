@@ -353,10 +353,20 @@ impl Drop for Inner {
 async fn catch_up(inner: &Inner, client: &RelayClient, mailboxes: &[MailboxId]) -> Result<(), RelayError> {
     let mut cursors: HashMap<MailboxId, u64> =
         mailboxes.iter().map(|m| (*m, (inner.cursors)(&client.base, m))).collect();
+    // Fewer blobs per answer if a relay's answers run past what this client
+    // reads (an older relay that does not stop at a byte budget).
+    let mut limit = 1000;
     for chunk in mailboxes.chunks(256) {
         loop {
-            let req = FetchRequest { wants: chunk.iter().map(|m| (*m, cursors[m])).collect(), limit: 1000 };
-            let resp = client.fetch(&req).await?;
+            let req = FetchRequest { wants: chunk.iter().map(|m| (*m, cursors[m])).collect(), limit };
+            let resp = match client.fetch(&req).await {
+                Ok(r) => r,
+                Err(RelayError::TooLarge(_)) if limit > 1 => {
+                    limit = (limit / 8).max(1);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             for b in resp.blobs {
                 let c = cursors.get_mut(&b.mailbox).expect("requested");
                 *c = (*c).max(b.seq);

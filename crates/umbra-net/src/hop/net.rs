@@ -603,7 +603,7 @@ async fn public_ip(http: &reqwest::Client, relay: &str) -> Result<IpAddr, RelayE
     if !r.status().is_success() {
         return Err(RelayError::Status(r.status().as_u16()));
     }
-    r.json::<Ip>().await?.ip.parse().map_err(|_| RelayError::Url("the relay gave no address".into()))
+    crate::relay::json_capped::<Ip>(r, 4096).await?.ip.parse().map_err(|_| RelayError::Url("the relay gave no address".into()))
 }
 
 /// List this device's node with every relay in use, and keep it listed.
