@@ -12,6 +12,7 @@
 //! reporting member) to meet their own legal duties without being able to read
 //! anything.
 
+pub mod gateway;
 pub mod media;
 pub mod stun;
 
@@ -524,8 +525,17 @@ pub fn router(relay: Shared) -> Router {
 /// Serve the relay on `listener` until `Relay::shutdown` is called. Records
 /// callers' addresses for `/v1/ip` (never stored).
 pub async fn serve(listener: tokio::net::TcpListener, relay: Shared) -> std::io::Result<()> {
+    serve_with(listener, relay, false).await
+}
+
+/// [`serve`], with the [`gateway`] to plain-http relays when `gateway`.
+pub async fn serve_with(listener: tokio::net::TcpListener, relay: Shared, gateway: bool) -> std::io::Result<()> {
     let r2 = relay.clone();
-    axum::serve(listener, router(relay).into_make_service_with_connect_info::<SocketAddr>())
+    let mut app = router(relay);
+    if gateway {
+        app = app.merge(gateway::router());
+    }
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move { r2.stopped().await })
         .await
 }

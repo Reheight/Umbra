@@ -62,6 +62,10 @@ services:
       # TURN relays from this UDP range; the same range is published below.
       - UMBRA_RELAY_TURN_MIN_PORT=${UMBRA_RELAY_TURN_MIN_PORT:-49152}
       - UMBRA_RELAY_TURN_MAX_PORT=${UMBRA_RELAY_TURN_MAX_PORT:-49407}
+      # Browsers cannot open plain http:// relays from an https page, so this
+      # relay forwards the web app to them (relays hosted from the desktop
+      # app are plain http). Only the relay API, only to public addresses.
+      - UMBRA_RELAY_GATEWAY=${UMBRA_RELAY_GATEWAY:-true}
       - RUST_LOG=${RUST_LOG:-info}
     ports:
       - "3478:3478/udp"

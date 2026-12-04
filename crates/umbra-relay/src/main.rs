@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 use umbra_relay::{
     Relay, RelayConfig,
     media::{SfuConfig, TurnConfig},
-    serve, spawn_gc,
+    serve_with, spawn_gc,
 };
 
 /// Umbra relay: stores opaque ciphertext under rotating mailbox IDs.
@@ -70,6 +70,12 @@ struct Args {
     /// header is ignored. Never list a range that clients can connect from.
     #[arg(long, env = "UMBRA_RELAY_TRUSTED_PROXIES", value_delimiter = ',')]
     trusted_proxies: Vec<umbra_relay::Cidr>,
+    /// Forward browsers to relays that speak only plain http (as relays
+    /// hosted from the desktop app do), at /v1/via/<host:port>/v1/... . A
+    /// page served over https cannot reach those itself. Only the relay API
+    /// is forwarded, and only to public addresses.
+    #[arg(long, env = "UMBRA_RELAY_GATEWAY")]
+    gateway: bool,
 }
 
 /// The storage cap for an in-memory relay when none is given (as the desktop
@@ -136,7 +142,10 @@ async fn main() -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         r2.shutdown().await;
     });
-    serve(listener, relay).await?;
+    if a.gateway {
+        tracing::info!("forwarding to plain-http relays for browsers at /v1/via/");
+    }
+    serve_with(listener, relay, a.gateway).await?;
     Ok(())
 }
 

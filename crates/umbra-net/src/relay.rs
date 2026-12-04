@@ -233,12 +233,43 @@ pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> 
     Ok(reqwest::Client::new())
 }
 
+/// In a browser, a page served over https may not open plain `http://`
+/// addresses, and relays hosted from the desktop app have no certificate. The
+/// server the web edition comes from forwards to them instead, at
+/// `<origin>/v1/via/<host:port>`; this is that address for `base`, or `None`
+/// when `base` can be reached as it is.
+#[cfg(target_arch = "wasm32")]
+pub fn gateway_for(base: &str) -> Option<String> {
+    let u = url::Url::parse(base).ok()?;
+    if u.scheme() != "http" || !matches!(u.path(), "" | "/") {
+        return None;
+    }
+    let host = u.host_str()?;
+    let bare = host.trim_matches(['[', ']']);
+    if bare == "localhost" || bare.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return None;
+    }
+    let loc = js_sys::Reflect::get(&js_sys::global(), &"location".into()).ok()?;
+    let origin = js_sys::Reflect::get(&loc, &"origin".into()).ok()?.as_string()?;
+    if !origin.starts_with("https://") {
+        return None;
+    }
+    let target = format!("{host}:{}", u.port_or_known_default()?).replace('[', "%5B").replace(']', "%5D");
+    Some(format!("{origin}/v1/via/{target}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gateway_for(_base: &str) -> Option<String> {
+    None
+}
+
 #[derive(Clone)]
 pub struct RelayClient {
     /// The relay's address as communities name it.
     pub base: String,
-    /// Where requests actually go: `base`, or for a relay on this computer
-    /// its loopback address.
+    /// Where requests actually go: `base`; for a relay on this computer its
+    /// loopback address; in a browser, for a plain-http relay, the page's
+    /// own server's gateway to it ([`gateway_for`]).
     dial: String,
     http: reqwest::Client,
     socks5: Option<String>,
@@ -247,7 +278,8 @@ pub struct RelayClient {
 impl RelayClient {
     pub fn new(base: &str, http: reqwest::Client, socks5: Option<String>) -> Self {
         let base = base.trim_end_matches('/').to_owned();
-        Self { dial: base.clone(), base, http, socks5 }
+        let dial = gateway_for(&base).unwrap_or_else(|| base.clone());
+        Self { dial, base, http, socks5 }
     }
 
     /// Send requests to `dial` instead (a relay this computer hosts, reached
