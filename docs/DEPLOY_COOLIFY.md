@@ -63,6 +63,8 @@ If `/v1/ip` shows a `10.x`, `172.x` or `192.168.x` address, a proxy in front is 
 
 Open `https://chat.example.org` in a browser to use the web edition.
 
+If the deploy fails with `port is already allocated`, another app on the server already uses that port. The web service publishes none under Coolify; for the UDP ports above, change the TURN range with `UMBRA_RELAY_TURN_MIN_PORT`/`_MAX_PORT`, or stop whatever else holds 3478 or 7701.
+
 ## Backups
 
 The relay keeps everything in the `relay-data` volume (`/data/relay.db`). It only holds ciphertext that expires after the TTL, so losing it loses undelivered messages and nothing else. Back it up with Coolify's volume backups if you want to keep them.
@@ -90,4 +92,4 @@ The relay only uses the client address for `/v1/ip` (a "what is my IP" helper) a
 docker compose up -d --build
 ```
 
-Then put any TLS reverse proxy in front of `127.0.0.1:8080` (the port is only published on loopback by default). It must pass WebSockets and set `X-Forwarded-For`. If the proxy runs on another machine, set `UMBRA_WEB_PORT=8080` and let only that proxy reach it. Where Docker rewrites the source of published ports (Docker Desktop, or the userland proxy), every direct caller looks like a private address, so it could claim any address in `X-Forwarded-For`. Browsers require HTTPS for the web edition's storage and crypto, except on `localhost`.
+Plain `docker compose` also loads `docker-compose.override.yml`, which publishes the web service on `127.0.0.1:8080` (Coolify uses only `docker-compose.yml`, so it publishes no web port and cannot clash with other apps on the server). Put any TLS reverse proxy in front of it. It must pass WebSockets and set `X-Forwarded-For`. If the proxy runs on another machine, set `UMBRA_WEB_PORT=8080` and let only that proxy reach it. Where Docker rewrites the source of published ports (Docker Desktop, or the userland proxy), every direct caller looks like a private address, so it could claim any address in `X-Forwarded-For`. Browsers require HTTPS for the web edition's storage and crypto, except on `localhost`.

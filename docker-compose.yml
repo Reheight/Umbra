@@ -10,8 +10,9 @@
 # Coolify: create a "Docker Compose" resource from this repository and give
 # the web service an https:// domain. See docs/DEPLOY_COOLIFY.md.
 #
-# Plain Docker: docker compose up -d --build, then put a TLS proxy in front
-# of 127.0.0.1:8080.
+# Plain Docker: docker compose up -d --build (which also loads
+# docker-compose.override.yml), then put a TLS proxy in front of
+# 127.0.0.1:8080.
 
 services:
   web:
@@ -22,10 +23,12 @@ services:
     environment:
       # Coolify routes the domain you give this service to port 8080.
       - SERVICE_FQDN_WEB_8080
-    ports:
-      # For plain Docker, on loopback only so just a proxy on this host can
-      # reach it. Coolify routes through its own proxy and ignores this.
-      - "${UMBRA_WEB_PORT:-127.0.0.1:8080}:8080"
+    # No host port here: Coolify's proxy reaches the container over Docker's
+    # network, and a published port would clash with anything else on the
+    # server using it. Plain `docker compose` also loads
+    # docker-compose.override.yml, which publishes it on 127.0.0.1:8080.
+    expose:
+      - "8080"
     depends_on:
       relay:
         condition: service_healthy

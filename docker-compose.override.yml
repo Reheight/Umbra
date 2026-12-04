@@ -1,0 +1,11 @@
+# Loaded automatically by plain `docker compose up`, not by Coolify (which
+# uses only docker-compose.yml and routes through its own proxy).
+#
+# Publishes the web service on loopback, so only a TLS proxy on this host
+# can reach it. Set UMBRA_WEB_PORT=8080 to publish it on every interface
+# when the proxy runs on another machine.
+
+services:
+  web:
+    ports:
+      - "${UMBRA_WEB_PORT:-127.0.0.1:8080}:8080"
