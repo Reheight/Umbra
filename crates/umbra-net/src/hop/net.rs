@@ -402,7 +402,7 @@ impl HopNet {
                 for r in relays {
                     let c = RelayClient::new(&r, http.clone(), None);
                     if let Ok(info) = c.info().await {
-                        let _ = c.announce_node(node.descriptor(&addr).into(), true, info.pow_bits.min(28)).await;
+                        let _ = c.announce_node(node.descriptor(&addr).into(), true, info.pow_bits).await;
                     }
                 }
             });
@@ -639,7 +639,7 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
                     }
                 };
                 tried = Some(addr.clone());
-                client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits.min(28)).await?;
+                client.announce_node(node.descriptor(&addr).into(), false, info.pow_bits).await?;
                 Ok(addr)
             }
             .await;

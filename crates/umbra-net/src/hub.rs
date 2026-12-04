@@ -227,7 +227,7 @@ impl NetHub {
         if let Some(b) = *cache.lock() {
             return Ok(b);
         }
-        let b = client.info().await?.pow_bits.min(28);
+        let b = client.info().await?.pow_bits;
         *cache.lock() = Some(b);
         Ok(b)
     }
@@ -237,7 +237,7 @@ impl NetHub {
         self.check_open()?;
         let (client, cache) = self.client(relay);
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits.min(28));
+        *cache.lock() = Some(info.pow_bits);
         Ok(info)
     }
 
@@ -248,8 +248,8 @@ impl NetHub {
         let (client, cache) = self.client(relay);
         let host = client.media_host().ok_or_else(|| RelayError::Url("not reachable for media".into()))?;
         let info = client.info().await?;
-        *cache.lock() = Some(info.pow_bits.min(28));
-        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits.min(28)).await?) } else { None };
+        *cache.lock() = Some(info.pow_bits);
+        let creds = if info.turn { Some(client.turn_credentials(info.pow_bits).await?) } else { None };
         Ok((host, creds, info.sfu))
     }
 
@@ -388,7 +388,7 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow_bits: Arc<Mutex<
     loop {
         let result: Result<(), RelayError> = async {
             if pow_bits.lock().is_none() {
-                *pow_bits.lock() = Some(client.info().await?.pow_bits.min(28));
+                *pow_bits.lock() = Some(client.info().await?.pow_bits);
             }
             let mut ws = client.connect_ws().await?;
             let mut subscribed: HashSet<MailboxId> = (**mb_rx.borrow_and_update()).clone();
