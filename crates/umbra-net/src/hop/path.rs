@@ -13,7 +13,8 @@ fn network(addr: &str) -> Option<Vec<u8>> {
         Some(rest) => rest.split(']').next()?,
         None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
     };
-    match host.parse::<IpAddr>().ok()? {
+    // An IPv4 address written as IPv4-mapped IPv6 is the same network.
+    match host.parse::<IpAddr>().ok()?.to_canonical() {
         // Loopback addresses (tests, several nodes on one machine) are told
         // apart by the whole address.
         IpAddr::V4(a) if a.is_loopback() => None,
