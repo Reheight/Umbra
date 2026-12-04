@@ -124,6 +124,11 @@ export async function webBackend(): Promise<Backend> {
 	// Ask the browser not to evict this site's data under storage pressure.
 	// (Installed web apps are usually granted this without asking.)
 	navigator.storage?.persist?.().catch(() => {});
+	// Keep the app itself on the device, so it opens offline and at once
+	// (src/service-worker.ts; it never sees relay traffic).
+	navigator.serviceWorker
+		?.register('/service-worker.js', { type: import.meta.env.DEV ? 'module' : 'classic' })
+		.catch(() => {});
 
 	async function local<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T | undefined> {
 		switch (cmd) {

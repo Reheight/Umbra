@@ -186,6 +186,8 @@ $env:UMBRA_DEV_RELAY = 'http://127.0.0.1:7710'; npm --prefix apps/desktop run de
 
 Building it needs the `wasm32-unknown-unknown` target, clang, and `wasm-bindgen-cli` at the version in `Cargo.lock` (`npm run build:wasm` says which). What the browser cannot do is hidden in the app with a reason: the hop network, SOCKS5/Tor, hosting a relay, Windows Hello and hardware keys, the tray and the updater. **The relay sees a web user's IP address**, and the server delivers the app's code on every visit. For those reasons the desktop app stays the private option.
 
+On phones and tablets the web edition is the app: there is no App Store version. The app offers to install itself (iOS: Share → Add to Home Screen; Android and desktop Chromium: Install). Installing gives it its own icon and window. It also keeps the profile from being cleared: Safari can delete a site's data after 7 days without a visit, and other browsers can clear it under storage pressure. A service worker keeps the app shell and engine on the device, so it opens offline; it never handles relay traffic.
+
 `scripts/build.ps1` builds both editions: the web edition (`dist/umbra-web-<version>.zip`) and the Windows installers.
 
 ---

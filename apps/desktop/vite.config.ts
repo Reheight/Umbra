@@ -32,6 +32,9 @@ export default defineConfig(({ mode }) => ({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			// The web edition registers its service worker itself
+			// (src/lib/web/backend.ts); the desktop app must never get one.
+			serviceWorker: { register: false },
 			adapter: adapter(mode === 'web' ? { pages: 'build-web', assets: 'build-web', fallback: 'index.html' } : { fallback: 'index.html' }),
 			// The web edition's Content Security Policy (the desktop app's is in
 			// tauri.conf.json). SvelteKit hashes its own inline bootstrap script

@@ -3,6 +3,8 @@
 	import type { Storage } from '#lib/types.ts';
 	import { fmtBytes } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
+	import { isWeb } from '#lib/backend.ts';
+	import InstallPrompt from '#lib/web/InstallPrompt.svelte';
 
 	const prefs = $derived(app.profile!.prefs);
 	const CAPS: [number, string][] = [
@@ -91,3 +93,7 @@
 		<p class="text-sm text-muted">Measuring…</p>
 	{/if}
 </section>
+
+{#if isWeb}
+	<div class="mt-4"><InstallPrompt variant="panel" /></div>
+{/if}
