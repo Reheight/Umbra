@@ -399,7 +399,7 @@ fn nobody_moderates_a_dm() {
     let mut c = C::dm();
     let chan = c.general();
     let other = c.id(0);
-    let no = Some(Reject::Invalid("no moderation in a direct message"));
+    let no = Some(Reject::Invalid("a direct message has no settings or moderation"));
     assert_eq!(c.act(None, Action::DeleteMessage { channel: chan, message: [1; 16], reason: String::new() }), no);
     assert_eq!(c.act(None, Action::RestoreMessage { channel: chan, message: [1; 16] }), no);
     assert_eq!(c.act(None, Action::Kick { member: other, reason: String::new() }), no);
