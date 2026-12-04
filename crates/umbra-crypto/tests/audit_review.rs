@@ -57,6 +57,26 @@ fn a01_a_members_proposal_does_not_ride_along_in_anothers_commit() {
     assert_eq!(ga.epoch(), gc.epoch());
 }
 
+/// C-STORE-06: Argon2 parameters read from disk are bounded before Argon2
+/// runs, so a hostile slot cannot make an unlock hang.
+#[test]
+fn hostile_argon2_params_are_refused_before_hashing() {
+    use umbra_crypto::kdf::{PassphraseParams, passphrase_key};
+    let salt = [1u8; 16];
+    for p in [
+        PassphraseParams { m_cost_kib: 8, t_cost: 1000, p_cost: 1 },
+        PassphraseParams { m_cost_kib: 8, t_cost: u32::MAX, p_cost: 1 },
+        PassphraseParams { m_cost_kib: u32::MAX, t_cost: 1, p_cost: 1 },
+        PassphraseParams { m_cost_kib: 64 * 1024 * 1024, t_cost: 1, p_cost: 1 },
+        PassphraseParams { m_cost_kib: 4 * 1024 * 1024, t_cost: 1, p_cost: 0xFF_FFFF },
+    ] {
+        let t = std::time::Instant::now();
+        assert!(passphrase_key("pw", &salt, p).is_err(), "hostile params accepted: {p:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+    assert!(passphrase_key("pw", &salt, PassphraseParams::TEST).is_ok());
+}
+
 /// A-05: a Welcome into a group that holds a leaf with a bad identity binding
 /// is refused, and leaves nothing behind: a later, honest Welcome for the
 /// same group id still works.
