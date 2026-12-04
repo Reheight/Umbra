@@ -147,7 +147,15 @@ pub struct Relay {
     /// Hop-network nodes by address, with when each listing runs out. Never
     /// written to disk: the list is rebuilt by the nodes within minutes.
     nodes: Mutex<HashMap<String, (NodeEntry, u64)>>,
+    /// TURN credential requests already answered, with their timestamps,
+    /// for as long as such a request is fresh: one solved stamp buys one
+    /// set of credentials.
+    turn_stamps: Mutex<HashMap<[u8; 16], u64>>,
 }
+
+/// Most TURN credential stamps remembered at once (each is fresh for
+/// `MEDIA_STAMP_WINDOW_SECS`). Past this, requests wait for room.
+const MAX_TURN_STAMPS: usize = 100_000;
 
 /// Most nodes listed at once, and most handed out in one answer.
 const MAX_NODES: usize = 5000;
@@ -202,6 +210,7 @@ impl Relay {
             bytes: AtomicU64::new(bytes as u64),
             stop,
             nodes: Mutex::new(HashMap::new()),
+            turn_stamps: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -593,6 +602,21 @@ async fn turn_creds(State(r): State<Shared>, headers: HeaderMap, body: Bytes) ->
     }
     if !media_pow(&r, &headers, &body).await {
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
+    }
+    // The same solved stamp, sent again within its window, is refused.
+    {
+        let mut seen = r.turn_stamps.lock();
+        let now = Relay::now() as u64;
+        if seen.len() >= MAX_TURN_STAMPS / 2 {
+            seen.retain(|_, t| now.abs_diff(*t) <= MEDIA_STAMP_WINDOW_SECS);
+        }
+        if seen.len() >= MAX_TURN_STAMPS {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let key: [u8; 16] = body[..16].try_into().unwrap_or_default();
+        if seen.insert(key, ts).is_some() {
+            return (StatusCode::CONFLICT, "request already answered").into_response();
+        }
     }
     match turn.credentials() {
         Ok(c) => {
