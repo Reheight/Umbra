@@ -1554,6 +1554,7 @@ fn c_ledger_19_governance_and_voting_have_no_effect() {
 // ================================================================ C-LEDGER-20
 
 #[test]
+#[ignore = "audit L11, accepted: the engine drops ops dated over an hour ahead before the ledger sees them"]
 fn c_ledger_20_future_ts_cannot_extend_timeout_or_poison_clock() {
     let mut c = C::new(3);
     let r = c.role(20, Perms::TIMEOUT);
