@@ -512,13 +512,83 @@ async fn media_pow(r: &Shared, headers: &HeaderMap, body: &Bytes) -> bool {
     ok
 }
 
+/// Whether `caller` may list (or unlist) a node at `ip`.
+///
+/// * Never loopback (except by a caller on this same machine, which is
+///   several clients on one computer or a test), unspecified, link-local
+///   (169.254.169.254 among them), multicast or reserved addresses.
+/// * A node lists the address it calls from.
+/// * A caller on the relay's own network (the computer hosting it, or one
+///   beside it, or a reverse proxy in front) reaches the relay without
+///   passing the router, so may list a public address instead: the router's,
+///   which is where others will reach it. Never another private address,
+///   which would point every client at a machine on the relay's network.
+///
+/// Every listing is then checked by connecting to it.
+fn may_list(caller: Option<IpAddr>, ip: IpAddr) -> Result<(), &'static str> {
+    let ip = ip.to_canonical();
+    let caller = caller.map(|c| c.to_canonical());
+    let never = match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_unspecified() || v.is_link_local() || v.is_multicast() || v.is_broadcast() || o[0] == 0 || o[0] >= 240
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_unspecified() || v.is_multicast() || (s[0] & 0xffc0) == 0xfe80 || (s[..6].iter().all(|x| *x == 0) && !v.is_loopback())
+        }
+    };
+    if never {
+        return Err("that address cannot be listed");
+    }
+    if ip.is_loopback() {
+        return if caller.is_some_and(|c| c.is_loopback()) { Ok(()) } else { Err("a loopback address cannot be listed") };
+    }
+    match caller {
+        Some(c) if c == ip => Ok(()),
+        Some(c) if on_own_network(c) && public(ip) => Ok(()),
+        Some(_) => Err("a node can only list its own address"),
+        // No caller address (embedded without connection info): only public
+        // addresses, and only those that answer.
+        None if public(ip) => Ok(()),
+        None => Err("a node can only list its own address"),
+    }
+}
+
+/// An address on the public internet: not private, shared, loopback,
+/// link-local, documentation or otherwise reserved.
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(on_own_network(ip)
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18))
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            !(on_own_network(ip)
+                || v.is_multicast()
+                || s[..6].iter().all(|x| *x == 0)
+                || (s[0] == 0x2001 && s[1] == 0xdb8)
+                || (s[0] == 0x64 && s[1] == 0xff9b)
+                || s[0] == 0x2002)
+        }
+    }
+}
+
 /// List a hop-network node, renew its listing, or take it off.
 ///
-/// A listing costs proof of work and lasts ten minutes. Where the relay can
-/// see who is calling, a node may only list the address it is calling from,
-/// so nobody can list someone else's machine or fill the list with addresses
-/// they do not hold. (Behind a reverse proxy the relay sees only the proxy,
-/// and this check is skipped.)
+/// A listing costs proof of work and lasts ten minutes. A node may only list
+/// the address it is calling from (see [`may_list`] for a relay's own
+/// network), so nobody can list someone else's machine or fill the list with
+/// addresses they do not hold, and the relay checks the node answers there.
 async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request) -> Response {
     if !r.cfg.nodes {
         return StatusCode::NOT_FOUND.into_response();
@@ -533,15 +603,8 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     if !fresh(a.ts) {
         return (StatusCode::BAD_REQUEST, "clock too far off").into_response();
     }
-    // A caller on the relay's own network (the computer hosting it, or one
-    // beside it) reaches it without passing the router, so its own address
-    // says nothing about the public one others will dial: take its word.
-    let local = caller.is_some_and(on_own_network);
-    if let Some(c) = caller
-        && !local
-        && c != ip
-    {
-        return (StatusCode::FORBIDDEN, "a node can only list its own address").into_response();
+    if let Err(why) = may_list(caller, ip) {
+        return (StatusCode::FORBIDDEN, why).into_response();
     }
     let Some(nonce) = headers.get(POW_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
@@ -552,12 +615,14 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
         return (StatusCode::PRECONDITION_REQUIRED, "proof of work required").into_response();
     }
     // A node nobody can reach (behind a router that does not forward the
-    // port) would break every circuit that picks it: check before listing.
+    // port) would break every circuit that picks it: check before listing,
+    // whoever is asking.
     if !a.leave
-        && caller.is_some()
-        && !local
         && let Some(Ok(sock)) = a.node.addr.strip_prefix("tcp://").map(str::parse::<SocketAddr>)
-        && !matches!(tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(sock)).await, Ok(Ok(_)))
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(SocketAddr::new(ip, sock.port()))).await,
+            Ok(Ok(_))
+        )
     {
         return (StatusCode::UNPROCESSABLE_ENTITY, "this node cannot be reached from outside").into_response();
     }
@@ -767,4 +832,50 @@ pub fn quiet_media_logs(filter: tracing_subscriber::EnvFilter) -> tracing_subscr
     ["turn", "stun", "str0m", "str0m_proto", "webrtc_util", "webrtc"]
         .into_iter()
         .fold(filter, |f, target| f.add_directive(format!("{target}=warn").parse().expect("valid directive")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn who_may_list_which_node_address() {
+        let lan = Some(ip("192.168.1.20"));
+        let lo = Some(ip("127.0.0.1"));
+        let outside = Some(ip("8.8.4.4"));
+        // Its own address, from anywhere.
+        for (c, a) in [(lan, "192.168.1.20"), (outside, "8.8.4.4"), (lo, "127.0.0.1"), (Some(ip("::ffff:192.168.1.20")), "192.168.1.20")] {
+            assert!(may_list(c, ip(a)).is_ok(), "{c:?} {a}");
+        }
+        // From the relay's own network, the router's public address (a
+        // relay hosted at home, its owner's node behind the same router).
+        assert!(may_list(lan, ip("8.8.8.8")).is_ok());
+        assert!(may_list(lo, ip("8.8.8.8")).is_ok());
+        // Never: someone else's address, other machines on the relay's
+        // network, loopback from elsewhere, metadata, any, reserved.
+        for (c, a) in [
+            (outside, "8.8.8.8"),
+            (outside, "192.168.1.20"),
+            (lan, "192.168.1.1"),
+            (lan, "10.0.0.1"),
+            (lan, "127.0.0.1"),
+            (lan, "::1"),
+            (outside, "127.0.0.1"),
+            (lan, "169.254.169.254"),
+            (lo, "169.254.169.254"),
+            (lo, "0.0.0.0"),
+            (lan, "::"),
+            (lan, "198.51.100.7"),
+            (lan, "224.0.0.1"),
+            (None, "127.0.0.1"),
+            (None, "10.0.0.1"),
+        ] {
+            assert!(may_list(c, ip(a)).is_err(), "{c:?} may list {a}");
+        }
+        assert!(may_list(None, ip("8.8.8.8")).is_ok());
+    }
 }

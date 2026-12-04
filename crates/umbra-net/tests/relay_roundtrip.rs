@@ -63,27 +63,53 @@ async fn relay_rejects_missing_pow() {
     assert_eq!(resp.status().as_u16(), 428);
 }
 
+/// A node listening on loopback: the relay checks a listed node answers.
+async fn listening_node() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { while l.accept().await.is_ok() {} });
+    format!("tcp://{addr}")
+}
+
 #[tokio::test]
 async fn the_node_directory_lists_renews_and_drops_nodes() {
-    use umbra_proto::relay_api::NodeEntry;
-    let url = spawn_relay(4).await;
+    use umbra_proto::relay_api::{NODES_POW_TAG, NodeAnnounce, NodeEntry, POW_HEADER};
+    // Served the way a relay runs, seeing who calls: a node lists the
+    // address it calls from (here loopback).
+    let relay = Relay::new(RelayConfig { pow_bits: 4, ..Default::default() }).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { umbra_relay::serve(l, relay).await.unwrap() });
     let c = umbra_net::relay::RelayClient::new(&url, umbra_net::relay::http_client(None).unwrap(), None);
     assert!(c.info().await.unwrap().nodes);
     assert!(c.nodes().await.unwrap().is_empty());
     let node = |addr: &str| NodeEntry { addr: addr.into(), onion: vec![7; 1216], exits: vec![[1; 32]] };
-    c.announce_node(node("tcp://203.0.113.9:7711"), false, 4).await.unwrap();
-    c.announce_node(node("tcp://203.0.113.9:7711"), false, 4).await.unwrap();
-    c.announce_node(node("tcp://198.51.100.2:7711"), false, 4).await.unwrap();
+    let (a, b) = (listening_node().await, listening_node().await);
+    c.announce_node(node(&a), false, 4).await.unwrap();
+    c.announce_node(node(&a), false, 4).await.unwrap();
+    c.announce_node(node(&b), false, 4).await.unwrap();
     let mut listed = c.nodes().await.unwrap();
-    listed.sort_by(|a, b| a.addr.cmp(&b.addr));
-    assert_eq!(listed, vec![node("tcp://198.51.100.2:7711"), node("tcp://203.0.113.9:7711")], "one listing per address");
-    c.announce_node(node("tcp://203.0.113.9:7711"), true, 4).await.unwrap();
-    assert_eq!(c.nodes().await.unwrap(), vec![node("tcp://198.51.100.2:7711")]);
+    listed.sort_by(|x, y| x.addr.cmp(&y.addr));
+    let mut want = vec![node(&a), node(&b)];
+    want.sort_by(|x, y| x.addr.cmp(&y.addr));
+    assert_eq!(listed, want, "one listing per address");
+    c.announce_node(node(&a), true, 4).await.unwrap();
+    assert_eq!(c.nodes().await.unwrap(), vec![node(&b)]);
 
-    // Refused: no work, a name instead of an address, a key of the wrong size.
-    assert!(c.announce_node(node("tcp://203.0.113.9:1"), false, 0).await.is_err());
+    // Refused: not enough work, a name instead of an address, a key of the
+    // wrong size, an address where nothing answers.
+    let body = postcard::to_stdvec(&NodeAnnounce { ts: umbra_proto::now_ms() / 1000, node: node(&a), leave: false }).unwrap();
+    let weak = (0u64..).find(|n| !umbra_proto::pow::verify(&NODES_POW_TAG, &body, *n, 4)).unwrap();
+    let r = reqwest::Client::new().post(format!("{url}/v1/nodes")).header(POW_HEADER, weak.to_string()).body(body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 428);
     assert!(c.announce_node(node("tcp://node.example:7711"), false, 4).await.is_err());
-    assert!(c.announce_node(node("203.0.113.9:7711"), false, 4).await.is_err());
-    assert!(c.announce_node(NodeEntry { onion: vec![7; 32], ..node("tcp://203.0.113.9:1") }, false, 4).await.is_err());
+    assert!(c.announce_node(node("127.0.0.1:7711"), false, 4).await.is_err());
+    assert!(c.announce_node(NodeEntry { onion: vec![7; 32], ..node(&b) }, false, 4).await.is_err());
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("tcp://{}", l.local_addr().unwrap())
+    };
+    assert!(c.announce_node(node(&dead), false, 4).await.is_err());
+    assert_eq!(c.nodes().await.unwrap(), vec![node(&b)]);
     assert_eq!(c.host_port().unwrap().0, "127.0.0.1");
 }
