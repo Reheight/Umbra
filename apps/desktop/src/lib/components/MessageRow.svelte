@@ -32,7 +32,7 @@
 			draft = shownText(msg.text, picked);
 		} else if (!editing) seededFor = '';
 	});
-	const canModerate = $derived(hasPerm(app.channel?.myPerms ?? app.community?.myPerms ?? 0, P.MANAGE_MESSAGES));
+	const canModerate = $derived(!app.conv?.isDm && hasPerm(app.channel?.myPerms ?? app.community?.myPerms ?? 0, P.MANAGE_MESSAGES));
 	const hidden = $derived(msg.retracted || msg.removedByMods);
 	const nameColor = $derived(inkColor(msg.authorColor));
 

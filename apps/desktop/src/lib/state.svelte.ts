@@ -451,9 +451,12 @@ export class App {
 
 	async setFriend(conv: string, on: boolean) {
 		const d = this.list.convs.find((c) => c.id === conv);
-		await this.try(() => this.call('set_friend', { conv, on }));
+		const prev = d?.friend ?? null;
+		// Show it at once; the list refresh below confirms (or undoes) it.
+		if (d) d.friend = on ? (prev === 'incoming' || prev === 'friends' ? 'friends' : 'outgoing') : null;
+		const ok = await this.try(() => this.call('set_friend', { conv, on }).then(() => true));
 		await this.refreshList();
-		if (d) this.toast('info', on ? (d.friend === 'incoming' ? `You and ${d.name} are now friends` : `Friend request sent to ${d.name}`) : d.friend === 'friends' ? `Removed ${d.name} from friends` : 'Friend request cancelled');
+		if (d && ok) this.toast('info', on ? (prev === 'incoming' ? `You and ${d.name} are now friends` : `Friend request sent to ${d.name}`) : prev === 'friends' ? `Removed ${d.name} from friends` : 'Friend request cancelled');
 	}
 
 	async openConv(id: string) {

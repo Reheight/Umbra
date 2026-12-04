@@ -56,6 +56,7 @@ use devices::{DeviceEntry, Pairing, PendingDevice};
 const MAX_RETRY: usize = 2000;
 const RETRY_KEEP_MS: u64 = 86_400_000;
 const COMMIT_TIMEOUT_MS: u64 = 45_000;
+const RELAY_WARN_EVERY_MS: u64 = 60_000;
 const SELF_UPDATE_EVERY_MS: u64 = 7 * 86_400_000;
 const CHUNK: usize = 1024 * 1024 - 64;
 /// Chunk size for what every relay must carry, whether or not it takes files.
@@ -318,6 +319,8 @@ struct St {
 }
 
 struct Inner {
+    /// When "couldn't reach any relay" was last shown, so it shows once.
+    relay_warned: std::sync::atomic::AtomicU64,
     store: Store,
     root: RootSecret,
     home: Persona,
@@ -538,8 +541,14 @@ impl Core {
         let pending_joins: HashMap<[u8; 16], PendingJoin> = newest.into_values().map(|p| (p.id, p)).collect();
         let mut dm_requests = HashMap::new();
         for key in store.keys_with_prefix("dmreq/")? {
-            if let Some(p) = store.get::<DmRequest>(&key)? {
-                dm_requests.insert(p.id, p);
+            // Requests saved before they were signed no longer decode, and
+            // could not be checked anyway: drop them.
+            match store.get::<DmRequest>(&key) {
+                Ok(Some(p)) => {
+                    dm_requests.insert(p.id, p);
+                }
+                Ok(None) => {}
+                Err(_) => store.delete(&key)?,
             }
         }
 
@@ -563,6 +572,7 @@ impl Core {
         let (events, _) = broadcast::channel(4096);
         let core = Self {
             inner: Arc::new(Inner {
+                relay_warned: Default::default(),
                 store,
                 root,
                 home,
@@ -748,6 +758,7 @@ impl Core {
     async fn tick(&self) {
         let now = now_ms();
         let mut outs = Vec::new();
+        let notes;
         {
             let mut st = self.inner.st.lock().await;
             let st = &mut *st;
@@ -789,10 +800,13 @@ impl Core {
             let _ = self.inner.store.prune_seen(now.saturating_sub(16 * 86_400_000));
             self.refresh_blocklists(st, now);
             outs.extend(self.device_tick(st, now));
-            outs.extend(self.friends_tick(st, now));
+            let (o, n) = self.friends_tick(st, now);
+            outs.extend(o);
+            notes = n;
             outs.extend(self.rejoin_tick(st, now));
         }
-        self.flush(outs).await;
+        self.flush_quiet(outs).await;
+        self.deliver_friend_notes(notes).await;
     }
 
     // ------------------------------------------------------------------
@@ -1006,20 +1020,44 @@ impl Core {
         }
     }
 
+    /// Send what the user just did, and say so (at most once a minute) if no
+    /// relay took it.
     async fn flush(&self, outs: Vec<Out>) {
-        if outs.is_empty() {
-            return;
-        }
-        let Some(net) = self.net() else { return };
-        for o in outs {
-            let ok = net.publish(&o.relays, o.env.mailbox, o.env.blob, o.gossip).await;
-            if ok == 0 && !o.relays.is_empty() {
+        if self.publish_outs(outs).await {
+            use std::sync::atomic::Ordering;
+            let now = now_ms();
+            let last = self.inner.relay_warned.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= RELAY_WARN_EVERY_MS
+                && self.inner.relay_warned.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
                 self.emit(CoreEvent::Notice {
                     level: "warn",
                     text: "Couldn't reach any relay; the message will be retried when you resend.".into(),
                 });
             }
         }
+    }
+
+    /// Send background traffic (the tick, answers to what arrived). Whatever
+    /// fails is retried by the tick, so it only goes to the log.
+    async fn flush_quiet(&self, outs: Vec<Out>) {
+        if self.publish_outs(outs).await {
+            tracing::info!("background send reached no relay");
+        }
+    }
+
+    /// Publish each out; true if any of them reached no relay.
+    async fn publish_outs(&self, outs: Vec<Out>) -> bool {
+        if outs.is_empty() {
+            return false;
+        }
+        let Some(net) = self.net() else { return false };
+        let mut failed = false;
+        for o in outs {
+            let ok = net.publish(&o.relays, o.env.mailbox, o.env.blob, o.gossip).await;
+            failed |= ok == 0 && !o.relays.is_empty();
+        }
+        failed
     }
 
     // ------------------------------------------------------------------
@@ -1065,7 +1103,7 @@ impl Core {
             }
         };
         advance();
-        self.flush(outs).await;
+        self.flush_quiet(outs).await;
     }
 
     fn dispatch(
@@ -1157,7 +1195,7 @@ impl Core {
                         let plain = self.inner.home.kem.open(b"umbra-dm-invite", &sealed)?;
                         let payload: DmInvitePayload =
                             postcard::from_bytes(&plain).map_err(|e| CoreError::BadInput(e.to_string()))?;
-                        payload.from.verify()?;
+                        payload.verify(false, &self.inner.home.id())?;
                         self.add_dm_request(st, payload, false, String::new())?;
                     }
                     Wire::FriendInvite(sealed) => self.on_friend_invite(st, &sealed)?,
@@ -3308,7 +3346,8 @@ impl Core {
         let (env, relays) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
-            let payload = DmInvitePayload { from: me, invite, greeting: greeting.chars().take(500).collect() };
+            let greeting = greeting.chars().take(500).collect();
+            let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();

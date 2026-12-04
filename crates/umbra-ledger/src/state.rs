@@ -508,6 +508,18 @@ impl State {
                     Err(Reject::MissingPerm(Perms::CHANGE_NICKNAME))
                 };
             }
+            // A DM has no moderators: whoever opened it is its owner only so
+            // the ledger has one, not so they can police the other side.
+            Action::DeleteMessage { .. }
+            | Action::RestoreMessage { .. }
+            | Action::Kick { .. }
+            | Action::Ban { .. }
+            | Action::Unban { .. }
+            | Action::Timeout { .. }
+                if self.is_dm =>
+            {
+                return Err(Reject::Invalid("no moderation in a direct message"));
+            }
             _ => {}
         }
         let p = match action.channel() {

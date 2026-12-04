@@ -47,6 +47,32 @@ impl Core {
     }
 
 
+    /// For tests: send `to` a friend request carrying someone else's contact
+    /// card (`posing_as`), signed with this client's own key, the way an
+    /// impersonator would. Returns the DM it invites to.
+    #[doc(hidden)]
+    pub async fn debug_forged_friend_request(&self, to: &str, posing_as: &str) -> Result<String> {
+        let card = ContactCard::decode(to)?;
+        let fake = ContactCard::decode(posing_as)?;
+        let dm = self.found("Direct message", GovModel::FounderLed, true).await?;
+        let invite = Invite::decode(&self.create_invite(&hx(&dm), 1, 24).await?)?;
+        let (env, relays) = {
+            let payload = DmInvitePayload::signed(&self.inner.home.sig, fake, invite, String::new(), true, &card.body.vk.id());
+            let body = DirectBody::Friend(payload);
+            let sealed = card.body.kem.seal(b"umbra-friend-invite", &postcard::to_stdvec(&body).expect("ser"))?;
+            let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
+            (inbox.seal(period_of(now_ms()), &Wire::FriendInvite(sealed)), card.body.relays.clone())
+        };
+        let ok = match self.net() {
+            Some(n) => n.publish(&relays, env.mailbox, env.blob, false).await,
+            None => 0,
+        };
+        if ok == 0 {
+            return Err(CoreError::Net("no relay took the forged request".into()));
+        }
+        Ok(hx(&dm))
+    }
+
     /// For tests: send any message body to the group as it is, with the
     /// clocks given, skipping every check and local effect.
     #[doc(hidden)]

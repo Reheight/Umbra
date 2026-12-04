@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use umbra_crypto::identity::ContactCard;
+use umbra_crypto::sig::{HybridSignature, HybridSigningKey};
 use umbra_ledger::OpHash;
 
 use crate::{ProtoError, RoutingSecret};
@@ -75,11 +76,41 @@ impl Invite {
 }
 
 /// Plaintext of a [`crate::Wire::DmInvite`] sealed box.
+///
+/// `from` is public (cards are posted in every community), so the card alone
+/// proves nothing about who sent this. `sig` does: the card's own key signs
+/// the invite, the greeting, whether it is a friend request, and who it is
+/// for, so nobody else can put someone's card on a request, turn a DM
+/// invite into a friend request, or pass one person's request on to another.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DmInvitePayload {
     pub from: ContactCard,
     pub invite: Invite,
     pub greeting: String,
+    pub sig: HybridSignature,
+}
+
+const DM_INVITE_CTX: &[u8] = b"umbra-dm-invite-from";
+
+impl DmInvitePayload {
+    /// A request from the holder of `key`, whose card is `from`, to `to`.
+    pub fn signed(key: &HybridSigningKey, from: ContactCard, invite: Invite, greeting: String, friend: bool, to: &[u8; 32]) -> Self {
+        let sig = key.sign(DM_INVITE_CTX, &Self::signed_bytes(&invite, &greeting, friend, to));
+        Self { from, invite, greeting, sig }
+    }
+
+    /// Check the card, and that its owner sent this, as a friend request or
+    /// not, to `to`.
+    pub fn verify(&self, friend: bool, to: &[u8; 32]) -> Result<(), ProtoError> {
+        self.from.verify()?;
+        let msg = Self::signed_bytes(&self.invite, &self.greeting, friend, to);
+        self.from.body.vk.verify(DM_INVITE_CTX, &msg, &self.sig)?;
+        Ok(())
+    }
+
+    fn signed_bytes(invite: &Invite, greeting: &str, friend: bool, to: &[u8; 32]) -> Vec<u8> {
+        postcard::to_stdvec(&(invite, greeting, friend, to)).expect("serializable")
+    }
 }
 
 /// Plaintext of an [`crate::AppBody::Direct`] sealed box, and of a

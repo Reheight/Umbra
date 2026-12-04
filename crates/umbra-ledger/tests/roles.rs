@@ -16,11 +16,17 @@ struct C {
 
 impl C {
     fn new(n: usize) -> Self {
+        Self::make(n, false)
+    }
+    fn dm() -> Self {
+        Self::make(1, true)
+    }
+    fn make(n: usize, is_dm: bool) -> Self {
         let owner = HybridSigningKey::from_seed(&[1; 32]);
         let (mut l, _) = Ledger::found(
             &owner,
             [42; 32],
-            Founding { name: "T".into(), model: GovModel::FounderLed, founder_name: "owner".into(), relays: vec![], is_dm: false },
+            Founding { name: "T".into(), model: GovModel::FounderLed, founder_name: "owner".into(), relays: vec![], is_dm },
             T0,
         );
         l.author(&owner, OpKind::CreateInvite { id: [9; 16], secret: [0; 32], max_uses: 100, expires_ts: T0 + 30 * DAY }, T0 + 1);
@@ -386,4 +392,17 @@ fn a_storage_policy_switches_features_off_and_clears_what_they_stored() {
     assert_eq!(c.act(None, Action::SetStoragePolicy(all)), None);
     assert_eq!(c.act(None, Action::Pin { channel: chan, message: [2; 16] }), None);
     assert_eq!(c.st().policy.retention_ms(&chan), None);
+}
+
+#[test]
+fn nobody_moderates_a_dm() {
+    let mut c = C::dm();
+    let chan = c.general();
+    let other = c.id(0);
+    let no = Some(Reject::Invalid("no moderation in a direct message"));
+    assert_eq!(c.act(None, Action::DeleteMessage { channel: chan, message: [1; 16], reason: String::new() }), no);
+    assert_eq!(c.act(None, Action::RestoreMessage { channel: chan, message: [1; 16] }), no);
+    assert_eq!(c.act(None, Action::Kick { member: other, reason: String::new() }), no);
+    assert_eq!(c.act(None, Action::Timeout { member: other, until_ts: T0 + DAY, reason: String::new() }), no);
+    assert!(c.st().members.contains_key(&other));
 }

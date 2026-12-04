@@ -1153,7 +1153,7 @@ export function mockBackend(): Backend {
 			const d = get(a.conv).dm;
 			if (!d) throw 'bad input: friends are made in direct messages';
 			const f = d.friend;
-			d.friend = a.on ? (f === 'incoming' || f === 'friends' ? 'friends' : 'outgoing') : f === 'friends' || f === 'incoming' ? 'incoming' : null;
+			d.friend = a.on ? (f === 'incoming' || f === 'friends' ? 'friends' : 'outgoing') : null;
 			emit({ type: 'convListChanged' });
 		},
 		add_friend: () => {

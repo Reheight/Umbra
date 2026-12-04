@@ -202,10 +202,10 @@ impl Core {
             outs.push(o);
         }
         outs.extend(after);
-        if let Some(req) = st.stale_joins.remove(&(*conv_id, mid)) {
-            if let Err(e) = self.on_join_request(st, conv_id, req) {
-                tracing::debug!(error = %e, "held join request refused");
-            }
+        if let Some(req) = st.stale_joins.remove(&(*conv_id, mid))
+            && let Err(e) = self.on_join_request(st, conv_id, req)
+        {
+            tracing::debug!(error = %e, "held join request refused");
         }
         outs.extend(self.drive(st, conv_id));
     }

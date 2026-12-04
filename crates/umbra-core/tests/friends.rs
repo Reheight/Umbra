@@ -86,10 +86,14 @@ async fn befriend_and_message_community_members() {
     let summary = alice.conversations().await.0.into_iter().find(|s| s.id == dm).unwrap();
     assert!(summary.peer.is_some());
 
-    // --- Bob removes the friend: the DM stays, Alice's side is just a request ----
+    // --- Bob removes the friend: the DM stays, and neither side is left with a
+    // request (Alice's yes ends with the friendship, Bob's is not a pending one).
     bob.set_friend(&dm, false).await.unwrap();
-    assert_eq!(friend_state(&bob, &dm).await, Some("incoming"));
-    eventually("alice sees outgoing", || async { friend_state(&alice, &dm).await == Some("outgoing") }).await;
+    assert_eq!(friend_state(&bob, &dm).await, None);
+    eventually("alice sees no friendship", || async { friend_state(&alice, &dm).await.is_none() }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(friend_state(&bob, &dm).await, None, "the request must not come back");
+    assert_eq!(friend_state(&alice, &dm).await, None);
 
     // --- Carol sends Alice a plain message request --------------------------------
     let dm2 = carol.message_member(&conv, &alice_id, false, "hi alice").await.unwrap();
@@ -332,4 +336,38 @@ async fn stale_typing_is_not_replayed() {
     eventually("alice catches up", || async { texts(&alice, &dm).await.contains(&"while you were away".to_owned()) }).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(typing(&mut seen), 0, "an old typing signal was replayed as live");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn friend_requests_cannot_be_forged_or_outlive_a_cancel() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let mallory = client(&dir, "mallory", &relay).await;
+    let alice_card = alice.profile().await.card;
+    let bob_card = bob.profile().await.card;
+
+    // --- Mallory sends Bob a friend request wearing Alice's public card --------
+    mallory.debug_forged_friend_request(&bob_card, &alice_card).await.unwrap();
+    // A genuine one from Mallory, sent after it, shows the inbox works.
+    mallory.add_friend(&bob_card).await.unwrap();
+    eventually("bob gets mallory's real request", || async { !requests_from(&bob, "mallory").await.is_empty() }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(requests_from(&bob, "alice").await.is_empty(), "a request in alice's name that alice never sent");
+
+    // --- Alice cancels a request before Bob answers: accepting it lets him in to
+    // nothing, and no request is left on either side.
+    let dm = alice.add_friend(&bob_card).await.unwrap();
+    eventually("bob gets alice's request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    alice.set_friend(&dm, false).await.unwrap();
+    assert_eq!(friend_state(&alice, &dm).await, None, "the cancel shows at once");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let req = requests_from(&bob, "alice").await.remove(0);
+    let _ = bob.accept_dm(&req.id).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let alice_dm = alice.community(&dm).await.unwrap();
+    assert_eq!(alice_dm.members.len(), 1, "a withdrawn request's invite must not admit anyone");
+    assert_eq!(friend_state(&alice, &dm).await, None);
 }

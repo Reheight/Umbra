@@ -83,6 +83,9 @@ impl Default for HopConfig {
     }
 }
 
+/// The lock one build to a relay holds, with when its last attempt failed and why.
+type Building = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
 /// What the hop network is doing, for the status display.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HopStatus {
@@ -116,7 +119,7 @@ struct Inner {
     /// One build at a time per relay and length, so callers for the same
     /// relay share a build, and a relay that cannot be reached holds up no
     /// other. With when the last build for it failed, and why.
-    building: Mutex<HashMap<(String, u16, usize), Arc<tokio::sync::Mutex<Option<(Instant, String)>>>>>,
+    building: Mutex<HashMap<(String, u16, usize), Building>>,
     /// Media tunnels: where each one listens on loopback.
     tunnels: Mutex<HashMap<(String, u16, u16, usize), SocketAddr>>,
     /// The node every circuit of this session enters through.

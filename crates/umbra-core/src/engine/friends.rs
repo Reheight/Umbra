@@ -30,6 +30,9 @@ const REINVITE_KEEP_MS: u64 = 7 * 86_400_000;
 const DIRECT_AAD: &[u8] = b"umbra-direct";
 const FRIEND_INVITE_AAD: &[u8] = b"umbra-friend-invite";
 
+/// A friend notice for one DM: whether we want to be friends, ready to send.
+pub(super) type FriendNote = (ConvId, bool, Out);
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct FriendRec {
     /// This side wants to be friends.
@@ -87,8 +90,13 @@ impl Friends {
             }
         }
         for k in store.keys_with_prefix("direct/")? {
-            if let Some(p) = store.get::<PendingDirect>(&k)? {
-                f.waiting.insert(p.dm, p);
+            // Saved before requests were signed: it can't be sent any more.
+            match store.get::<PendingDirect>(&k) {
+                Ok(Some(p)) => {
+                    f.waiting.insert(p.dm, p);
+                }
+                Ok(None) => {}
+                Err(_) => store.delete(&k)?,
             }
         }
         for k in store.keys_with_prefix("cardsent/")? {
@@ -229,7 +237,7 @@ impl Core {
             DirectBody::Dm(p) => (p, false),
             DirectBody::Friend(p) => (p, true),
         };
-        payload.from.verify()?;
+        payload.verify(friend, &self.inner.home.id())?;
         self.add_dm_request(st, payload, friend, String::new())
     }
 
@@ -273,7 +281,7 @@ impl Core {
             DirectBody::Dm(p) => (p, false),
             DirectBody::Friend(p) => (p, true),
         };
-        payload.from.verify()?;
+        payload.verify(friend, &persona.id())?;
         self.add_dm_request(st, payload, friend, via)
     }
 
@@ -288,6 +296,17 @@ impl Core {
             }
             rec.me = on;
             rec.sent = true;
+            // Removing a friend ends it for both sides.
+            if !on {
+                rec.them = false;
+            }
+        } else if !on && rec.me {
+            // They removed us or turned our request down: that ends ours
+            // too, or it would stand as a request they never asked for.
+            // Nothing to tell them, so it counts as sent.
+            rec.me = false;
+            rec.them = false;
+            rec.sent = true;
         } else {
             if rec.them == on {
                 return;
@@ -300,10 +319,35 @@ impl Core {
         self.emit(CoreEvent::ConvListChanged);
     }
 
+    /// Send "friends or not" notices, and count one as sent only once a relay
+    /// took it. A failure stays quiet: the tick resends it while it is unsent,
+    /// so a relay that is down for a while just delays it.
+    pub(super) async fn deliver_friend_notes(&self, notes: Vec<FriendNote>) {
+        let Some(net) = self.net() else { return };
+        for (id, on, o) in notes {
+            if net.publish(&o.relays, o.env.mailbox, o.env.blob, o.gossip).await == 0 {
+                tracing::info!(conv = %hx(&id), "friend notice not delivered; will retry");
+                continue;
+            }
+            let mut f = self.inner.friends.lock();
+            // Only if nothing changed while it was in flight.
+            if let Some(r) = f.recs.get_mut(&id)
+                && r.me == on
+                && !r.sent
+            {
+                r.sent = true;
+                let r = r.clone();
+                drop(f);
+                self.save_friend(&id, &r);
+            }
+        }
+    }
+
     /// Post our card where it is missing, deliver requests whose card has
     /// arrived, and tell DM partners whether we want to be friends.
-    pub(super) fn friends_tick(&self, st: &mut St, now: u64) -> Vec<Out> {
+    pub(super) fn friends_tick(&self, st: &mut St, now: u64) -> (Vec<Out>, Vec<FriendNote>) {
         let mut outs = Vec::new();
+        let mut notes = Vec::new();
         let ids: Vec<ConvId> = st.convs.keys().copied().collect();
         let mut post = Vec::new();
         let mut tell = Vec::new();
@@ -344,14 +388,7 @@ impl Core {
         }
         for (id, on) in tell {
             if let Ok(o) = self.send_app(st, &id, AppBody::Friend { on }) {
-                outs.push(o);
-                let mut f = self.inner.friends.lock();
-                if let Some(r) = f.recs.get_mut(&id) {
-                    r.sent = true;
-                    let r = r.clone();
-                    drop(f);
-                    self.save_friend(&id, &r);
-                }
+                notes.push((id, on, o));
             }
         }
         let waiting: Vec<PendingDirect> = self.inner.friends.lock().waiting.values().cloned().collect();
@@ -378,7 +415,7 @@ impl Core {
                 self.inner.friends.lock().waiting.insert(p.dm, p);
             }
         }
-        outs
+        (outs, notes)
     }
 
     fn drop_waiting(&self, dm: &ConvId) {
@@ -468,7 +505,8 @@ impl Core {
         let (env, relays) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
-            let payload = DmInvitePayload { from: me, invite, greeting: text.trim().chars().take(500).collect() };
+            let greeting = text.trim().chars().take(500).collect();
+            let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, false, &card.body.vk.id());
             let sealed = card.body.kem.seal(b"umbra-dm-invite", &postcard::to_stdvec(&payload).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();
@@ -535,7 +573,8 @@ impl Core {
         let invite = Invite::decode(&link)?;
         let mut st = self.inner.st.lock().await;
         let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
-        let payload = DmInvitePayload { from: me, invite, greeting: greeting.trim().chars().take(500).collect() };
+        let greeting = greeting.trim().chars().take(500).collect();
+        let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, greeting, friend, &to);
         let rec = FriendRec { me: friend, them: false, sent: !friend, name: name.clone() };
         self.save_friend(&dm, &rec);
         self.inner.friends.lock().recs.insert(dm, rec);
@@ -558,9 +597,13 @@ impl Core {
     }
 
     /// Say whether you want to be friends with the other person in a DM.
+    /// Saying no to a friend removes them on both sides; saying no before
+    /// they joined withdraws the request. Returns once the change is made
+    /// here: telling them happens in the background, and the tick retries
+    /// while no relay takes it.
     pub async fn set_friend(&self, conv: &str, on: bool) -> Result<()> {
         let id: ConvId = unhex(conv)?;
-        let outs = {
+        let (notes, outs) = {
             let mut st = self.inner.st.lock().await;
             let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
             if !c.rec.is_dm {
@@ -568,32 +611,64 @@ impl Core {
             }
             let present = c.ledger.state().is_some_and(|s| s.members.len() > 1);
             let name = self.friend_name(&id).unwrap_or_else(|| c.name());
+            // Our invites still open in this DM: what lets them accept.
+            let me = c.my_id();
+            let now = now_ms();
+            let open: Vec<[u8; 16]> = c
+                .ledger
+                .state()
+                .map(|s| {
+                    s.invites
+                        .values()
+                        .filter(|i| i.creator == me && i.uses < i.max_uses && i.expires_ts > now)
+                        .map(|i| i.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let withdraw = !on && !present;
             let rec = {
                 let mut f = self.inner.friends.lock();
+                if withdraw {
+                    f.reinvites.remove(&id);
+                }
                 let r = f.recs.entry(id).or_default();
                 r.me = on;
-                r.sent = false;
+                if !on {
+                    r.them = false;
+                }
+                // Withdrawn before they came: there is nobody to tell.
+                r.sent = withdraw;
                 if r.name.is_empty() {
                     r.name = name;
                 }
                 r.clone()
             };
             self.save_friend(&id, &rec);
+            let mut notes = Vec::new();
             let mut outs = Vec::new();
-            if present && let Ok(o) = self.send_app(&mut st, &id, AppBody::Friend { on }) {
-                outs.push(o);
-                let mut f = self.inner.friends.lock();
-                if let Some(r) = f.recs.get_mut(&id) {
-                    r.sent = true;
-                    let r = r.clone();
-                    drop(f);
-                    self.save_friend(&id, &r);
+            if present {
+                if let Ok(o) = self.send_app(&mut st, &id, AppBody::Friend { on }) {
+                    notes.push((id, on, o));
+                }
+            } else if withdraw {
+                // The request may still sit in their inbox: revoke its
+                // invite, so accepting it later lets nobody in.
+                self.drop_waiting(&id);
+                for inv in open {
+                    match self.author_op(&mut st, &id, OpKind::RevokeInvite { id: inv }) {
+                        Ok((_, o)) => outs.extend(o),
+                        Err(e) => tracing::debug!(error = %e, "revoke a withdrawn request's invite"),
+                    }
                 }
             }
-            outs
+            (notes, outs)
         };
-        self.flush(outs).await;
         self.emit(CoreEvent::ConvListChanged);
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.flush_quiet(outs).await;
+            core.deliver_friend_notes(notes).await;
+        });
         Ok(())
     }
 
@@ -626,7 +701,8 @@ impl Core {
         let (env, relays) = {
             let st = self.inner.st.lock().await;
             let me = self.inner.home.card(&st.profile.display_name, self.shared_relays(&st.profile.settings.relays));
-            let body = DirectBody::Friend(DmInvitePayload { from: me, invite, greeting: String::new() });
+            let payload = DmInvitePayload::signed(&self.inner.home.sig, me, invite, String::new(), true, &card.body.vk.id());
+            let body = DirectBody::Friend(payload);
             let sealed = card.body.kem.seal(FRIEND_INVITE_AAD, &postcard::to_stdvec(&body).expect("ser"))?;
             let inbox = RoutingSecret::derive(&card.body.inbox_secret, "inbox");
             let mut relays = card.body.relays.clone();
