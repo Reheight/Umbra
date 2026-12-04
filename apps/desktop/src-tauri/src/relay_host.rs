@@ -22,7 +22,7 @@ use umbra_relay::{
     spawn_gc,
 };
 
-use crate::{R, e};
+use crate::{AppState, R, e};
 
 /// Who can reach the relay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,8 +621,21 @@ pub async fn relay_status(h: State<'_, HostState>) -> R<HostStatus> {
     Ok(h.0.status().await)
 }
 
+/// Changing the relay (its config, starting it, taking blobs down, looking
+/// up the public address) needs an unlocked profile. Reading its status and
+/// stopping it do not: a locked app can still be made to expose less.
+async fn unlocked(s: &AppState) -> R<()> {
+    if s.core.read().await.is_some() { Ok(()) } else { Err("locked".into()) }
+}
+
 #[tauri::command]
-pub async fn relay_save(app: AppHandle, h: State<'_, HostState>, config: HostConfig) -> R<HostStatus> {
+pub async fn relay_save(
+    app: AppHandle,
+    s: State<'_, AppState>,
+    h: State<'_, HostState>,
+    config: HostConfig,
+) -> R<HostStatus> {
+    unlocked(&s).await?;
     if h.0.save(config).await? {
         h.0.restart().await?;
     }
@@ -631,7 +644,8 @@ pub async fn relay_save(app: AppHandle, h: State<'_, HostState>, config: HostCon
 }
 
 #[tauri::command]
-pub async fn relay_start(app: AppHandle, h: State<'_, HostState>) -> R<HostStatus> {
+pub async fn relay_start(app: AppHandle, s: State<'_, AppState>, h: State<'_, HostState>) -> R<HostStatus> {
+    unlocked(&s).await?;
     let r = h.0.start().await;
     if r.is_ok() {
         h.0.remember_running(true).await;
@@ -650,7 +664,8 @@ pub async fn relay_stop(app: AppHandle, h: State<'_, HostState>) -> R<HostStatus
 }
 
 #[tauri::command]
-pub async fn relay_detect(h: State<'_, HostState>, via: String) -> R<String> {
+pub async fn relay_detect(s: State<'_, AppState>, h: State<'_, HostState>, via: String) -> R<String> {
+    unlocked(&s).await?;
     h.0.detect(&via).await
 }
 
@@ -660,7 +675,8 @@ pub async fn relay_check(h: State<'_, HostState>) -> R<String> {
 }
 
 #[tauri::command]
-pub async fn relay_takedown(h: State<'_, HostState>, env_id: String) -> R<bool> {
+pub async fn relay_takedown(s: State<'_, AppState>, h: State<'_, HostState>, env_id: String) -> R<bool> {
+    unlocked(&s).await?;
     h.0.takedown(&env_id).await
 }
 
@@ -768,6 +784,13 @@ mod tests {
         assert!(h.status().await.running);
         h.stop().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A-10: the relay-changing commands refuse while the profile is locked.
+    #[tokio::test]
+    async fn relay_changes_need_an_unlocked_profile() {
+        let s = AppState { core: tokio::sync::RwLock::new(None), data_dir: PathBuf::new(), activity: Default::default() };
+        assert_eq!(unlocked(&s).await, Err("locked".to_string()));
     }
 
     /// A-11: an envelope ID with multibyte whitespace around it is valid once
