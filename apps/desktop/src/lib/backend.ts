@@ -1,9 +1,36 @@
-// Bridge to the Rust core. Inside Tauri we use IPC. In a plain browser (for
-// UI development and the future web build) we fall back to an in-memory demo.
+// Bridge to the Rust core. Inside Tauri we use IPC. The web edition (built
+// with `vite build --mode web`) runs the same core as WebAssembly in a
+// worker. A plain `vite dev` in a browser falls back to an in-memory demo.
 
 import type { CoreEvent, Message } from './types';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+/** The web edition: built with `--mode web`, running in a browser. */
+export const isWeb = !isTauri && import.meta.env.MODE === 'web';
+
+/** What this edition of the app can do. The web edition lacks what a
+ * browser page cannot do: raw sockets, OS key stores, the tray. */
+export interface Caps {
+	/** Routing through other members' devices (the hop network). */
+	hops: boolean;
+	/** Direct peer-to-peer gossip. */
+	p2p: boolean;
+	/** Routing relay traffic through a SOCKS5 proxy such as Tor. */
+	socks5: boolean;
+	/** Hosting a relay from this computer. */
+	hostRelay: boolean;
+	/** Windows Hello and "stay signed in on this device". */
+	hello: boolean;
+	/** FIDO2 hardware keys. */
+	hardwareKey: boolean;
+	/** The built-in updater. */
+	updater: boolean;
+	/** Running in the background from the tray. */
+	tray: boolean;
+}
+
+export const DESKTOP_CAPS: Caps = { hops: true, p2p: true, socks5: true, hostRelay: true, hello: true, hardwareKey: true, updater: true, tray: true };
 
 export interface FileMeta {
 	conv: string;
@@ -28,6 +55,7 @@ export interface Backend {
 	/** Called when the shell locks the profile on its own (idle, or the OS session locked). */
 	onLocked(cb: (reason: string) => void): Promise<void>;
 	readonly demo: boolean;
+	readonly caps: Caps;
 }
 
 function b64url(s: string): string {
@@ -41,6 +69,7 @@ async function tauriBackend(): Promise<Backend> {
 	const { invoke, Channel } = await import('@tauri-apps/api/core');
 	return {
 		demo: false,
+		caps: DESKTOP_CAPS,
 		call: (cmd, args) => invoke(cmd, args),
 		async subscribe(cb) {
 			const ch = new Channel<CoreEvent[]>();
@@ -68,7 +97,12 @@ let instance: Promise<Backend> | null = null;
 
 export function backend(): Promise<Backend> {
 	if (!instance) {
-		instance = isTauri ? tauriBackend() : import('./mock').then((m) => m.mockBackend());
+		instance = isTauri
+			? tauriBackend()
+			: // Spelled out (not `isWeb`) so other builds drop the web engine entirely.
+				import.meta.env.MODE === 'web'
+				? import('./web/backend').then((m) => m.webBackend())
+				: import('./mock').then((m) => m.mockBackend());
 	}
 	return instance;
 }

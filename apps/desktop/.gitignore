@@ -22,3 +22,7 @@ Thumbs.db
 # Vite
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+# Web edition: wasm-bindgen output and the web build
+/src/lib/wasm
+/build-web

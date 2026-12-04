@@ -25,6 +25,13 @@ if ($Quick) {
     Step 'Rust tests (unit, end-to-end, robustness)' { cargo test --workspace }
 }
 Step 'UI type check' { npm --prefix apps/desktop run check }
+Step 'Web edition: every desktop command is covered' { node scripts/check-commands.mjs }
+if ((rustup target list --installed) -contains 'wasm32-unknown-unknown') {
+    Step 'Web edition: the engine compiles to WebAssembly' { cargo check -p umbra-web --target wasm32-unknown-unknown }
+} else {
+    Write-Host "`nThe wasm32 target is not installed; skipping the web engine check." -ForegroundColor Yellow
+    Write-Host 'Install it with: rustup target add wasm32-unknown-unknown' -ForegroundColor Yellow
+}
 
 if (-not $Quick) {
     if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {

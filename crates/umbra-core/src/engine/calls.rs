@@ -293,7 +293,7 @@ impl Core {
         let path = self.call_path();
         let asks = relays.iter().take(MAX_RELAYS).map(|r| {
             let net = net.clone();
-            async move { (r.clone(), tokio::time::timeout(Duration::from_secs(20), net.media_offer(r)).await) }
+            async move { (r.clone(), umbra_net::rt::timeout(Duration::from_secs(20), net.media_offer(r)).await) }
         });
         let mut out = CallServersDto { hops: path.is_some(), ..Default::default() };
         for (relay, res) in futures_util::future::join_all(asks).await {

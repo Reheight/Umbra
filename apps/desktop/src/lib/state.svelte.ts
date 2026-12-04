@@ -2,7 +2,7 @@
 // Message arrays use $state.raw: they are replaced, never mutated, so Svelte
 // does not proxy thousands of objects.
 
-import { backend, errText, type Backend } from './backend';
+import { backend, errText, DESKTOP_CAPS, type Backend, type Caps } from './backend';
 import type {
 	ActionInput,
 	Channel,
@@ -21,6 +21,9 @@ import type {
 } from './types';
 import { FOREVER, OWNER_RANK } from './types';
 import { emojis } from './cemoji.svelte.ts';
+
+/** Set across the reload that follows a lock: the reason, or '' for a manual lock. */
+const RELOADED_LOCKED = 'umbra-locked';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
 export type View = 'chat';
@@ -63,6 +66,8 @@ class ChannelLog {
 export class App {
 	phase = $state<Phase>('loading');
 	demo = $state(false);
+	/** What this edition can do (the web edition lacks hops, proxies, relay hosting...). */
+	caps = $state<Caps>(DESKTOP_CAPS);
 	profile = $state<Profile | null>(null);
 	list = $state<ConvList>({ convs: [], pending: [], dmRequests: [] });
 	status = $state<Status>({ relays: [], peers: 0, anonymity: 'standard', path: 'direct', hops: null });
@@ -191,10 +196,21 @@ export class App {
 	async init() {
 		this.be = await backend();
 		this.demo = this.be.demo;
+		this.caps = this.be.caps;
 		this.watch();
+		// Back from the reload that follows a lock (see `discardPage`): show
+		// why it locked, and don't unlock again by "stay signed in".
+		let relocked: string | null = null;
+		try {
+			relocked = sessionStorage.getItem(RELOADED_LOCKED);
+			sessionStorage.removeItem(RELOADED_LOCKED);
+		} catch {
+			/* storage blocked: treat as a fresh start */
+		}
+		if (relocked !== null) this.lockReason = relocked || null;
 		try {
 			const exists = await this.be.call<boolean>('profile_exists');
-			if (exists && (await this.autoUnlock())) return;
+			if (exists && relocked === null && (await this.autoUnlock())) return;
 			this.phase = exists ? 'locked' : 'onboarding';
 		} catch (e) {
 			this.toast('error', errText(e));
@@ -251,6 +267,23 @@ export class App {
 		await this.call('lock');
 		this.lockReason = null;
 		this.clearSession();
+		this.discardPage(null);
+	}
+
+	/**
+	 * After a lock, reload the page. Clearing state only drops references:
+	 * the decrypted messages and names stay in the JavaScript heap, which
+	 * cannot be wiped, until it is reused. A reload throws that whole heap
+	 * away (and in the web edition, the engine's worker with it).
+	 */
+	private discardPage(reason: string | null) {
+		if (this.demo) return;
+		try {
+			sessionStorage.setItem(RELOADED_LOCKED, reason ?? '');
+		} catch {
+			return; // without the marker a reload could unlock again: stay
+		}
+		location.reload();
 	}
 
 	/** Forget everything that was decrypted and show the lock screen. */
@@ -297,6 +330,7 @@ export class App {
 				if (this.phase !== 'ready') return;
 				this.lockReason = reason;
 				this.clearSession();
+				this.discardPage(reason);
 			})
 			.catch(() => {});
 	}

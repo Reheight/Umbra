@@ -90,7 +90,7 @@ mod tests {
     fn hostile_parameters_are_refused_before_any_work() {
         let mut b = seal(&sample(), "p", PassphraseParams::TEST).unwrap();
         b[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         assert!(open(&b, "p").is_err());
         assert!(t.elapsed().as_secs() < 2);
     }

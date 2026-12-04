@@ -10,6 +10,11 @@
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
+		"build:wasm": "node scripts/build-wasm.mjs",
+		"build:web": "npm run build:wasm && vite build --mode web",
+		"build:all": "npm run build:web && npm run release",
+		"dev:web": "node scripts/build-wasm.mjs --dev && vite dev --mode web",
+		"preview:web": "vite preview --mode web",
 		"preview": "vite preview",
 		"tauri": "tauri",
 		"release": "tauri build --config src-tauri/tauri.release.conf.json",

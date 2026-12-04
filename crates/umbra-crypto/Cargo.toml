@@ -31,5 +31,12 @@ hex.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 
+# Web edition: route every getrandom version in the tree to crypto.getRandomValues.
+# (The matching `getrandom_backend` cfg lives in .cargo/config.toml.)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+openmls = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 proptest.workspace = true

@@ -14,15 +14,22 @@
 //! merges everything incoming into one event stream for `umbra-core`, which
 //! deduplicates by envelope ID.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hop;
+#[cfg(target_arch = "wasm32")]
+#[path = "hop_web.rs"]
 pub mod hop;
 pub mod hub;
-#[cfg(feature = "p2p")]
+#[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
 pub mod p2p;
 pub mod relay;
+pub mod rt;
 
 pub use hub::{NetConfig, NetEvent, NetHub, Source};
 
 /// Install the ring-based rustls provider exactly once (idempotent).
 pub fn init_tls() {
+    // The browser does TLS for the web edition.
+    #[cfg(not(target_arch = "wasm32"))]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

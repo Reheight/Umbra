@@ -319,7 +319,7 @@ impl Core {
             return;
         }
         let core = self.clone();
-        tokio::spawn(async move {
+        self.spawn_owned(async move {
             let out = {
                 let st = core.inner.st.lock().await;
                 core.self_out(&st, msg)
@@ -442,7 +442,7 @@ impl Core {
                 self.emit(CoreEvent::ProfileChanged);
                 if relays_changed {
                     let core = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_owned(async move {
                         let _ = core.restart_net().await;
                     });
                 }
@@ -466,7 +466,7 @@ impl Core {
             SelfMsg::History { conv, key, chunks, sha3, relays } => {
                 if chunks as usize <= HISTORY_MAX_BYTES / CHUNK + 1 {
                     let core = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_owned(async move {
                         if let Err(e) = core.import_history(conv, key, chunks, sha3, relays).await {
                             tracing::warn!(error = %e, "could not import history from another device");
                         }
@@ -980,7 +980,7 @@ impl Core {
                     if enough(&h) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    umbra_net::rt::sleep(Duration::from_millis(200)).await;
                 }
                 if !enough(&h) {
                     let n = h.status().nodes;
@@ -1046,10 +1046,10 @@ impl Core {
             if now_ms() > deadline {
                 return Err(CoreError::Net("the other device did not approve in time; start again with a new code".into()));
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            umbra_net::rt::sleep(Duration::from_millis(1500)).await;
         };
 
-        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        Store::prepare_dir(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
         let path = db_path(data_dir);
         let filled = (|| -> Result<()> {
             let store = Store::open(&path, passphrase, params)?;
@@ -1081,9 +1081,7 @@ impl Core {
             Ok(())
         })();
         if let Err(e) = filled {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
-            }
+            Store::destroy(&path);
             return Err(e);
         }
         drop(hop);

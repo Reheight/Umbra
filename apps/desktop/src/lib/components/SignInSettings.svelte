@@ -92,7 +92,11 @@
 		{/if}
 	</div>
 
-	{#if required === null}
+	{#if !app.caps.hello && !app.caps.hardwareKey}
+		<p class="mb-5 rounded-lg bg-bg-0 p-3 text-xs text-muted">
+			In the browser your passphrase is the only way to unlock. Windows Hello, "stay signed in" and security keys need the desktop app.
+		</p>
+	{:else if required === null}
 		<div class="mb-5 flex flex-col gap-2">
 			<label class="label" for="addpass">Current passphrase, to add a way to unlock</label>
 			<input id="addpass" type="password" class="input" bind:value={addPass} autocomplete="current-password" />

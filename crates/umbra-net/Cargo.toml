@@ -14,23 +14,35 @@ upnp = ["dep:igd-next"]
 [dependencies]
 umbra-proto.workspace = true
 umbra-crypto.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 postcard.workspace = true
 serde.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
-anyhow.workspace = true
 futures-util = { version = "0.3", features = ["sink"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "json", "http2"] }
+url = "2"
+serde_json.workspace = true
+web-time.workspace = true
+
+# Desktop: tokio, rustls, SOCKS5, the hop network, libp2p and UPnP.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+anyhow.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "json", "http2", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-socks = "0.5"
-url = "2"
 libp2p = { version = "0.57", optional = true, features = ["tokio", "gossipsub", "mdns", "kad", "identify", "noise", "yamux", "tcp", "quic", "macros", "relay", "dcutr", "ping", "autonat"] }
-serde_json.workspace = true
 igd-next = { version = "0.18.0", features = ["aio_tokio"], optional = true }
+
+# Web edition: the browser's fetch and WebSocket, and its event loop.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+gloo-net = { version = "0.6", default-features = false, features = ["websocket"] }
+wasm-bindgen-futures = "0.4"
+wasmtimer = "0.4"
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }

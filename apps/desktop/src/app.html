@@ -4,15 +4,7 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="text-scale" content="scale" />
-		<script>
-			// Set the theme before first paint so a light-theme user never sees a dark flash.
-			try {
-				var t = localStorage.getItem('umbra-theme') || 'dark';
-				if (t === 'system') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-				document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';
-				document.documentElement.dataset.density = localStorage.getItem('umbra-density') || 'cozy';
-			} catch (e) {}
-		</script>
+		<script src="%sveltekit.assets%/theme.js"></script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">

@@ -441,7 +441,7 @@ impl Core {
         let Some(key) = conv.history_kem.as_ref().and_then(|k| k.open(&aad(id, &channel), sealed).ok()) else { return };
         let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else { return };
         let (core, id, relays) = (self.clone(), *id, conv.relays());
-        tokio::spawn(async move {
+        self.spawn_owned(async move {
             let data = match core.fetch_chunks(&key, chunks, &relays, &sha3).await {
                 Ok(b) => b,
                 Err(e) => {

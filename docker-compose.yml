@@ -1,0 +1,65 @@
+# Umbra server: the relay plus the web edition, on one domain.
+#
+#   web    Caddy serving the web app, proxying /v1 (HTTP + WebSocket) to the relay
+#   relay  store-and-forward relay, TURN/STUN and media forwarder for calls
+#
+# Coolify: create a "Docker Compose" resource from this repository; give the
+# web service a domain and set UMBRA_RELAY_PUBLIC_IP. See docs/DEPLOY_COOLIFY.md.
+#
+# Plain Docker: put a TLS proxy in front of port 8080, then
+#   UMBRA_RELAY_PUBLIC_IP=203.0.113.10 docker compose up -d --build
+
+services:
+  web:
+    build:
+      context: .
+      target: web
+    restart: unless-stopped
+    environment:
+      # Coolify routes the domain you give this service to port 8080.
+      - SERVICE_FQDN_WEB_8080
+    ports:
+      # For plain Docker. Coolify routes through its own proxy instead, and
+      # this can be removed there.
+      - "${UMBRA_WEB_PORT:-8080}:8080"
+    depends_on:
+      relay:
+        condition: service_healthy
+
+  relay:
+    build:
+      context: .
+      target: relay
+    restart: unless-stopped
+    volumes:
+      - relay-data:/data
+    environment:
+      - UMBRA_RELAY_NAME=${UMBRA_RELAY_NAME:-umbra-relay}
+      - UMBRA_RELAY_DB=/data/relay.db
+      - UMBRA_RELAY_POW_BITS=${UMBRA_RELAY_POW_BITS:-14}
+      - UMBRA_RELAY_TTL_DAYS=${UMBRA_RELAY_TTL_DAYS:-14}
+      - UMBRA_RELAY_MAX_MB=${UMBRA_RELAY_MAX_MB:-0}
+      - UMBRA_RELAY_POLICY_URL=${UMBRA_RELAY_POLICY_URL:-}
+      # Takedown endpoint (DELETE /v1/admin/blob/<id>); off when empty.
+      - UMBRA_RELAY_ADMIN_TOKEN=${UMBRA_RELAY_ADMIN_TOKEN:-}
+      # Only Caddy (and Traefik in front of it) reach the relay's HTTP port,
+      # all on private Docker networks: believe their X-Forwarded-For.
+      - UMBRA_RELAY_TRUSTED_PROXIES=${UMBRA_RELAY_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}
+      # Calls: TURN/STUN and the media forwarder are UDP and are published
+      # straight on the host (they cannot go through an HTTP proxy).
+      - UMBRA_RELAY_PUBLIC_IP=${UMBRA_RELAY_PUBLIC_IP:?set UMBRA_RELAY_PUBLIC_IP to this server's public IP address}
+      - UMBRA_RELAY_TURN_LISTEN=0.0.0.0:3478
+      - UMBRA_RELAY_SFU_LISTEN=0.0.0.0:7701
+      # TURN relays from this UDP range; the same range is published below.
+      - UMBRA_RELAY_TURN_MIN_PORT=${UMBRA_RELAY_TURN_MIN_PORT:-49152}
+      - UMBRA_RELAY_TURN_MAX_PORT=${UMBRA_RELAY_TURN_MAX_PORT:-49407}
+      - RUST_LOG=${RUST_LOG:-info}
+    ports:
+      - "3478:3478/udp"
+      - "7701:7701/udp"
+      - "${UMBRA_RELAY_TURN_MIN_PORT:-49152}-${UMBRA_RELAY_TURN_MAX_PORT:-49407}:${UMBRA_RELAY_TURN_MIN_PORT:-49152}-${UMBRA_RELAY_TURN_MAX_PORT:-49407}/udp"
+    # The relay's HTTP port (7700) is not published: the web service proxies
+    # it. Publish it only to serve desktop apps on another domain or port.
+
+volumes:
+  relay-data:

@@ -4,8 +4,51 @@
     {
       "name": "umbra-ui",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["--prefix", "apps/desktop", "run", "dev", "--", "--port", "5173", "--strictPort"],
+      "runtimeArgs": [
+        "--prefix",
+        "apps/desktop",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5173",
+        "--strictPort"
+      ],
       "port": 5173
+    },
+    {
+      "name": "umbra-relay",
+      "runtimeExecutable": "cargo",
+      "runtimeArgs": [
+        "run",
+        "-p",
+        "umbra-relay",
+        "--",
+        "--listen",
+        "127.0.0.1:7710"
+      ],
+      "port": 7710,
+      "env": {
+        "CARGO_TARGET_DIR": "C:/dev/aidc-target"
+      }
+    },
+    {
+      "name": "umbra-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "apps/desktop",
+        "run",
+        "preview:web",
+        "--",
+        "--port",
+        "4173",
+        "--strictPort"
+      ],
+      "port": 4173,
+      "env": {
+        "UMBRA_DEV_RELAY": "http://127.0.0.1:7710"
+      }
     }
   ]
 }

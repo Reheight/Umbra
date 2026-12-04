@@ -677,7 +677,7 @@ impl Core {
         };
         self.emit(CoreEvent::ConvListChanged);
         let core = self.clone();
-        tokio::spawn(async move {
+        self.spawn_owned(async move {
             core.flush_quiet(outs).await;
             core.deliver_friend_notes(notes).await;
         });

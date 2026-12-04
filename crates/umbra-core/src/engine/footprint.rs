@@ -39,7 +39,7 @@ impl Core {
             let net = net.clone();
             async move {
                 match net {
-                    Some(n) => tokio::time::timeout(Duration::from_secs(20), n.info(url)).await.ok().and_then(|r| r.ok()),
+                    Some(n) => umbra_net::rt::timeout(Duration::from_secs(20), n.info(url)).await.ok().and_then(|r| r.ok()),
                     None => None,
                 }
             }

@@ -473,7 +473,7 @@ impl Core {
             return;
         }
         let (core, id, relays) = (self.clone(), *id, conv.relays());
-        tokio::spawn(async move {
+        self.spawn_owned(async move {
             let bundle = match core.fetch_chunks(&key, chunks, &relays, &sha3).await {
                 Ok(b) => b,
                 Err(e) => {

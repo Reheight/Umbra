@@ -49,11 +49,18 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 parking_lot = "0.12"
 bitflags = { version = "2", features = ["serde"] }
 proptest = "1"
+# std::time::{SystemTime, Instant} panic on wasm32-unknown-unknown; this is a drop-in.
+web-time = "1"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.dev]
+# File and line numbers in backtraces, without full debug info: test
+# binaries for this workspace are several times smaller this way.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2

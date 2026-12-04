@@ -3,7 +3,8 @@
 	import favicon from '#lib/assets/favicon.svg';
 	import type { LayoutProps } from './$types';
 	import TitleBar from '#lib/components/TitleBar.svelte';
-	import { isTauri } from '#lib/backend.ts';
+	import { isTauri, isWeb } from '#lib/backend.ts';
+	import TabNotice from '#lib/web/TabNotice.svelte';
 
 	let { children }: LayoutProps = $props();
 </script>
@@ -19,4 +20,5 @@
 	</div>
 {:else}
 	{@render children()}
+	{#if isWeb}<TabNotice />{/if}
 {/if}

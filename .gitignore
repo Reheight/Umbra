@@ -10,3 +10,6 @@ apps/desktop/.svelte-kit/
 .env.*
 *.db-shm
 *.db-wal
+
+# Build output of scripts/build.ps1
+/dist

@@ -3,7 +3,7 @@
 // networking happens here, but roles and channel permissions follow the same
 // rules as umbra-ledger so the settings screens behave realistically.
 
-import type { Backend } from './backend';
+import { DESKTOP_CAPS, type Backend } from './backend';
 import type { ActionInput, Category, Channel, ChannelKind, Community, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
 import { P, OWNER_RANK, DEFAULT_POLICY, type Policy } from './types';
 import { randomHex } from './util';
@@ -1185,6 +1185,7 @@ export function mockBackend(): Backend {
 
 	return {
 		demo: true,
+		caps: DESKTOP_CAPS,
 		async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
 			await new Promise((r) => setTimeout(r, 30));
 			const h = handlers[cmd];

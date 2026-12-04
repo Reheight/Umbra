@@ -63,6 +63,12 @@ struct Args {
     /// Refuse attachment chunks. Messages, joins and calls still work.
     #[arg(long, env = "UMBRA_RELAY_NO_FILES")]
     no_files: bool,
+    /// Reverse proxies whose X-Forwarded-For header is believed, as
+    /// comma-separated addresses or ranges (for example
+    /// 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 behind Docker). Without it the
+    /// header is ignored. Never list a range that clients can connect from.
+    #[arg(long, env = "UMBRA_RELAY_TRUSTED_PROXIES", value_delimiter = ',')]
+    trusted_proxies: Vec<umbra_relay::Cidr>,
 }
 
 /// The storage cap for an in-memory relay when none is given (as the desktop
@@ -102,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
         sfu,
         max_total_bytes: max_mb.saturating_mul(1024 * 1024),
         files: !a.no_files,
+        trusted_proxies: a.trusted_proxies,
         ..Default::default()
     })?;
     relay.start_media().await?;

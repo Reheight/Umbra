@@ -1,0 +1,4 @@
+# Web edition: getrandom 0.3+/0.4 need an explicit backend on wasm32-unknown-unknown,
+# where it reads randomness from the browser's crypto.getRandomValues.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="wasm_js"']

@@ -5,10 +5,9 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, watch};
+
+use crate::rt::{self, JoinHandle};
 use umbra_proto::{
     MailboxId,
     relay_api::{FetchRequest, WsClientMsg, WsServerMsg},
@@ -74,7 +73,7 @@ struct Inner {
     local: Mutex<HashMap<String, String>>,
     /// A client that uses no proxy, for relays on this computer.
     direct: reqwest::Client,
-    #[cfg(feature = "p2p")]
+    #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
     p2p: Mutex<Option<crate::p2p::P2pHandle>>,
 }
 
@@ -109,11 +108,11 @@ impl NetHub {
                 status: Mutex::new(HashMap::new()),
                 local: Mutex::new(HashMap::new()),
                 direct: http_client(None)?,
-                #[cfg(feature = "p2p")]
+                #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
                 p2p: Mutex::new(None),
             }),
         };
-        #[cfg(feature = "p2p")]
+        #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
         if hub.inner.cfg.p2p && hub.inner.cfg.blocked.is_none() {
             match crate::p2p::spawn(hub.inner.cfg.p2p_bootstrap.clone(), hub.inner.events.clone()) {
                 Ok(h) => *hub.inner.p2p.lock() = Some(h),
@@ -168,7 +167,7 @@ impl NetHub {
     }
 
     pub fn set_mailboxes(&self, set: HashSet<MailboxId>) {
-        #[cfg(feature = "p2p")]
+        #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
         if let Some(p) = self.inner.p2p.lock().as_ref() {
             p.set_topics(set.iter().copied().collect());
         }
@@ -192,7 +191,7 @@ impl NetHub {
         if let Some(local) = self.inner.local.lock().get(url) {
             return RelayClient::new(url, self.inner.direct.clone(), None).via(local);
         }
-        if is_loopback_url(url) && !crate::hop::net::loopback_is_remote() {
+        if is_loopback_url(url) && !loopback_is_remote() {
             return RelayClient::new(url, self.inner.direct.clone(), None);
         }
         RelayClient::new(url, self.inner.http.clone(), self.inner.cfg.socks5.clone())
@@ -224,7 +223,7 @@ impl NetHub {
     fn spawn_relay(&self, relays: &mut HashMap<String, RelayHandle>, url: String) {
         let client = self.make_client(&url);
         let pow = Arc::new(Mutex::new(None));
-        let task = tokio::spawn(relay_task(self.inner.clone(), client.clone(), pow.clone()));
+        let task = rt::spawn(relay_task(self.inner.clone(), client.clone(), pow.clone()));
         relays.insert(url, RelayHandle { client, task, pow });
     }
 
@@ -309,17 +308,17 @@ impl NetHub {
     /// trying in the background, so a relay that is down does not hold up
     /// a message the others already carry.
     pub async fn publish(&self, relays: &[String], mailbox: MailboxId, blob: Vec<u8>, gossip: bool) -> usize {
-        #[cfg(feature = "p2p")]
+        #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
         if gossip
             && let Some(p) = self.inner.p2p.lock().as_ref() {
                 p.publish(mailbox, blob.clone());
             }
-        #[cfg(not(feature = "p2p"))]
+        #[cfg(not(all(feature = "p2p", not(target_arch = "wasm32"))))]
         let _ = gossip;
         let (tx, mut rx) = mpsc::unbounded_channel();
         for r in relays {
             let (hub, r, blob, tx) = (self.clone(), r.clone(), blob.clone(), tx.clone());
-            tokio::spawn(async move {
+            rt::spawn(async move {
                 let ok = match hub.post(&r, mailbox, blob).await {
                     Ok(_) => true,
                     Err(e) => {
@@ -332,10 +331,10 @@ impl NetHub {
         }
         drop(tx);
         let mut ok = 0;
-        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut deadline: Option<rt::Instant> = None;
         loop {
             let next = match deadline {
-                Some(d) => match tokio::time::timeout_at(d, rx.recv()).await {
+                Some(d) => match rt::timeout_at(d, rx.recv()).await {
                     Ok(n) => n,
                     Err(_) => break,
                 },
@@ -344,7 +343,7 @@ impl NetHub {
             match next {
                 Some(true) => {
                     ok += 1;
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + PUBLISH_GRACE);
+                    deadline.get_or_insert_with(|| rt::Instant::now() + PUBLISH_GRACE);
                 }
                 Some(false) => {}
                 None => break,
@@ -363,12 +362,12 @@ impl NetHub {
     /// once every in-flight task has finished.
     pub fn shutdown(&self) {
         self.set_relays(&[]);
-        #[cfg(feature = "p2p")]
+        #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
         self.inner.p2p.lock().take();
     }
 
     pub fn p2p_peers(&self) -> usize {
-        #[cfg(feature = "p2p")]
+        #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
         if let Some(p) = self.inner.p2p.lock().as_ref() {
             return p.peer_count();
         }
@@ -442,7 +441,7 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
             set_status(&inner, &client.base, true, None).await;
             backoff = Duration::from_millis(500);
             catch_up(&inner, &client, &subscribed.iter().copied().collect::<Vec<_>>()).await?;
-            let mut ping = tokio::time::interval(Duration::from_secs(25));
+            let mut ping = rt::interval(Duration::from_secs(25));
             loop {
                 tokio::select! {
                     msg = ws_recv(&mut ws) => match msg {
@@ -475,9 +474,18 @@ async fn relay_task(inner: Arc<Inner>, client: RelayClient, pow: PowCache) {
         }
         set_status(&inner, &client.base, false, err).await;
         let jitter = Duration::from_millis(u64::from(umbra_crypto::random_bytes::<1>()[0]) * 4);
-        tokio::time::sleep(backoff + jitter).await;
+        rt::sleep(backoff + jitter).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
+}
+
+/// Whether loopback addresses are being treated as remote (a hop-network
+/// test setup). Browsers have no hop network.
+fn loopback_is_remote() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::hop::net::loopback_is_remote();
+    #[cfg(target_arch = "wasm32")]
+    false
 }
 
 /// A relay address on this computer.

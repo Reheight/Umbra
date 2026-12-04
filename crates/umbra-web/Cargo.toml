@@ -1,0 +1,32 @@
+[package]
+name = "umbra-web"
+description = "Umbra's engine for the web edition: umbra-core compiled to WebAssembly, run in a browser worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Everything is wasm-only: natively this crate is empty, so `cargo build`,
+# `cargo test` and clippy for the workspace are unaffected.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+umbra-core = { workspace = true, default-features = false }
+umbra-crypto.workspace = true
+umbra-proto.workspace = true
+umbra-store.workspace = true
+umbra-net = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+tracing.workspace = true
+zeroize.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+tracing-wasm = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

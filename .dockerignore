@@ -1,0 +1,20 @@
+# Build context for the Dockerfile: sources only.
+.git
+.github
+.claude
+.cargo/credentials*
+target
+dist
+fuzz
+audit
+**/node_modules
+apps/desktop/build
+apps/desktop/build-web
+apps/desktop/.svelte-kit
+apps/desktop/src/lib/wasm
+apps/desktop/src-tauri/target
+apps/desktop/src-tauri/gen
+relay.db*
+.umbra-*
+demo
+*.log

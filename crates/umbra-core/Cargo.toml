@@ -15,7 +15,6 @@ umbra-proto.workspace = true
 umbra-ledger.workspace = true
 umbra-store.workspace = true
 umbra-net = { workspace = true, default-features = false, features = ["upnp"] }
-tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,11 +25,20 @@ base64.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 zeroize.workspace = true
+web-time.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
 futures-util = "0.3.34"
 url = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
+
+# Web edition: no tokio runtime (umbra_net::rt runs tasks on the browser's
+# event loop), only its channels and locks.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }

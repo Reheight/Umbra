@@ -13,6 +13,9 @@
 use std::path::Path;
 
 use parking_lot::Mutex;
+
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use umbra_crypto::{aead::SymKey, kdf};
@@ -235,7 +238,7 @@ const MAX_BACKOFF_SECS: u64 = 300;
 const FREE_ATTEMPTS: u64 = 3;
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn secret_kek(secret: &[u8; 32]) -> SymKey {
@@ -360,8 +363,35 @@ impl Store {
         )
     }
 
+    /// Whether a database is stored at `path`.
     pub fn exists(path: &Path) -> bool {
-        path.exists()
+        #[cfg(not(target_arch = "wasm32"))]
+        return path.exists();
+        #[cfg(target_arch = "wasm32")]
+        web::exists(path)
+    }
+
+    /// Make the folder a database at `path` will be stored in. (The web
+    /// edition's storage has no folders.)
+    pub fn prepare_dir(dir: &Path) -> std::io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return std::fs::create_dir_all(dir);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    /// Remove the database at `path` with its journal files, such as half a
+    /// profile left by a failed restore. The store must not be open.
+    pub fn destroy(path: &Path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        web::delete(path);
     }
 
     /// The unlock methods enrolled in the database at `path`, readable while

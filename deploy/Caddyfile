@@ -1,0 +1,61 @@
+# Umbra web edition: serves the app and proxies the relay API on the same
+# origin, so the app's default relay is simply "this site".
+#
+# TLS is the job of whatever sits in front (Coolify's Traefik, or another
+# reverse proxy): this listens on plain HTTP, port 8080.
+
+{
+	admin off
+	auto_https off
+	servers {
+		# Traefik (or any proxy) on the private network in front of Caddy:
+		# keep its X-Forwarded-For so the relay sees the real client.
+		trusted_proxies static private_ranges
+		client_ip_headers X-Forwarded-For
+	}
+}
+
+:8080 {
+	encode zstd gzip
+
+	# The relay: HTTP API and WebSocket. Nothing else of the relay is
+	# reachable from outside (not /metrics, which is only on its own port).
+	handle /v1/* {
+		reverse_proxy {$UMBRA_RELAY_UPSTREAM:relay:7700} {
+			# Long-lived WebSocket subscriptions.
+			flush_interval -1
+			stream_close_delay 5m
+		}
+	}
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle {
+		root * /srv
+		# The service worker and the page must never be cached stale: they
+		# decide which version of the app runs.
+		@nocache path / /index.html /sw.js /service-worker.js /manifest.webmanifest
+		header @nocache Cache-Control "no-cache"
+		# Hashed build output never changes.
+		header /_app/immutable/* Cache-Control "public, max-age=31536000, immutable"
+		# A single-page app: every route is index.html.
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		# The page's own policy (scripts, connections, WebAssembly) is in a
+		# <meta> tag SvelteKit writes with hashes of its inline scripts. A
+		# <meta> cannot forbid framing, so that one is here.
+		Content-Security-Policy "frame-ancestors 'none'"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Permissions-Policy "camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()"
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}

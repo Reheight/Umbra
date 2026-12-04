@@ -1,7 +1,11 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+#[cfg(target_arch = "wasm32")]
+use gloo_net::websocket::Message;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::net::TcpStream;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use umbra_proto::{
     MailboxId,
@@ -16,8 +20,12 @@ use umbra_proto::{
 pub enum RelayError {
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("websocket: {0}")]
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
+    #[cfg(target_arch = "wasm32")]
+    #[error("websocket: {0}")]
+    Ws(String),
     #[error("proxy: {0}")]
     Proxy(String),
     #[error("relay returned {0}")]
@@ -57,12 +65,13 @@ pub fn fetch_cap(limit: u32) -> usize {
 }
 
 /// Read a response body, but no more than `max` bytes of it.
-pub(crate) async fn body_capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, RelayError> {
+pub(crate) async fn body_capped(r: reqwest::Response, max: usize) -> Result<Vec<u8>, RelayError> {
     if r.content_length().is_some_and(|n| n > max as u64) {
         return Err(RelayError::TooLarge(max));
     }
     let mut out = Vec::new();
-    while let Some(chunk) = r.chunk().await? {
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await.transpose()? {
         if out.len() + chunk.len() > max {
             return Err(RelayError::TooLarge(max));
         }
@@ -102,7 +111,7 @@ fn solve_bounded(
     body: &[u8],
     bits: u32,
     stop: &std::sync::atomic::AtomicBool,
-    deadline: std::time::Instant,
+    deadline: web_time::Instant,
 ) -> Option<Stamp> {
     let bh = pow::body_hash(body);
     let mut nonce = u64::from_le_bytes(umbra_crypto::random_bytes());
@@ -113,7 +122,7 @@ fn solve_bounded(
             }
             nonce = nonce.wrapping_add(1);
         }
-        if stop.load(std::sync::atomic::Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) || web_time::Instant::now() >= deadline {
             return None;
         }
     }
@@ -129,20 +138,42 @@ pub async fn solve_pow(tag: [u8; 32], body: std::sync::Arc<Vec<u8>>, params: &Po
     }
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel = CancelOnDrop(stop.clone());
-    let deadline = std::time::Instant::now() + POW_TIME_LIMIT;
+    let deadline = web_time::Instant::now() + POW_TIME_LIMIT;
     let (relay, minute) = (params.relay, params.minute());
+    #[cfg(not(target_arch = "wasm32"))]
     let stamp = tokio::task::spawn_blocking(move || solve_bounded(&tag, &relay, minute, &body, bits, &stop, deadline))
         .await
         .map_err(|e| RelayError::Pow(e.to_string()))?;
+    // No threads in the browser: search in short slices and let the rest
+    // of the engine run in between. Dropping the future stops the search.
+    #[cfg(target_arch = "wasm32")]
+    let stamp = loop {
+        let slice = (web_time::Instant::now() + POW_SLICE).min(deadline);
+        if let Some(s) = solve_bounded(&tag, &relay, minute, &body, bits, &stop, slice) {
+            break Some(s);
+        }
+        if web_time::Instant::now() >= deadline {
+            break None;
+        }
+        crate::rt::yield_now().await;
+    };
     stamp.ok_or_else(|| RelayError::Pow("gave up: it took too long".into()))
 }
+
+/// How long the web edition searches before yielding to other tasks.
+#[cfg(target_arch = "wasm32")]
+const POW_SLICE: Duration = Duration::from_millis(40);
 
 /// The time now by a relay's clock, in seconds.
 fn relay_secs(pow: &PowParams) -> u64 {
     (umbra_proto::now_ms() / 1000).saturating_add_signed(pow.clock_offset)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// The browser's WebSocket.
+#[cfg(target_arch = "wasm32")]
+pub type WsStream = gloo_net::websocket::futures::WebSocket;
 
 /// A SOCKS5 proxy address as the clients here need it: `socks5h://host:port`,
 /// where the `h` makes the proxy look names up (so no DNS query leaves this
@@ -170,6 +201,7 @@ pub fn normalize_proxy(proxy: &str) -> Result<url::Url, RelayError> {
 
 /// Build an HTTP client, optionally routed through SOCKS5 (see
 /// [`normalize_proxy`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> {
     crate::init_tls();
     let mut b = reqwest::Client::builder()
@@ -181,6 +213,19 @@ pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> 
         b = b.proxy(reqwest::Proxy::all(normalize_proxy(p)?.as_str()).map_err(RelayError::Http)?);
     }
     Ok(b.build()?)
+}
+
+/// The web edition's HTTP client: the browser's `fetch`. A browser page
+/// cannot route its traffic through a SOCKS5 proxy, so asking for one is
+/// refused rather than quietly ignored (which would expose the address the
+/// proxy was meant to hide).
+#[cfg(target_arch = "wasm32")]
+pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> {
+    if let Some(p) = socks5 {
+        normalize_proxy(p)?;
+        return Err(RelayError::Proxy("a browser cannot use a SOCKS5 proxy; use the desktop app or Tor Browser".into()));
+    }
+    Ok(reqwest::Client::new())
 }
 
 #[derive(Clone)]
@@ -324,6 +369,16 @@ impl RelayClient {
         Ok(u)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub async fn connect_ws(&self) -> Result<WsStream, RelayError> {
+        let url = self.ws_url()?;
+        if self.socks5.is_some() {
+            return Err(RelayError::Proxy("a browser cannot use a SOCKS5 proxy".into()));
+        }
+        WsStream::open(url.as_str()).map_err(|e| RelayError::Ws(e.to_string()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn connect_ws(&self) -> Result<WsStream, RelayError> {
         let url = self.ws_url()?;
         match &self.socks5 {
@@ -347,11 +402,31 @@ impl RelayClient {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub async fn ws_send(ws: &mut WsStream, m: &WsClientMsg) -> Result<(), RelayError> {
+    ws.send(Message::Bytes(postcard::to_stdvec(m).expect("serializable"))).await.map_err(|e| RelayError::Ws(e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn ws_recv(ws: &mut WsStream) -> Option<Result<WsServerMsg, RelayError>> {
+    use gloo_net::websocket::WebSocketError;
+    loop {
+        match ws.next().await? {
+            Ok(Message::Bytes(b)) => return Some(postcard::from_bytes(&b).map_err(RelayError::from)),
+            Ok(Message::Text(_)) => continue,
+            Err(WebSocketError::ConnectionClose(_)) => return None,
+            Err(e) => return Some(Err(RelayError::Ws(e.to_string()))),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn ws_send(ws: &mut WsStream, m: &WsClientMsg) -> Result<(), RelayError> {
     ws.send(Message::Binary(postcard::to_stdvec(m).expect("serializable").into())).await?;
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn ws_recv(ws: &mut WsStream) -> Option<Result<WsServerMsg, RelayError>> {
     loop {
         match ws.next().await? {
@@ -370,17 +445,14 @@ pub async fn fetch_text(socks5: Option<&str>, url: &str, max: usize) -> Result<S
     if !matches!(u.scheme(), "https" | "http") {
         return Err(RelayError::Url(format!("unsupported scheme {}", u.scheme())));
     }
-    let mut r = http_client(socks5)?.get(u).send().await?;
+    let r = http_client(socks5)?.get(u).send().await?;
     if !r.status().is_success() {
         return Err(RelayError::Status(r.status().as_u16()));
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = r.chunk().await? {
-        if body.len() + chunk.len() > max {
-            return Err(RelayError::Url(format!("document is larger than {max} bytes")));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = body_capped(r, max).await.map_err(|e| match e {
+        RelayError::TooLarge(_) => RelayError::Url(format!("document is larger than {max} bytes")),
+        e => e,
+    })?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -391,14 +463,14 @@ mod tests {
     #[test]
     fn bounded_solver_matches_the_relay_and_stops() {
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let far = std::time::Instant::now() + Duration::from_secs(60);
+        let far = web_time::Instant::now() + Duration::from_secs(60);
         let n = solve_bounded(&[7; 32], &[8; 32], 5, b"body", 10, &stop, far).unwrap();
         assert!(pow::verify(&[7; 32], &[8; 32], b"body", &n, 10), "a stamp the relay accepts");
         assert_eq!(n.minute, 5);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(solve_bounded(&[7; 32], &[8; 32], 5, b"body", 64, &stop, far), None, "stops when told");
         let gone = std::sync::atomic::AtomicBool::new(false);
-        assert_eq!(solve_bounded(&[7; 32], &[8; 32], 5, b"body", 64, &gone, std::time::Instant::now()), None, "stops at the deadline");
+        assert_eq!(solve_bounded(&[7; 32], &[8; 32], 5, b"body", 64, &gone, web_time::Instant::now()), None, "stops at the deadline");
     }
 
     #[test]

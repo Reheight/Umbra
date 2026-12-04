@@ -356,6 +356,12 @@ struct Inner {
     events: broadcast::Sender<CoreEvent>,
     #[allow(dead_code)]
     data_dir: PathBuf,
+    /// Short-lived tasks that hold the whole engine (fetching a join bundle
+    /// or history, syncing linked devices): aborted by [`Core::shutdown`],
+    /// so none keeps the store's key and the decrypted state alive past a lock.
+    tasks: PMutex<Vec<umbra_net::rt::JoinHandle<()>>>,
+    /// Set by [`Core::shutdown`]: tasks started after it are aborted at once.
+    shut: std::sync::atomic::AtomicBool,
 }
 
 /// The client engine. Cheap to clone.
@@ -380,7 +386,7 @@ fn mailbox_hex(m: &MailboxId) -> String {
 
 impl Core {
     pub fn profile_exists(data_dir: &Path) -> bool {
-        db_path(data_dir).exists()
+        Store::exists(&db_path(data_dir))
     }
 
     /// Create a new profile. Returns the core and the 24-word recovery phrase.
@@ -434,7 +440,7 @@ impl Core {
         if Self::profile_exists(data_dir) {
             return Err(CoreError::ProfileExists);
         }
-        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        Store::prepare_dir(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
         let store = Store::open(&db_path(data_dir), passphrase, params)?;
         store.put_raw("root", root.as_bytes())?;
         store.put("profile", &Profile { display_name: clean_name(display_name), settings })?;
@@ -611,6 +617,8 @@ impl Core {
                 public_relay: PMutex::new(None),
                 events,
                 data_dir: data_dir.to_owned(),
+                tasks: PMutex::new(Vec::new()),
+                shut: Default::default(),
             }),
         };
         core.restart_net().await?;
@@ -650,7 +658,7 @@ impl Core {
             old.shutdown();
             if key.relay_for_others {
                 // Let the old node's port go before a new node asks for it.
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                umbra_net::rt::sleep(Duration::from_millis(200)).await;
             }
         }
         if let Some(key) = want {
@@ -698,7 +706,7 @@ impl Core {
     /// Tell the app the moment a circuit in use is lost, so calls end with it.
     fn watch_hops(&self, hop: &HopNet) {
         let (weak, mut lost) = (Arc::downgrade(&self.inner), hop.lost());
-        tokio::spawn(async move {
+        umbra_net::rt::spawn(async move {
             while lost.changed().await.is_ok() {
                 let Some(inner) = weak.upgrade() else { break };
                 Core { inner }.emit(CoreEvent::NetworkCut { reason: "a member carrying your connection went away".into() });
@@ -735,7 +743,7 @@ impl Core {
 
     fn spawn_net_loop(&self, mut rx: mpsc::Receiver<NetEvent>) {
         let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
+        umbra_net::rt::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let Some(inner) = weak.upgrade() else { break };
                 let core = Core { inner };
@@ -752,8 +760,8 @@ impl Core {
 
     fn spawn_ticker(&self) {
         let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(3));
+        umbra_net::rt::spawn(async move {
+            let mut iv = umbra_net::rt::interval(Duration::from_secs(3));
             loop {
                 iv.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
@@ -856,7 +864,7 @@ impl Core {
             e.fetching = true;
             e.last_attempt = now;
             let (weak, id, socks5) = (Arc::downgrade(&self.inner), *id, socks5.clone());
-            tokio::spawn(async move {
+            umbra_net::rt::spawn(async move {
                 let mut hashes = HashSet::new();
                 let mut ok = true;
                 for url in &lists {
@@ -926,9 +934,11 @@ impl Core {
     /// main loop, and say so if something was removed or replaced on disk.
     fn check_stored_rows(&self, st: &St) {
         let convs: Vec<(ConvId, String)> = st.convs.iter().map(|(id, c)| (*id, c.name())).collect();
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
+        // Weak: a lock while this runs must not keep the store open.
+        let weak = Arc::downgrade(&self.inner);
+        umbra_net::rt::spawn_blocking(move || {
             for (id, name) in convs {
+                let Some(inner) = weak.upgrade() else { return };
                 if let Ok(false) = inner.store.verify_rows(&id) {
                     tracing::warn!(conv = %hx(&id), "stored rows do not match their summary");
                     let _ = inner.events.send(CoreEvent::Notice {
@@ -2120,11 +2130,11 @@ impl Core {
     /// a relay may not have them all yet: try for a while.
     fn spawn_admission(&self, head: JoinAcceptV4, then: impl FnOnce(&Core, &mut St, Admission) -> Result<()> + Send + 'static) {
         let core = self.clone();
-        tokio::spawn(async move {
+        self.spawn_owned(async move {
             let mut bundle = Err(CoreError::Denied("join accept is too large".into()));
             if head.chunks <= MAX_BUNDLE_CHUNKS {
                 for attempt in 0..8u64 {
-                    tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
+                    umbra_net::rt::sleep(Duration::from_secs(attempt * 2)).await;
                     bundle = core.fetch_chunks(&head.bundle_key, head.chunks, &clean_relays(&head.relays), &head.sha3).await;
                     if bundle.is_ok() {
                         break;
@@ -2524,7 +2534,7 @@ impl Core {
             self.inner.store.dump(BACKUP_SKIP, history)?
         };
         let pass = Zeroizing::new(passphrase.to_owned());
-        tokio::task::spawn_blocking(move || backup::seal(&dump, &pass, params))
+        umbra_net::rt::blocking(move || backup::seal(&dump, &pass, params))
             .await
             .map_err(|e| CoreError::BadInput(e.to_string()))?
     }
@@ -2550,7 +2560,7 @@ impl Core {
         if !dump.kv.iter().any(|(k, _)| k == "root") || !dump.kv.iter().any(|(k, _)| k == "profile") {
             return Err(CoreError::BadInput("this backup does not contain a profile".into()));
         }
-        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
+        Store::prepare_dir(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
         let path = db_path(data_dir);
         let filled = (|| -> Result<()> {
             let store = Store::open(&path, passphrase, params)?;
@@ -2567,9 +2577,7 @@ impl Core {
         })();
         if let Err(e) = filled {
             // Don't leave half a profile behind.
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
-            }
+            Store::destroy(&path);
             return Err(e);
         }
         Self::unlock(data_dir, passphrase, params).await
@@ -3121,7 +3129,7 @@ impl Core {
         let Some(net) = self.net() else { return false };
         let asks = relays.iter().map(|r| {
             let net = net.clone();
-            Box::pin(async move { matches!(tokio::time::timeout(Duration::from_secs(20), net.info(r)).await, Ok(Ok(_))) })
+            Box::pin(async move { matches!(umbra_net::rt::timeout(Duration::from_secs(20), net.info(r)).await, Ok(Ok(_))) })
         });
         let mut asks: Vec<_> = asks.collect();
         while !asks.is_empty() {
@@ -3155,9 +3163,9 @@ impl Core {
             return true;
         }
         let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
+        umbra_net::rt::spawn(async move {
             for _ in 0..2880 {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                umbra_net::rt::sleep(Duration::from_secs(30)).await;
                 let Some(inner) = weak.upgrade() else { return };
                 let core = Core { inner };
                 if let Some(pid) = pending
@@ -3685,7 +3693,37 @@ impl Core {
     }
 
     /// Shut down networking (on lock or exit).
+    /// Spawn a task that holds this engine. Tracked, so [`Core::shutdown`]
+    /// can abort it: otherwise it would keep the unlocked store alive (and
+    /// might write to it) after the profile locked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn spawn_owned(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.track(umbra_net::rt::spawn(f));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn spawn_owned(&self, f: impl std::future::Future<Output = ()> + 'static) {
+        self.track(umbra_net::rt::spawn(f));
+    }
+
+    fn track(&self, task: umbra_net::rt::JoinHandle<()>) {
+        let mut tasks = self.inner.tasks.lock();
+        if self.inner.shut.load(std::sync::atomic::Ordering::SeqCst) {
+            task.abort();
+            return;
+        }
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+
+    /// Stop the network and every task this session started. Locking calls
+    /// this; once the caller drops its `Core` nothing holds the engine, and
+    /// the store's key and the decrypted state are freed (keys are wiped).
     pub fn shutdown(&self) {
+        self.inner.shut.store(true, std::sync::atomic::Ordering::SeqCst);
+        for t in std::mem::take(&mut *self.inner.tasks.lock()) {
+            t.abort();
+        }
         if let Some(n) = self.inner.net.lock().take() {
             n.shutdown();
         }
@@ -3706,6 +3744,14 @@ struct HopKey {
 
 fn clean_prefs(mut p: Prefs) -> Prefs {
     p.auto_lock_minutes = p.auto_lock_minutes.min(24 * 60);
+    // A browser can neither build circuits through other members nor carry
+    // theirs (no raw sockets): the web edition has no hop network.
+    #[cfg(target_arch = "wasm32")]
+    {
+        p.hops = 0;
+        p.call_hops = 0;
+        p.relay_for_others = false;
+    }
     p.hops = p.hops.min(umbra_net::hop::MAX_HOPS as u8);
     p.call_hops = p.call_hops.min(umbra_net::hop::MAX_HOPS as u8);
     if p.node_port == 0 {
@@ -3843,6 +3889,19 @@ pub(crate) fn blocklist_url_ok(url: &str) -> bool {
     }
 }
 
+/// Download a blocklist from the browser (web edition). The browser does the
+/// fetch with its own rules: the host must answer CORS, and Chromium-based
+/// browsers refuse requests from a public page to private-network
+/// addresses. There is no proxy to go through.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_blocklist(socks5: Option<&str>, url: &str, max: usize) -> std::result::Result<String, String> {
+    if !blocklist_url_ok(url) {
+        return Err("its address must be https to a public host".into());
+    }
+    umbra_net::relay::fetch_text(socks5, url, max).await.map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// Download a blocklist, never from an internal address. Without a proxy the
 /// host is resolved here, every address it resolves to is checked, and the
 /// connection goes only to those addresses (a second lookup could answer
@@ -3997,5 +4056,56 @@ mod address_tests {
         }
         let many: Vec<String> = (0..40).map(|i| format!("https://r{i}.example")).collect();
         assert_eq!(clean_relays(&many).len(), MAX_NAMED_RELAYS);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// After `shutdown` and the caller's drop, nothing keeps the engine (and
+    /// with it the store's key and the decrypted state) alive, even a task
+    /// still waiting on the network with its own handle on the engine.
+    #[tokio::test]
+    async fn locking_frees_the_engine_even_with_tasks_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { relays: vec!["http://127.0.0.1:9".into()], ..Default::default() };
+        let (core, _) = Core::create_with(&dir.path().join("p"), "test-pass", "p", settings, Prefs::direct(), PassphraseParams::TEST)
+            .await
+            .unwrap();
+        let held = core.clone();
+        core.spawn_owned(async move {
+            umbra_net::rt::sleep(Duration::from_secs(3600)).await;
+            drop(held);
+        });
+        let weak = Arc::downgrade(&core.inner);
+        core.shutdown();
+        drop(core);
+        // Aborted tasks drop what they hold when the runtime next polls them.
+        for _ in 0..50 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            umbra_net::rt::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(weak.upgrade().is_none(), "something still holds the engine after lock");
+    }
+
+    #[tokio::test]
+    async fn tasks_started_after_lock_do_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { relays: vec!["http://127.0.0.1:9".into()], ..Default::default() };
+        let (core, _) = Core::create_with(&dir.path().join("p"), "test-pass", "p", settings, Prefs::direct(), PassphraseParams::TEST)
+            .await
+            .unwrap();
+        core.shutdown();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = ran.clone();
+        core.spawn_owned(async move {
+            umbra_net::rt::sleep(Duration::from_millis(1)).await;
+            r.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        umbra_net::rt::sleep(Duration::from_millis(50)).await;
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

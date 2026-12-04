@@ -18,6 +18,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
 - [Getting started](#getting-started)
+- [Web edition](#web-edition)
 - [Running a relay for others](#running-a-relay-for-others)
 - [How the pieces fit](#how-the-pieces-fit)
 - [Cryptography at a glance](#cryptography-at-a-glance)
@@ -115,7 +116,9 @@ Messages never travel member to member. Every client posts sealed envelopes to a
 | `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, storage cap, takedown endpoint, metrics, hop node directory, TURN and media forwarder. A library the app embeds, plus a standalone binary |
 | `crates/umbra-core` | The app engine: one `Core` per unlocked profile, with an async API and an event stream for the UI. `examples/demo.rs` seeds a local relay and two profiles |
 | `crates/umbra-auth` | Platform code: OS credential store, Windows Hello, FIDO2 keys, session-lock detection, protected clipboard |
-| `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack, the bundled relay host, tray, devices and updater |
+| `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack, the bundled relay host, tray, devices and updater. The same UI is the web edition (`src/lib/web`) |
+| `crates/umbra-web` | The engine for the web edition: `umbra-core` behind a wasm-bindgen API that mirrors the desktop app's commands |
+| `Dockerfile`, `docker-compose.yml`, `deploy/` | Relay and web edition images and the Caddy config; see `docs/DEPLOY_COOLIFY.md` |
 | `docs/THREAT_MODEL.md` | What Umbra protects, from whom, and where that protection stops |
 | `scripts/check.ps1` | Runs every check: clippy, all tests, the UI type check and `cargo audit` |
 | `fuzz/` | cargo-fuzz targets for the wire decoders and ledger ops (nightly, Linux). The same properties run on stable in `crates/*/tests/robustness.rs` |
@@ -172,9 +175,30 @@ cd apps/desktop; npm run dev
 
 Then open http://localhost:5173. In a plain browser, the UI runs against an in-memory demo backend (`src/lib/mock.ts`), with no crypto and no network.
 
+### Web edition
+
+The same app also runs in a browser, with the engine compiled to WebAssembly in a worker and the profile stored in the browser's own storage (OPFS, or IndexedDB where OPFS is missing). It needs a relay on its own origin:
+
+```powershell
+cargo run -p umbra-relay -- --listen 127.0.0.1:7710
+$env:UMBRA_DEV_RELAY = 'http://127.0.0.1:7710'; npm --prefix apps/desktop run dev:web
+```
+
+Building it needs the `wasm32-unknown-unknown` target, clang, and `wasm-bindgen-cli` at the version in `Cargo.lock` (`npm run build:wasm` says which). What the browser cannot do is hidden in the app with a reason: the hop network, SOCKS5/Tor, hosting a relay, Windows Hello and hardware keys, the tray and the updater. **The relay sees a web user's IP address**, and the server delivers the app's code on every visit. For those reasons the desktop app stays the private option.
+
+`scripts/build.ps1` builds both editions: the web edition (`dist/umbra-web-<version>.zip`) and the Windows installers.
+
 ---
 
 ## Running a relay for others
+
+### With Docker or Coolify
+
+`docker-compose.yml` runs the relay and the [web edition](#web-edition) on one domain: Caddy serves the app and proxies `/v1` to the relay. Desktop apps can use the same `https://` address as a relay. [docs/DEPLOY_COOLIFY.md](docs/DEPLOY_COOLIFY.md) has the setup, the environment variables and the UDP ports calls need.
+
+```powershell
+$env:UMBRA_RELAY_PUBLIC_IP = '203.0.113.10'; docker compose up -d --build
+```
 
 ### From the app
 
@@ -209,10 +233,11 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 | `--turn-listen` | — | Run TURN/STUN, for example `0.0.0.0:3478` (UDP) |
 | `--turn-min-port` / `--turn-max-port` | `49152` / `49999` | TURN relay port range |
 | `--sfu-listen` | — | Run the media forwarder, for example `0.0.0.0:7701` (UDP) |
+| `--trusted-proxies` | — | Comma-separated addresses or ranges of reverse proxies whose `X-Forwarded-For` is believed. Without it the header is ignored |
 
 Notes:
 
-- Put the relay behind TLS (Caddy, nginx) and give clients the `https://` URL.
+- Put the relay behind TLS (Caddy, nginx) and give clients the `https://` URL. Set `--trusted-proxies` to the proxy's address so `/v1/ip` and node listings see the real client.
 - `GET /v1/ip` returns the caller's address, so people setting up a relay can learn their public IP. Nothing is stored.
 - `GET /v1/info` reports limits, TURN and forwarder details. Clients pick these up by themselves.
 - `GET /v1/nodes` is the hop node directory. Nodes solve a proof of work and pass a reachability check, and each listing lasts 10 minutes.

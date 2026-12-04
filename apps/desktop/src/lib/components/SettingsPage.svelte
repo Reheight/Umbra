@@ -15,6 +15,7 @@
 	import AppearanceSettings from './AppearanceSettings.svelte';
 	import DevicesSettings from './DevicesSettings.svelte';
 	import HopSettings from './HopSettings.svelte';
+	import Unavailable from './Unavailable.svelte';
 	import VoiceSettings from './VoiceSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
 
@@ -39,12 +40,17 @@
 		relay: ['Relay', 'server', 'Host a relay from this computer'],
 		advanced: ['Advanced', 'settings', 'Developer mode and members you blocked']
 	};
-	const GROUPS: [string, Tab[]][] = [
-		['You', ['identity', 'look', 'notify', 'voice']],
-		['Privacy and safety', ['network', 'security', 'devices', 'backup', 'storage']],
-		['Hosting', ['relay']],
-		['Reference', ['updates', 'about', 'keys', 'advanced']]
-	];
+	// The web edition can't host a relay, and it updates itself on reload.
+	const GROUPS: [string, Tab[]][] = $derived(
+		(
+			[
+				['You', ['identity', 'look', 'notify', 'voice']],
+				['Privacy and safety', ['network', 'security', 'devices', 'backup', 'storage']],
+				['Hosting', app.caps.hostRelay ? ['relay'] : []],
+				['Reference', app.caps.updater ? ['updates', 'about', 'keys', 'advanced'] : ['about', 'keys', 'advanced']]
+			] as [string, Tab[]][]
+		).filter(([, ids]) => ids.length)
+	);
 	const SHORTCUTS: [string[], string][] = [
 		[['Ctrl', 'K'], 'Quick switcher: jump to a channel, community or action'],
 		[['Ctrl', ','], 'Open or close settings'],
@@ -154,7 +160,11 @@
 						</span>
 					</label>
 				{:else if tab === 'network'}
-					<HopSettings />
+					{#if app.caps.hops}
+						<HopSettings />
+					{:else}
+						<Unavailable title="Hops and proxies aren't available in the browser">A browser page can't open the direct connections that onion hops and SOCKS5 proxies need, so the relays you use see your IP address (other members still don't). For stronger anonymity, use the desktop app or open this site in Tor Browser.</Unavailable>
+					{/if}
 					<div class="label">Microphone and camera</div>
 					<div class="mb-4 flex flex-col gap-2">
 						{#each [['mic', 'Microphone', 'mic', 'Voice channels'], ['cam', 'Camera', 'video', 'Video in calls']] as [k, title, icon, use] (k)}
@@ -169,6 +179,7 @@
 							</div>
 						{/each}
 					</div>
+					{#if app.caps.socks5}
 					<span class="label">Anonymity level</span>
 					<div class="mb-4 grid grid-cols-2 gap-2">
 						{#each [['standard', 'Standard', 'Everything goes through relays, by way of the hops set above. Other members never see your IP address.'], ['high', 'High', 'All relay traffic goes through your proxy (Tor) instead of hops. Without a working proxy Umbra stays offline.']] as [v, t, d] (v)}
@@ -182,6 +193,7 @@
 					<label class="label" for="socks">SOCKS5 proxy (Tor or your own)</label>
 					<input id="socks" class="input font-mono text-sm" bind:value={s.socks5} placeholder="socks5h://127.0.0.1:9050" />
 					<p class="mt-1 mb-4 text-xs text-muted">Optional in Standard, required in High. A proxy set here replaces hops. If it is set and cannot be reached, Umbra does not connect at all. A system-wide VPN needs no setting here. Call media does not pass through a proxy: the relay carrying a call sees your IP address, other callers do not.</p>
+					{/if}
 					<div class="grid grid-cols-2 gap-3">
 						<label class="block"
 							><span class="label">Default relays</span>

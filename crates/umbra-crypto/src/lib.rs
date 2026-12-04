@@ -18,6 +18,7 @@ pub mod onion;
 pub mod mls;
 mod mls_storage;
 pub mod sig;
+pub mod wipe;
 
 pub use error::CryptoError;
 

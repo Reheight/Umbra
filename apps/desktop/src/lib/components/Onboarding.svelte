@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
-	import { errText } from '#lib/backend.ts';
+	import { errText, isWeb } from '#lib/backend.ts';
 	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import Logo from './Logo.svelte';
@@ -14,7 +14,8 @@
 	let phrase = $state('');
 	let anonymity = $state<Anonymity>('standard');
 	let socks = $state('socks5h://127.0.0.1:9050');
-	let relays = $state('http://127.0.0.1:7700');
+	// The web edition is served by its relay, so that is the default there.
+	let relays = $state(isWeb ? location.origin : 'http://127.0.0.1:7700');
 	let hops = $state(3);
 	let relayForOthers = $state(true);
 	const hopPrefs = () => ({ hops, relayForOthers });
@@ -234,6 +235,12 @@
 					</div>
 				{/if}
 
+				{#if !app.caps.hops}
+				<p class="flex items-start gap-2 rounded-lg bg-bg-3 p-3 text-xs text-muted">
+					<Icon name="info" size={14} class="shrink-0 text-secure" />
+					In the browser, Umbra connects straight to your relay: the relay sees your IP address, other members don't. The desktop app can hide it with hops or Tor.
+				</p>
+				{:else}
 				<fieldset>
 					<legend class="label">Network anonymity</legend>
 					<div class="grid grid-cols-2 gap-2">
@@ -253,6 +260,7 @@
 					</div>
 				{:else}
 					<HopChoice bind:hops bind:relayForOthers />
+				{/if}
 				{/if}
 				<details class="text-sm">
 					<summary class="cursor-pointer text-muted hover:text-text">Advanced: relays</summary>
@@ -300,12 +308,14 @@
 						<input id="lpass2" type="password" class="input" bind:value={pass2} autocomplete="new-password" />
 						{#if pass2 && pass !== pass2}<p class="mt-1 text-xs text-danger">Passphrases do not match</p>{/if}
 					</div>
+					{#if app.caps.socks5}
 					<div>
 						<label class="label" for="lproxy">SOCKS5 proxy (optional)</label>
 						<input id="lproxy" class="input font-mono text-sm" bind:value={linkProxy} placeholder="127.0.0.1:9050" />
 						<p class="mt-1 text-xs text-faint">Set this to link through Tor instead of hops.</p>
 					</div>
-					{#if !linkProxy.trim()}
+					{/if}
+					{#if app.caps.hops && !linkProxy.trim()}
 						<HopChoice bind:hops bind:relayForOthers />
 					{/if}
 					{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}

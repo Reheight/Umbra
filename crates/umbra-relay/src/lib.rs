@@ -70,6 +70,77 @@ pub struct RelayConfig {
     /// [`umbra_proto::relay_api::SMALL_BLOB`] are refused: messages, joins
     /// and calls still work, files do not.
     pub files: bool,
+    /// Reverse proxies (Caddy, Traefik, a load balancer) whose
+    /// `X-Forwarded-For` is believed. Empty = the header is ignored and the
+    /// caller is whoever opened the connection.
+    pub trusted_proxies: Vec<Cidr>,
+}
+
+/// An address range such as `10.0.0.0/8` or `fd00::/8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    bits: u8,
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.bits)).unwrap_or(0);
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.bits)).unwrap_or(0);
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+    /// `10.0.0.0/8`, `fd00::/8`, or a bare address (a single host).
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (ip, bits) = match s.trim().split_once('/') {
+            Some((ip, bits)) => (ip, Some(bits)),
+            None => (s.trim(), None),
+        };
+        let net: IpAddr = ip.parse().map_err(|_| format!("{s:?} is not an address or range"))?;
+        let net = net.to_canonical();
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let bits = match bits {
+            Some(b) => b.parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(|| format!("{s:?}: prefix length must be 0-{max}"))?,
+            None => max,
+        };
+        Ok(Self { net, bits })
+    }
+}
+
+/// The address of whoever is calling. `peer` is the connection's own source.
+/// Only when that is a trusted proxy is `X-Forwarded-For` read, right to
+/// left, skipping further trusted proxies: the first address that is not one
+/// is the client. Entries to its left were written by the client itself and
+/// are never believed.
+pub fn client_ip(trusted: &[Cidr], peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+    let peer = peer?.to_canonical();
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+    if !is_trusted(peer) {
+        return Some(peer);
+    }
+    let mut client = peer;
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(value) = value.to_str() else { return Some(client) };
+        for hop in value.rsplit(',') {
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else { return Some(client) };
+            client = ip.to_canonical();
+            if !is_trusted(client) {
+                return Some(client);
+            }
+        }
+    }
+    Some(client)
 }
 
 impl RelayConfig {
@@ -95,6 +166,7 @@ impl Default for RelayConfig {
             max_total_bytes: 0,
             nodes: true,
             files: true,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -503,9 +575,10 @@ async fn info(State(r): State<Shared>) -> impl IntoResponse {
 /// The caller's address as this relay sees it, so someone setting up a relay
 /// at home can learn their public IP. Needs the server to be started with
 /// `into_make_service_with_connect_info::<SocketAddr>()`.
-async fn caller_ip(req: Request) -> Response {
-    match req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        Some(ConnectInfo(addr)) => axum::Json(serde_json::json!({ "ip": addr.ip().to_canonical().to_string() })).into_response(),
+async fn caller_ip(State(r): State<Shared>, headers: HeaderMap, req: Request) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    match client_ip(&r.cfg.trusted_proxies, peer, &headers) {
+        Some(ip) => axum::Json(serde_json::json!({ "ip": ip.to_string() })).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -645,7 +718,8 @@ async fn announce_node(State(r): State<Shared>, headers: HeaderMap, req: Request
     if !r.cfg.nodes {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let caller = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    let caller = client_ip(&r.cfg.trusted_proxies, peer, &headers);
     let Ok(body) = axum::body::to_bytes(req.into_body(), 8 * 1024).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
     let Ok(a) = postcard::from_bytes::<NodeAnnounce>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
     let Some(ip) = node_ip(&a.node.addr) else { return (StatusCode::BAD_REQUEST, "address must be tcp://<ip>:<port>").into_response() };
@@ -901,6 +975,52 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    fn xff(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append("x-forwarded-for", v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn cidr_ranges() {
+        let docker: Cidr = "172.16.0.0/12".parse().unwrap();
+        assert!(docker.contains(ip("172.18.0.5")));
+        assert!(docker.contains(ip("::ffff:172.18.0.5")), "v4-mapped addresses are the v4 address");
+        assert!(!docker.contains(ip("172.32.0.1")));
+        assert!(!docker.contains(ip("fd00::1")));
+        let host: Cidr = "10.1.2.3".parse().unwrap();
+        assert!(host.contains(ip("10.1.2.3")) && !host.contains(ip("10.1.2.4")));
+        let all: Cidr = "::/0".parse().unwrap();
+        assert!(all.contains(ip("2001:db8::1")));
+        assert!("10.0.0.0/33".parse::<Cidr>().is_err());
+        assert!("not-an-ip".parse::<Cidr>().is_err());
+    }
+
+    #[test]
+    fn forwarded_for_is_only_believed_from_trusted_proxies() {
+        let trusted: Vec<Cidr> = vec!["10.0.0.0/8".parse().unwrap(), "172.16.0.0/12".parse().unwrap()];
+        let client = ip("203.0.113.7");
+        // No proxies configured: the header is ignored, whoever sends it.
+        assert_eq!(client_ip(&[], Some(ip("10.0.0.2")), &xff(&["203.0.113.7"])), Some(ip("10.0.0.2")));
+        // A caller that is not a proxy cannot claim another address.
+        assert_eq!(client_ip(&trusted, Some(client), &xff(&["198.51.100.1"])), Some(client));
+        // Through one proxy.
+        assert_eq!(client_ip(&trusted, Some(ip("172.18.0.3")), &xff(&["203.0.113.7"])), Some(client));
+        // Traefik then Caddy: skip both, and ignore what the client wrote on
+        // the left.
+        let h = xff(&["6.6.6.6, 203.0.113.7, 10.0.1.4"]);
+        assert_eq!(client_ip(&trusted, Some(ip("172.18.0.3")), &h), Some(client));
+        // Proxies that add a header line each instead of appending.
+        let h = xff(&["6.6.6.6", "203.0.113.7", "10.0.1.4"]);
+        assert_eq!(client_ip(&trusted, Some(ip("172.18.0.3")), &h), Some(client));
+        // A proxy with no header, or garbage: the last address known.
+        assert_eq!(client_ip(&trusted, Some(ip("172.18.0.3")), &HeaderMap::new()), Some(ip("172.18.0.3")));
+        assert_eq!(client_ip(&trusted, Some(ip("172.18.0.3")), &xff(&["junk, 10.0.1.4"])), Some(ip("10.0.1.4")));
+        assert_eq!(client_ip(&trusted, None, &xff(&["203.0.113.7"])), None);
     }
 
     #[test]
