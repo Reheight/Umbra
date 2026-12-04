@@ -302,7 +302,7 @@
 								><Icon name="settings" size={14} /></span>
 							{/if}
 							{#if app.mentionsFor(c.id, ch.id)}
-								<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[0.6rem] font-bold text-white" title="Mentions">{app.mentionsFor(c.id, ch.id)}</span>
+								<span class="grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1.5 text-[0.65rem] leading-none font-bold tabular-nums text-white" title="Mentions">{app.mentionsFor(c.id, ch.id)}</span>
 							{:else if unread}
 								<span class="size-2 rounded-full bg-accent" title="{unread} unread"></span>
 							{/if}

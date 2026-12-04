@@ -34,7 +34,7 @@
 			<Logo size={30} />
 		</div>
 		{#if dmUnread}
-			<span class="absolute -right-1 -bottom-1 grid h-5 min-w-5 place-items-center rounded-full border-4 border-bg-0 bg-danger px-1 text-[0.65rem] font-bold text-white">{dmUnread}</span>
+			<span class="absolute -right-1 -bottom-1 grid h-[22px] min-w-[22px] place-items-center rounded-full border-[3px] border-bg-0 bg-danger px-1.5 text-[0.7rem] leading-none font-bold tabular-nums text-white">{dmUnread > 99 ? '99+' : dmUnread}</span>
 		{/if}
 	</button>
 	<div class="h-px w-7 bg-line"></div>
@@ -58,7 +58,7 @@
 				{initials(c.name)}
 			</div>
 			{#if pings}
-				<span class="absolute -right-1 -bottom-1 grid h-5 min-w-5 place-items-center rounded-full border-4 border-bg-0 bg-danger px-1 text-[0.65rem] font-bold text-white" title="Mentions">
+				<span class="absolute -right-1 -bottom-1 grid h-[22px] min-w-[22px] place-items-center rounded-full border-[3px] border-bg-0 bg-danger px-1.5 text-[0.7rem] leading-none font-bold tabular-nums text-white" title="Mentions">
 					{pings > 99 ? '99+' : pings}
 				</span>
 			{:else if quiet}
