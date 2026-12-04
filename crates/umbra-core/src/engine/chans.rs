@@ -378,7 +378,24 @@ impl Core {
                     let _ = mls.delete_group(&gid);
                 }
                 if !welcome.is_empty() {
+                    let community_leaves: HashSet<Vec<u8>> =
+                        conv.group.as_ref().map(|g| mls.leaf_keys(g).into_iter().collect()).unwrap_or_default();
                     match mls.join_expecting(&welcome, &gid) {
+                        // Everyone in it, the device that let us in among
+                        // them, must be a device of the community that may
+                        // view the channel. A group founded by anyone else
+                        // would show them what is posted in it.
+                        Ok(g)
+                            if !mls.member_bindings(&g).iter().all(|b| {
+                                community_leaves.contains(&b.mls_sig_pk)
+                                    && conv.ledger.state().is_some_and(|s| s.can_view(&b.member_id(), &channel))
+                            }) =>
+                        {
+                            tracing::warn!(channel = %hx(&channel[..4]), "refused a private channel group with someone in it who may not view the channel");
+                            let _ = mls.delete_group(&gid);
+                            // Not a group that counts: whoever may found one still does.
+                            chan.rec.exists = false;
+                        }
                         Ok(g) => {
                             tracing::debug!(channel = %hx(&channel[..4]), "joined private channel group");
                             chan.group = Some(g);
