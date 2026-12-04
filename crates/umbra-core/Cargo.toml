@@ -30,6 +30,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 ammonia = "4"
 futures-util = "0.3.34"
 url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }

@@ -8,6 +8,12 @@ use super::*;
 
 static STRANGER_GRACE: AtomicU64 = AtomicU64::new(v4::STRANGER_GRACE_MS);
 static REJOIN_QUIET: AtomicU64 = AtomicU64::new(rejoin::REJOIN_QUIET_MS);
+static LOCAL_BLOCKLISTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether blocklists may come from this machine (tests serve them locally).
+pub(super) fn local_blocklists() -> bool {
+    LOCAL_BLOCKLISTS.load(Ordering::Relaxed)
+}
 
 /// How long a seat must be silent before a returning device may take it.
 pub(super) fn rejoin_quiet() -> u64 {
@@ -37,6 +43,13 @@ impl Core {
     #[doc(hidden)]
     pub fn debug_set_stranger_grace(ms: u64) {
         STRANGER_GRACE.store(ms, Ordering::Relaxed);
+    }
+
+    /// For tests: let blocklists be fetched from this machine, in every Core
+    /// of this process (a test serves its list on loopback).
+    #[doc(hidden)]
+    pub fn debug_allow_local_blocklists() {
+        LOCAL_BLOCKLISTS.store(true, Ordering::Relaxed);
     }
 
     /// For tests: how long a seat must be silent before a returning device

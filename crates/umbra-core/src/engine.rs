@@ -858,12 +858,7 @@ impl Core {
                 let mut hashes = HashSet::new();
                 let mut ok = true;
                 for url in &lists {
-                    if !blocklist_url_ok(url) {
-                        tracing::warn!("blocklist skipped: its address must be https");
-                        ok = false;
-                        continue;
-                    }
-                    match umbra_net::relay::fetch_text(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
+                    match fetch_blocklist(socks5.as_deref(), url, BLOCKLIST_MAX_BYTES).await {
                         Ok(text) => hashes.extend(parse_blocklist(&text)),
                         Err(e) => {
                             tracing::warn!(error = %e, "blocklist fetch failed");
@@ -3714,15 +3709,129 @@ pub(crate) fn card_relays(card: &ContactCard) -> Result<Vec<String>> {
     Ok(relays)
 }
 
-fn blocklist_url_ok(url: &str) -> bool {
+/// The most blocklists a community may subscribe to.
+pub(crate) const MAX_BLOCKLISTS: usize = 16;
+
+/// Whether `ip` is this machine, its local network or otherwise not a public
+/// address: a blocklist URL is set by a moderator, and must not make every
+/// member's device reach into its own network (SSRF).
+pub(crate) fn internal_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || o[0] == 0
+                // Carrier-grade NAT, 100.64.0.0/10.
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                // IETF protocol assignments, 192.0.0.0/24.
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // Benchmarking, 198.18.0.0/15, and the reserved 240.0.0.0/4.
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return internal_ip(IpAddr::V4(v4));
+            }
+            let s = a.segments();
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                // IPv4-compatible (::a.b.c.d) and everything else in ::/96.
+                || s[..6].iter().all(|x| *x == 0)
+                // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10.
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                // NAT64 64:ff9b::/96 can lead to any IPv4 address.
+                || (s[0] == 0x64 && s[1] == 0xff9b)
+        }
+    }
+}
+
+/// Whether a host name means this machine or its network whatever DNS says.
+fn local_name(d: &str) -> bool {
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".internal") || !d.contains('.')
+}
+
+/// Whether a blocklist may be fetched from `url`, judged on the URL alone:
+/// https to a public host, or http to an onion service.
+pub(crate) fn blocklist_url_ok(url: &str) -> bool {
+    if url.len() > 1024 {
+        return false;
+    }
     let Ok(u) = url::Url::parse(url) else { return false };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if debug::local_blocklists() && matches!(u.scheme(), "http" | "https") {
+        return true;
+    }
     match (u.scheme(), u.host()) {
-        ("https", Some(_)) => true,
-        ("http", Some(url::Host::Domain(d))) => d.ends_with(".onion") || d == "localhost",
-        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
-        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        ("https", Some(url::Host::Domain(d))) => !local_name(d),
+        ("https", Some(url::Host::Ipv4(a))) => !internal_ip(a.into()),
+        ("https", Some(url::Host::Ipv6(a))) => !internal_ip(a.into()),
+        ("http", Some(url::Host::Domain(d))) => d.ends_with(".onion"),
         _ => false,
     }
+}
+
+/// Download a blocklist, never from an internal address. Without a proxy the
+/// host is resolved here, every address it resolves to is checked, and the
+/// connection goes only to those addresses (a second lookup could answer
+/// differently). Through a proxy, the proxy resolves the name and connects
+/// from where it is. Redirects are not followed.
+async fn fetch_blocklist(socks5: Option<&str>, url: &str, max: usize) -> std::result::Result<String, String> {
+    if !blocklist_url_ok(url) {
+        return Err("its address must be https to a public host".into());
+    }
+    let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+    umbra_net::init_tls();
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent("umbra")
+        .redirect(reqwest::redirect::Policy::none());
+    match socks5 {
+        Some(p) => {
+            let proxy = umbra_net::relay::normalize_proxy(p).map_err(|e| e.to_string())?;
+            b = b.proxy(reqwest::Proxy::all(proxy.as_str()).map_err(|e| e.to_string())?);
+        }
+        None => {
+            if let Some(url::Host::Domain(d)) = u.host() {
+                let port = u.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((d, port)).await.map_err(|e| e.to_string())?.collect();
+                if addrs.is_empty() {
+                    return Err("its host does not resolve".into());
+                }
+                if !debug::local_blocklists() && addrs.iter().any(|a| internal_ip(a.ip())) {
+                    return Err("its host resolves to an address on this machine or its network".into());
+                }
+                b = b.resolve_to_addrs(d, &addrs);
+            }
+        }
+    }
+    let client = b.build().map_err(|e| e.to_string())?;
+    let mut r = client.get(u).send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("status {}", r.status().as_u16()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("larger than {max} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn invite_routing(secret: &[u8; 32]) -> RoutingSecret {
@@ -3783,5 +3892,50 @@ mod clock_tests {
         assert!(!typing_is_live(now - TYPING_LIVE_MS - 1, now), "a replayed signal");
         assert!(!typing_is_live(now - 3_600_000, now));
         assert!(!typing_is_live(now + MAX_CLOCK_AHEAD_MS, now));
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn blocklists_only_from_public_https() {
+        for bad in [
+            "http://example.com/list.txt",
+            "https://127.0.0.1/x",
+            "https://localhost/x",
+            "https://foo.localhost/x",
+            "https://10.0.0.5/x",
+            "https://192.168.1.1/x",
+            "https://172.16.0.1/x",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/x",
+            "https://0.0.0.0/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[fd00::1]/x",
+            "https://[fe80::1]/x",
+            "https://2130706433/x",
+            "https://router/x",
+            "https://user:pw@example.com/x",
+            "file:///etc/hosts",
+            "ftp://example.com/x",
+        ] {
+            assert!(!blocklist_url_ok(bad), "{bad}");
+        }
+        for good in ["https://example.com/list.txt", "https://93.184.216.34/x", "http://abcdefghijklmnop.onion/list"] {
+            assert!(blocklist_url_ok(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn relays_only_http() {
+        assert!(relay_url_ok("http://127.0.0.1:8080") && relay_url_ok("https://relay.example"));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://127.0.0.1/x", "http://", "https://u:p@relay.example"] {
+            assert!(!relay_url_ok(bad), "{bad}");
+        }
+        let many: Vec<String> = (0..40).map(|i| format!("https://r{i}.example")).collect();
+        assert_eq!(clean_relays(&many).len(), MAX_NAMED_RELAYS);
     }
 }

@@ -820,7 +820,16 @@ impl ActionInput {
                 }
                 Action::SetRelays { relays }
             }
-            ActionInput::SetBlocklists { lists } => Action::SetBlocklists { lists },
+            ActionInput::SetBlocklists { lists } => {
+                let lists: Vec<String> = lists.iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+                if lists.len() > crate::engine::MAX_BLOCKLISTS {
+                    return Err(CoreError::BadInput(format!("at most {} blocklists", crate::engine::MAX_BLOCKLISTS)));
+                }
+                if let Some(bad) = lists.iter().find(|l| !crate::engine::blocklist_url_ok(l)) {
+                    return Err(CoreError::BadInput(format!("a blocklist must be an https address on the internet: {bad}")));
+                }
+                Action::SetBlocklists { lists }
+            }
             ActionInput::SetRules { rules } => Action::SetRules { rules },
             ActionInput::Rename { name } => Action::Rename { name },
             ActionInput::SetIcon { icon } => {

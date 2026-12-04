@@ -8263,6 +8263,7 @@ dependencies = [
  "parking_lot",
  "postcard",
  "pulldown-cmark",
+ "reqwest",
  "serde",
  "serde_bytes",
  "serde_json",
