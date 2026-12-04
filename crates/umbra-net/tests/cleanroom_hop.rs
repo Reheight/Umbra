@@ -379,7 +379,7 @@ fn c_hop_06_cell_and_relay_decode_never_panic() {
     }
     assert!(RelayMsg::new(1, Relay::Data(vec![0; RELAY_PLAIN])).encode().is_err(), "oversized data must not encode");
     assert!(Cell::Relay(vec![0; 10]).encode().is_err(), "a relay cell of the wrong size must not encode");
-    for c in [Cell::Created([1; 32]), Cell::Destroy, Cell::Relay(vec![0; CELL_SIZE - 1])] {
+    for c in [Cell::Created(umbra_crypto::onion::Created { nonce: [1; 32], confirm: [1; 32] }), Cell::Destroy, Cell::Relay(vec![0; CELL_SIZE - 1])] {
         let e = c.encode().unwrap();
         assert_eq!(e.len(), CELL_SIZE);
     }

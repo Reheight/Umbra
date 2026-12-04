@@ -499,12 +499,13 @@ fn c_parse_06_mls_process_garbage_then_valid_still_works() {
 fn c_crypto_12_onion_accept_wrong_key_and_garbage() {
     let node = XWingKeypair::from_seed(&[31; 32]).unwrap();
     let other = XWingKeypair::from_seed(&[32; 32]).unwrap();
-    let (create, keys) = onion::create(node.public()).unwrap();
-    let hop = onion::accept(&node, &create).unwrap();
+    let (create, hs) = onion::create(node.public()).unwrap();
+    let (created, hop) = onion::accept(&node, &create).unwrap();
+    let keys = hs.finish(&created).unwrap();
     assert_eq!(keys.confirm(), hop.confirm(), "sanity: correct node derives different keys");
     match onion::accept(&other, &create) {
         Err(_) => {}
-        Ok(k) => assert_ne!(k.confirm(), keys.confirm(), "wrong node key produced matching confirm"),
+        Ok((_, k)) => assert_ne!(k.confirm(), keys.confirm(), "wrong node key produced matching confirm"),
     }
     for i in (0..create.len()).step_by(7) {
         let mut c = create.clone();
@@ -512,7 +513,7 @@ fn c_crypto_12_onion_accept_wrong_key_and_garbage() {
         let r = std::panic::catch_unwind(|| onion::accept(&node, &c));
         match r {
             Err(_) => panic!("accept panicked on flipped byte {i}"),
-            Ok(Ok(k)) => assert_ne!(k.confirm(), keys.confirm(), "tampered create (byte {i}) still confirms"),
+            Ok(Ok((_, k))) => assert_ne!(k.confirm(), keys.confirm(), "tampered create (byte {i}) still confirms"),
             Ok(Err(_)) => {}
         }
     }
@@ -566,8 +567,9 @@ proptest! {
         // C-CRYPTO-13: tampered cells never come out as valid different plaintext.
         thread_local!(static NODE: XWingKeypair = XWingKeypair::from_seed(&[35; 32]).unwrap());
         NODE.with(|node| {
-            let (create, keys) = onion::create(node.public()).unwrap();
-            let hop = onion::accept(node, &create).unwrap();
+            let (create, hs) = onion::create(node.public()).unwrap();
+            let (created, hop) = onion::accept(node, &create).unwrap();
+            let keys = hs.finish(&created).unwrap();
             let mut o = Onion::default();
             o.push(keys);
             let mut l = Layer::new(hop);
@@ -589,8 +591,9 @@ fn circuit(n: usize) -> (Onion, Vec<Layer>) {
     let mut layers = vec![];
     for i in 0..n {
         let node = XWingKeypair::from_seed(&[40 + i as u8; 32]).unwrap();
-        let (create, keys) = onion::create(node.public()).unwrap();
-        let hop = onion::accept(&node, &create).unwrap();
+        let (create, hs) = onion::create(node.public()).unwrap();
+        let (created, hop) = onion::accept(&node, &create).unwrap();
+        let keys = hs.finish(&created).unwrap();
         o.push(keys);
         layers.push(Layer::new(hop));
     }

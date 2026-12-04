@@ -30,14 +30,15 @@ async fn open(addr: &str, create: &[u8]) -> Option<Cell> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a02_replayed_create_is_refused() {
     let (node, addr) = node().await;
-    let (create, keys) = umbra_crypto::onion::create(node.onion()).unwrap();
+    let (create, hs) = umbra_crypto::onion::create(node.onion()).unwrap();
     match open(&addr, &create).await {
-        Some(Cell::Created(c)) => assert_eq!(&c, keys.confirm(), "control: the first opening works"),
+        Some(Cell::Created(c)) => assert!(hs.finish(&c).is_ok(), "control: the first opening works"),
         other => panic!("control: first CREATE not answered: {other:?}"),
     }
     let again = open(&addr, &create).await;
     assert!(!matches!(again, Some(Cell::Created(_))), "the node accepted a replayed CREATE and rebuilt the same circuit keys");
     // A fresh opening still works.
-    let (fresh, keys) = umbra_crypto::onion::create(node.onion()).unwrap();
-    assert!(matches!(open(&addr, &fresh).await, Some(Cell::Created(c)) if &c == keys.confirm()));
+    let (fresh, hs) = umbra_crypto::onion::create(node.onion()).unwrap();
+    let Some(Cell::Created(c)) = open(&addr, &fresh).await else { panic!("a fresh CREATE was not answered") };
+    assert!(hs.finish(&c).is_ok());
 }
