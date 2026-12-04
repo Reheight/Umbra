@@ -152,6 +152,10 @@ pub struct Relay {
 /// Most nodes listed at once, and most handed out in one answer.
 const MAX_NODES: usize = 5000;
 const MAX_NODES_LISTED: usize = 2000;
+/// Blob bytes in one fetch answer. Past it the answer stops early with
+/// `more` set, so one request cannot make the relay build (and hold the
+/// database for) gigabytes.
+pub const FETCH_BUDGET: usize = 16 * 1024 * 1024;
 
 /// The IP address in a node address, which must be `tcp://<ip>:<port>`.
 fn node_ip(addr: &str) -> Option<IpAddr> {
@@ -328,8 +332,9 @@ impl Relay {
         let db = self.db.lock();
         let mut st = db.prepare_cached("SELECT seq, blob FROM blobs WHERE mailbox=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
         let mut blobs = Vec::new();
+        let mut bytes = 0usize;
         let mut more = false;
-        for (mb, after) in req.wants.iter().take(512) {
+        'wants: for (mb, after) in req.wants.iter().take(512) {
             let remaining = limit.saturating_sub(blobs.len());
             if remaining == 0 {
                 more = true;
@@ -346,6 +351,13 @@ impl Relay {
                     more = true;
                     break;
                 }
+                // One answer carries at most FETCH_BUDGET bytes (but always
+                // at least one blob); the client asks again for the rest.
+                if !blobs.is_empty() && bytes + blob.len() > FETCH_BUDGET {
+                    more = true;
+                    break 'wants;
+                }
+                bytes += blob.len();
                 blobs.push(StoredBlob { mailbox: *mb, seq, blob });
             }
         }
