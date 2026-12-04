@@ -4,7 +4,7 @@
 //! the ledger disagree.
 
 use umbra_crypto::mls::HeldCommit;
-use umbra_ledger::InsertOutcome;
+use umbra_ledger::{Action, InsertOutcome};
 
 use super::*;
 
@@ -39,6 +39,39 @@ pub(super) struct Settled {
     pruned: Vec<OpHash>,
     voided: Vec<OpHash>,
     rebased: bool,
+}
+
+/// The spine of a ledger from its genesis to its tip, as far as this ledger
+/// holds it: each op with whether it is a checkpoint.
+fn spine_of(l: &Ledger) -> Vec<(OpHash, bool)> {
+    let on_spine = |o: &SignedOp| {
+        matches!(
+            o.op.kind,
+            OpKind::Genesis { .. } | OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } | OpKind::Act(Action::TransferOwnership { .. })
+        )
+    };
+    let checkpoint = |o: &SignedOp| matches!(o.op.kind, OpKind::Checkpoint { .. });
+    let mut out: Vec<(OpHash, bool)> =
+        l.snapshot().map(|s| s.spine.iter().map(|o| (o.hash(), checkpoint(o))).collect()).unwrap_or_default();
+    for o in l.ops().filter(|o| on_spine(o)) {
+        let h = o.hash();
+        if l.rejection(&h).is_none() && !l.is_void(&h) {
+            out.push((h, checkpoint(o)));
+        }
+    }
+    out
+}
+
+/// Whether `theirs` carries on from `ours`: every change of owner and the
+/// upgrade we hold are on their spine too, in the same order and before
+/// anything else of that kind. Checkpoints are left out of the comparison,
+/// because a ledger further on drops all but its latest one; what they sign
+/// is only trusted because of who signed them, and that follows from the
+/// owners. A spine that leaves out a handover we know of was signed by
+/// someone who no longer owns the community.
+pub(super) fn extends(ours: &Ledger, theirs: &Ledger) -> bool {
+    let strip = |v: Vec<(OpHash, bool)>| v.into_iter().filter(|(_, c)| !c).map(|(h, _)| h).collect::<Vec<_>>();
+    strip(spine_of(theirs)).starts_with(&strip(spine_of(ours)))
 }
 
 impl Settled {
@@ -485,6 +518,12 @@ impl Core {
             _ => false,
         };
         if !further {
+            return outs;
+        }
+        // Further on is not enough: it must be further along our own spine.
+        // A former owner can sign a spine that skips their handover.
+        if !extends(&conv.ledger, &theirs) {
+            tracing::warn!(conv = %hx(&id[..4]), "ignored a ledger whose spine does not carry on from ours");
             return outs;
         }
         let me = conv.my_id();

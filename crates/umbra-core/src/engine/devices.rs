@@ -644,6 +644,9 @@ impl Core {
             if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
                 return Err(CoreError::Denied("device welcome for a conversation we are not a member of".into()));
             }
+            if st.convs.get(&conv).is_some_and(|old| !v4::extends(&old.ledger, &ledger)) {
+                return Err(CoreError::Denied("device welcome: its ledger does not carry on from the one we hold".into()));
+            }
             st.convs.remove(&conv);
             st.mls.delete_group(&conv)?;
             let group = acc.join(&st.mls)?;

@@ -139,6 +139,16 @@ impl Core {
         .await
     }
 
+    /// For tests: this device's copy of a community's ledger (its snapshot
+    /// and every op it holds), as a modified client could read it.
+    #[doc(hidden)]
+    pub async fn debug_ledger(&self, conv: &str) -> Result<(Option<Snapshot>, Vec<SignedOp>)> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        Ok((c.ledger.snapshot(), c.ledger.ops().cloned().collect()))
+    }
+
     /// For tests: the encrypted group as this device sees it.
     #[doc(hidden)]
     pub async fn debug_group(&self, conv: &str) -> Result<DebugGroup> {

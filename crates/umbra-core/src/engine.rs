@@ -2194,6 +2194,10 @@ impl Core {
         if !ledger.state().is_some_and(|s| s.members.contains_key(&persona.id())) {
             return Err(CoreError::Denied("join accept does not show us as a member".into()));
         }
+        // Back in a community we were in: its ledger must carry on from ours.
+        if st.convs.get(&acc.community).is_some_and(|old| !v4::extends(&old.ledger, &ledger)) {
+            return Err(CoreError::Denied("join accept: its ledger does not carry on from the one we hold".into()));
+        }
         // A DM request names its sender by their contact card, which anyone
         // can copy. The person behind that card must really be in the DM.
         let me = persona.id();
