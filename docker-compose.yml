@@ -3,11 +3,15 @@
 #   web    Caddy serving the web app, proxying /v1 (HTTP + WebSocket) to the relay
 #   relay  store-and-forward relay, TURN/STUN and media forwarder for calls
 #
-# Coolify: create a "Docker Compose" resource from this repository; give the
-# web service a domain and set UMBRA_RELAY_PUBLIC_IP. See docs/DEPLOY_COOLIFY.md.
+# Nothing has to be set: every variable below has a working default, and the
+# relay finds this server's public IP by itself (STUN) when
+# UMBRA_RELAY_PUBLIC_IP is empty.
 #
-# Plain Docker: put a TLS proxy in front of port 8080, then
-#   UMBRA_RELAY_PUBLIC_IP=203.0.113.10 docker compose up -d --build
+# Coolify: create a "Docker Compose" resource from this repository and give
+# the web service an https:// domain. See docs/DEPLOY_COOLIFY.md.
+#
+# Plain Docker: docker compose up -d --build, then put a TLS proxy in front
+# of 127.0.0.1:8080.
 
 services:
   web:
@@ -19,9 +23,9 @@ services:
       # Coolify routes the domain you give this service to port 8080.
       - SERVICE_FQDN_WEB_8080
     ports:
-      # For plain Docker. Coolify routes through its own proxy instead, and
-      # this can be removed there.
-      - "${UMBRA_WEB_PORT:-8080}:8080"
+      # For plain Docker, on loopback only so just a proxy on this host can
+      # reach it. Coolify routes through its own proxy and ignores this.
+      - "${UMBRA_WEB_PORT:-127.0.0.1:8080}:8080"
     depends_on:
       relay:
         condition: service_healthy
@@ -47,7 +51,9 @@ services:
       - UMBRA_RELAY_TRUSTED_PROXIES=${UMBRA_RELAY_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}
       # Calls: TURN/STUN and the media forwarder are UDP and are published
       # straight on the host (they cannot go through an HTTP proxy).
-      - UMBRA_RELAY_PUBLIC_IP=${UMBRA_RELAY_PUBLIC_IP:?set UMBRA_RELAY_PUBLIC_IP to this server's public IP address}
+      # Empty: found at startup by asking public STUN servers. Set it if the
+      # server has several public addresses and you want a particular one.
+      - UMBRA_RELAY_PUBLIC_IP=${UMBRA_RELAY_PUBLIC_IP:-}
       - UMBRA_RELAY_TURN_LISTEN=0.0.0.0:3478
       - UMBRA_RELAY_SFU_LISTEN=0.0.0.0:7701
       # TURN relays from this UDP range; the same range is published below.

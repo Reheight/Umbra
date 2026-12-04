@@ -13,6 +13,7 @@
 //! anything.
 
 pub mod media;
+pub mod stun;
 
 use std::{
     collections::{HashMap, HashSet},

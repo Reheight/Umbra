@@ -45,10 +45,11 @@ struct Args {
     /// 0.0.0.0:7701. Off if unset.
     #[arg(long, env = "UMBRA_RELAY_SFU_LISTEN")]
     sfu_listen: Option<SocketAddr>,
-    /// The IP address clients reach this machine at. Required with
-    /// --turn-listen or --sfu-listen.
+    /// The IP address clients reach this machine at, used by
+    /// --turn-listen and --sfu-listen. Empty or "auto": found by asking
+    /// public STUN servers; if none answers, the relay runs without them.
     #[arg(long, env = "UMBRA_RELAY_PUBLIC_IP")]
-    public_ip: Option<IpAddr>,
+    public_ip: Option<String>,
     /// First UDP port TURN may relay from.
     #[arg(long, env = "UMBRA_RELAY_TURN_MIN_PORT", default_value_t = 49152)]
     turn_min_port: u16,
@@ -84,14 +85,29 @@ fn storage_cap_mb(db: Option<&std::path::Path>, max_mb: u64) -> u64 {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(umbra_relay::quiet_media_logs(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))).init();
     let a = Args::parse();
-    let need_ip = || a.public_ip.ok_or_else(|| anyhow::anyhow!("--public-ip is required with --turn-listen and --sfu-listen"));
-    let turn = match a.turn_listen {
-        Some(listen) => Some(TurnConfig { listen, public_ip: need_ip()?, ports: (a.turn_min_port, a.turn_max_port) }),
+    let wants_media = a.turn_listen.is_some() || a.sfu_listen.is_some();
+    let given = a.public_ip.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let public_ip: Option<IpAddr> = match given {
+        Some(s) => Some(s.parse().map_err(|_| anyhow::anyhow!("--public-ip {s:?} is not an IP address"))?),
+        None if wants_media => match umbra_relay::stun::public_ip().await {
+            Some(ip) => {
+                tracing::info!(%ip, "public address found by STUN (set --public-ip to choose it yourself)");
+                Some(ip)
+            }
+            None => {
+                tracing::warn!("no STUN server answered, so this machine's public address is unknown: TURN and the media forwarder are off (set --public-ip to turn them on)");
+                None
+            }
+        },
         None => None,
     };
-    let sfu = match a.sfu_listen {
-        Some(listen) => Some(SfuConfig { listen, public_ip: need_ip()? }),
-        None => None,
+    let turn = match (a.turn_listen, public_ip) {
+        (Some(listen), Some(public_ip)) => Some(TurnConfig { listen, public_ip, ports: (a.turn_min_port, a.turn_max_port) }),
+        _ => None,
+    };
+    let sfu = match (a.sfu_listen, public_ip) {
+        (Some(listen), Some(public_ip)) => Some(SfuConfig { listen, public_ip }),
+        _ => None,
     };
     let max_mb = storage_cap_mb(a.db.as_deref(), a.max_mb);
     if max_mb != a.max_mb {

@@ -9,32 +9,38 @@ One Docker Compose stack runs two services:
 
 Both live on one domain. The web app's default relay is that domain, and desktop apps can use the same address (`https://<your domain>`) as a relay.
 
+**No configuration is needed.** Every variable has a working default, and the relay finds the server's public IP address by itself at startup (it asks the public STUN servers of Cloudflare and Google which address its packets come from). The only things you choose are the domain and, for calls, the firewall.
+
 ## 1. Create the resource
 
 1. In Coolify: **+ New → Resource → Docker Compose** (from this Git repository).
 2. Build pack: **Docker Compose**, compose file `/docker-compose.yml`, base directory `/`.
 3. On the **web** service, set the domain, for example `https://chat.example.org`. Coolify routes it to port 8080 (the compose file declares `SERVICE_FQDN_WEB_8080`) and gets the TLS certificate. Leave the **relay** service without a domain.
-4. Remove the `ports:` entry of the `web` service, or leave it if port 8080 is free on the host and you also want plain HTTP there. Coolify does not need it.
+4. Deploy.
 
-## 2. Environment variables
+The domain must be **https**. Browsers only give the web edition its storage and crypto on a secure origin. If you leave the domain empty, Coolify makes up an `http://….sslip.io` one, which is fine for checking the relay with `curl` but not for using the app.
 
-| Variable | Needed | Default | What it does |
-|---|---|---|---|
-| `UMBRA_RELAY_PUBLIC_IP` | **yes** | none | The server's public IP. Calls give it to clients for TURN and the media forwarder. |
-| `UMBRA_RELAY_NAME` | no | `umbra-relay` | Name shown to clients |
-| `UMBRA_RELAY_POW_BITS` | no | `14` | Base proof-of-work difficulty per write |
-| `UMBRA_RELAY_TTL_DAYS` | no | `14` | How long blobs are kept |
-| `UMBRA_RELAY_MAX_MB` | no | `0` (no cap) | Storage cap; the oldest blobs go first |
-| `UMBRA_RELAY_POLICY_URL` | no | empty | Link to your content and abuse policy |
-| `UMBRA_RELAY_ADMIN_TOKEN` | no | empty (off) | Bearer token for `DELETE /v1/admin/blob/<envelope id>` (takedowns) |
-| `UMBRA_RELAY_TRUSTED_PROXIES` | no | private ranges | Proxies whose `X-Forwarded-For` is believed (see below) |
-| `UMBRA_RELAY_TURN_MIN_PORT` / `_MAX_PORT` | no | `49152` / `49407` | UDP range TURN relays from; it is published on the host as well |
+## 2. Environment variables (all optional)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `UMBRA_RELAY_PUBLIC_IP` | found by STUN | The server's public IP. Calls give it to clients for TURN and the media forwarder. Set it only if the server has several public addresses and you want a particular one. |
+| `UMBRA_RELAY_NAME` | `umbra-relay` | Name shown to clients |
+| `UMBRA_RELAY_POW_BITS` | `14` | Base proof-of-work difficulty per write |
+| `UMBRA_RELAY_TTL_DAYS` | `14` | How long blobs are kept |
+| `UMBRA_RELAY_MAX_MB` | `0` (no cap) | Storage cap; the oldest blobs go first |
+| `UMBRA_RELAY_POLICY_URL` | empty | Link to your content and abuse policy |
+| `UMBRA_RELAY_ADMIN_TOKEN` | empty (off) | Bearer token for `DELETE /v1/admin/blob/<envelope id>` (takedowns) |
+| `UMBRA_RELAY_TRUSTED_PROXIES` | private ranges | Proxies whose `X-Forwarded-For` is believed (see below) |
+| `UMBRA_RELAY_TURN_MIN_PORT` / `_MAX_PORT` | `49152` / `49407` | UDP range TURN relays from; it is published on the host as well |
+
+The relay logs the address it uses at startup (`public address found by STUN`). If no STUN server answers, for example because outgoing UDP is blocked, it still starts and serves messages, but calls through TURN and the media forwarder stay off until you set `UMBRA_RELAY_PUBLIC_IP`.
 
 Generate an admin token with `openssl rand -hex 32` if you want takedowns. Keep it in Coolify's secret variables.
 
-## 3. Open the firewall
+## 3. Open the firewall (for calls)
 
-Coolify's proxy handles 80 and 443. Calls also need UDP straight to the host:
+Coolify's proxy handles 80 and 443, and messaging needs nothing more. Calls also need UDP straight to the host; Docker publishes these ports, but a cloud provider's firewall or security group must let them in:
 
 | Port | Protocol | For |
 |---|---|---|
@@ -81,7 +87,7 @@ The relay only uses the client address for `/v1/ip` (a "what is my IP" helper) a
 ## Without Coolify
 
 ```sh
-UMBRA_RELAY_PUBLIC_IP=203.0.113.10 docker compose up -d --build
+docker compose up -d --build
 ```
 
-Then put any TLS reverse proxy in front of port 8080. It must pass WebSockets and set `X-Forwarded-For`. Let only that proxy reach port 8080 (for example `UMBRA_WEB_PORT=127.0.0.1:8080`). Where Docker rewrites the source of published ports (Docker Desktop, or the userland proxy), every direct caller looks like a private address, so it could claim any address in `X-Forwarded-For`. Browsers require HTTPS for the web edition's storage and crypto, except on `localhost`.
+Then put any TLS reverse proxy in front of `127.0.0.1:8080` (the port is only published on loopback by default). It must pass WebSockets and set `X-Forwarded-For`. If the proxy runs on another machine, set `UMBRA_WEB_PORT=8080` and let only that proxy reach it. Where Docker rewrites the source of published ports (Docker Desktop, or the userland proxy), every direct caller looks like a private address, so it could claim any address in `X-Forwarded-For`. Browsers require HTTPS for the web edition's storage and crypto, except on `localhost`.

@@ -33,7 +33,7 @@ RUN apt-get update \
  && rustup target add wasm32-unknown-unknown
 RUN --mount=type=bind,source=Cargo.lock,target=/tmp/Cargo.lock \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    v=$(grep -A1 '^name = "wasm-bindgen"$' /tmp/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p') \
+    v=$(tr -d '\r' < /tmp/Cargo.lock | grep -A1 '^name = "wasm-bindgen"$' | sed -n 's/^version = "\(.*\)"/\1/p') \
  && cargo install wasm-bindgen-cli --version "$v" --locked
 
 FROM wasm-tools AS wasm-build

@@ -196,10 +196,10 @@ On phones and tablets the web edition is the app: there is no App Store version.
 
 ### With Docker or Coolify
 
-`docker-compose.yml` runs the relay and the [web edition](#web-edition) on one domain: Caddy serves the app and proxies `/v1` to the relay. Desktop apps can use the same `https://` address as a relay. [docs/DEPLOY_COOLIFY.md](docs/DEPLOY_COOLIFY.md) has the setup, the environment variables and the UDP ports calls need.
+`docker-compose.yml` runs the relay and the [web edition](#web-edition) on one domain: Caddy serves the app and proxies `/v1` to the relay. Desktop apps can use the same `https://` address as a relay. Nothing needs to be configured: the relay finds the server's public IP itself (STUN), and every variable has a default. [docs/DEPLOY_COOLIFY.md](docs/DEPLOY_COOLIFY.md) has the setup, the optional variables and the UDP ports calls need.
 
 ```powershell
-$env:UMBRA_RELAY_PUBLIC_IP = '203.0.113.10'; docker compose up -d --build
+docker compose up -d --build
 ```
 
 ### From the app
