@@ -4,13 +4,14 @@
 	import { fmtBytes } from '#lib/util.ts';
 	import Icon from './Icon.svelte';
 
+	let current = $state('');
 	let pass = $state('');
 	let pass2 = $state('');
 	let history = $state(true);
 	let busy = $state(false);
 	let done = $state('');
 
-	const ok = $derived(pass.length >= 8 && pass === pass2);
+	const ok = $derived(!!current && pass.length >= 8 && pass === pass2);
 
 	async function exportNow(e: SubmitEvent) {
 		e.preventDefault();
@@ -18,7 +19,7 @@
 		busy = true;
 		done = '';
 		try {
-			const buf = await app.backend.exportBackup(pass, history);
+			const buf = await app.backend.exportBackup(current, pass, history);
 			const name = `umbra-backup-${new Date().toISOString().slice(0, 10)}.umbra`;
 			const url = URL.createObjectURL(new Blob([buf], { type: 'application/octet-stream' }));
 			const el = document.createElement('a');
@@ -27,6 +28,7 @@
 			el.click();
 			setTimeout(() => URL.revokeObjectURL(url), 30_000);
 			done = `${name} (${fmtBytes(buf.byteLength)}) was saved to your downloads folder.`;
+			current = '';
 			pass = '';
 			pass2 = '';
 		} catch (err) {
@@ -45,6 +47,10 @@
 	</p>
 
 	<form class="flex flex-col gap-3" onsubmit={exportNow}>
+		<label class="block">
+			<span class="label">Your current passphrase</span>
+			<input type="password" class="input" bind:value={current} autocomplete="current-password" />
+		</label>
 		<div class="grid grid-cols-2 gap-3">
 			<label class="block">
 				<span class="label">Backup passphrase</span>

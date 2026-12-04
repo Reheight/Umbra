@@ -824,7 +824,9 @@ export function mockBackend(): Backend {
 		profile: () => structuredClone(profile),
 		set_display_name: (a) => (profile.displayName = a.name),
 		update_settings: (a) => Object.assign(settings, a.settings),
-		change_passphrase: () => undefined,
+		change_passphrase: (a) => {
+			if (!a.current) throw 'wrong passphrase';
+		},
 		update_prefs: (a) => {
 			// A plain copy: the app passes live (proxied) state.
 			Object.assign(profile.prefs, JSON.parse(JSON.stringify(a.prefs)));
@@ -900,6 +902,7 @@ export function mockBackend(): Backend {
 		unlock_info: () => ({ methods: structuredClone(methods), requiredKey, retryAfter: 0, helloAvailable: true, fido2Available: true }),
 		unlock_slot: (a) => handlers.unlock({ passphrase: `slot ${a.id}` }),
 		enroll_method: (a) => {
+			if (!a.passphrase) throw 'wrong passphrase';
 			const label = a.kind === 'device' ? 'This device' : a.kind === 'hello' ? 'Windows Hello' : a.label || 'Security key';
 			const m = { id: ++methodSeq, kind: a.kind, label, created: Math.floor(Date.now() / 1000), standalone: true };
 			methods.push(m);
@@ -1201,7 +1204,8 @@ export function mockBackend(): Backend {
 			const b = m?._bytes as Uint8Array | undefined;
 			return b ? (b.slice().buffer as ArrayBuffer) : new ArrayBuffer(0);
 		},
-		async exportBackup() {
+		async exportBackup(current: string) {
+			if (!current) throw 'wrong passphrase';
 			await new Promise((r) => setTimeout(r, 400));
 			return new TextEncoder().encode('UMBRABK1 demo backup: nothing real is stored in demo mode').buffer as ArrayBuffer;
 		},

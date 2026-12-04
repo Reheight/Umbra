@@ -10,6 +10,10 @@
 	let policyPass = $state('');
 	let pass = $state('');
 	let pass2 = $state('');
+	// The current passphrase. Adding a way to unlock or changing the
+	// passphrase needs it: an unlocked session alone is not enough.
+	let addPass = $state('');
+	let oldPass = $state('');
 
 	const has = (k: SlotKind) => info?.methods.some((m) => m.kind === k) ?? false;
 	const keys = $derived(info?.methods.filter((m) => m.kind === 'fido2') ?? []);
@@ -46,8 +50,10 @@
 		}
 	}
 
-	const enroll = (kind: SlotKind, label = '') =>
-		run(kind, () => app.call<UnlockMethod>('enroll_method', { kind, label }), `${META[kind].title} is set up`);
+	async function enroll(kind: SlotKind, label = '') {
+		await run(kind, () => app.call<UnlockMethod>('enroll_method', { kind, label, passphrase: addPass }), `${META[kind].title} is set up`);
+		addPass = '';
+	}
 
 	const remove = (m: UnlockMethod) => run(`rm${m.id}`, () => app.call('remove_method', { id: m.id }), `${m.label} removed`);
 
@@ -57,8 +63,8 @@
 	}
 
 	async function changePass() {
-		await run('pass', () => app.call('change_passphrase', { passphrase: pass }), 'Passphrase changed');
-		pass = pass2 = '';
+		await run('pass', () => app.call('change_passphrase', { current: oldPass, passphrase: pass }), 'Passphrase changed');
+		pass = pass2 = oldPass = '';
 	}
 </script>
 
@@ -88,8 +94,10 @@
 
 	{#if required === null}
 		<div class="mb-5 flex flex-col gap-2">
+			<label class="label" for="addpass">Current passphrase, to add a way to unlock</label>
+			<input id="addpass" type="password" class="input" bind:value={addPass} autocomplete="current-password" />
 			{#if !has('hello')}
-				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy || !info.helloAvailable} onclick={() => enroll('hello')}>
+				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy || !addPass || !info.helloAvailable} onclick={() => enroll('hello')}>
 					<Icon name="fingerprint" size={18} class="shrink-0 text-accent" />
 					<span>
 						<span class="font-semibold">Unlock with Windows Hello</span>
@@ -100,7 +108,7 @@
 				</button>
 			{/if}
 			{#if !has('device')}
-				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy} onclick={() => enroll('device')}>
+				<button class="flex items-start gap-3 rounded-lg border border-line p-3 text-left text-sm hover:bg-bg-3/50 disabled:opacity-50" disabled={!!busy || !addPass} onclick={() => enroll('device')}>
 					<Icon name="monitor" size={18} class="shrink-0 text-accent" />
 					<span>
 						<span class="font-semibold">Stay signed in on this device</span>
@@ -121,7 +129,7 @@
 				{#if info.fido2Available}
 					<div class="mt-2 flex gap-2 pl-8">
 						<input class="input" bind:value={keyLabel} maxlength="32" placeholder="Name, e.g. Blue YubiKey" />
-						<button class="btn btn-primary shrink-0" disabled={!!busy} onclick={() => enroll('fido2', keyLabel).then(() => (keyLabel = ''))}>{busy === 'fido2' ? 'Touch your key…' : 'Add key'}</button>
+						<button class="btn btn-primary shrink-0" disabled={!!busy || !addPass} onclick={() => enroll('fido2', keyLabel).then(() => (keyLabel = ''))}>{busy === 'fido2' ? 'Touch your key…' : 'Add key'}</button>
 					</div>
 				{/if}
 			</div>
@@ -153,9 +161,11 @@
 
 <div class="rounded-lg border border-line p-3">
 	<div class="mb-2 text-sm font-semibold">Change passphrase</div>
+	<label class="label" for="op">Current passphrase</label>
+	<input id="op" type="password" class="input mb-3" bind:value={oldPass} autocomplete="current-password" />
 	<label class="label" for="np">New passphrase</label>
 	<input id="np" type="password" class="input mb-3" bind:value={pass} autocomplete="new-password" />
 	<label class="label" for="np2">Confirm</label>
 	<input id="np2" type="password" class="input mb-3" bind:value={pass2} autocomplete="new-password" />
-	<button class="btn btn-primary" disabled={!!busy || pass.length < 8 || pass !== pass2} onclick={changePass}>Change passphrase</button>
+	<button class="btn btn-primary" disabled={!!busy || !oldPass || pass.length < 8 || pass !== pass2} onclick={changePass}>Change passphrase</button>
 </div>

@@ -1642,7 +1642,7 @@ async fn backup_bytes(dir: &tempfile::TempDir, r: &TestRelay) -> Vec<u8> {
     let bob = client(dir, "bob", &r.url).await;
     let (conv, general, _) = found(&alice, &[&bob]).await;
     says(&alice, &[&bob], &conv, &general, "backed-up").await;
-    let b = alice.export_backup("backup-pass-123", true, P).await.unwrap();
+    let b = alice.export_backup("test-pass", None, "backup-pass-123", true, P).await.unwrap();
     alice.shutdown();
     bob.shutdown();
     b
@@ -1713,7 +1713,7 @@ async fn c_dev_04_restored_device_rotates_keys() {
     let bob = client(&dir, "bob", &r.url).await;
     let (conv, general, _) = found(&alice, &[&bob]).await;
     says(&alice, &[&bob], &conv, &general, "before-backup").await;
-    let b = alice.export_backup("backup-pass-123", true, P).await.unwrap();
+    let b = alice.export_backup("test-pass", None, "backup-pass-123", true, P).await.unwrap();
     let epoch = bob.debug_group(&conv).await.unwrap().epoch;
     alice.shutdown();
     drop(alice);

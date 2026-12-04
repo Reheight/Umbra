@@ -2489,7 +2489,22 @@ impl Core {
     /// Everything needed to carry on from this device, sealed under
     /// `passphrase`: identity, group keys, ledgers, settings and (optionally)
     /// message history. Cached attachment files are left out.
-    pub async fn export_backup(&self, passphrase: &str, history: bool, params: PassphraseParams) -> Result<Vec<u8>> {
+    ///
+    /// The file carries the root secret, so `current` (this profile's
+    /// passphrase, plus `second`, the required hardware key's secret, when
+    /// one is required) must be given: an unlocked session alone cannot
+    /// take everything away under a passphrase of its own choosing.
+    pub async fn export_backup(
+        &self,
+        current: &str,
+        second: Option<&[u8; 32]>,
+        passphrase: &str,
+        history: bool,
+        params: PassphraseParams,
+    ) -> Result<Vec<u8>> {
+        if !self.inner.store.verify_passphrase(current, second)? {
+            return Err(CoreError::Denied("wrong passphrase".into()));
+        }
         if passphrase.chars().count() < 8 {
             return Err(CoreError::BadInput("backup passphrase must be at least 8 characters".into()));
         }

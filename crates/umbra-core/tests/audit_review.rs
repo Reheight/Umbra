@@ -414,3 +414,18 @@ async fn c_dm_03_forced_third_leaf_removed_from_dm_group() {
     assert!(removed, "a third member's leaf forced into a DM's encrypted group is still there after 60 s");
     assert!(active(&bob, &dm).await, "bob lost the DM");
 }
+
+/// A-06: a backup carries the root secret, so an unlocked session alone
+/// (a walk-up attacker, or script in the webview) must not be able to take
+/// one away under a passphrase of its own choosing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a06_backup_export_needs_the_current_passphrase() {
+    let r = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &r.url).await;
+    let refused = alice.export_backup("not-the-passphrase", None, "attacker-pass", true, P).await;
+    assert!(refused.is_err(), "a backup was exported without the current passphrase");
+    let ok = alice.export_backup("test-pass", None, "my-backup-pass", true, P).await;
+    assert!(ok.is_ok(), "the right passphrase must still export: {:?}", ok.err());
+    alice.shutdown();
+}

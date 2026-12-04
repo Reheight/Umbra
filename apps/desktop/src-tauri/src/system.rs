@@ -117,9 +117,23 @@ pub async fn set_muted(s: State<'_, AppState>, conv: String, muted: bool) -> R<(
 // ---------------------------------------------------------------- backup
 
 #[tauri::command]
-pub async fn export_backup(s: State<'_, AppState>, passphrase: String, history: bool) -> R<Response> {
+/// `current` is this profile's passphrase: the file carries the root secret,
+/// so an unlocked session alone cannot export one.
+pub async fn export_backup(
+    s: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    current: String,
+    passphrase: String,
+    history: bool,
+) -> R<Response> {
+    let current = Zeroizing::new(current);
     let passphrase = Zeroizing::new(passphrase);
-    let bytes = core(&s).await?.export_backup(&passphrase, history, PassphraseParams::INTERACTIVE).await.map_err(e)?;
+    let c = core(&s).await?;
+    let second = crate::auth::required_secret(&window, &c).await?;
+    let bytes = c
+        .export_backup(&current, second.as_deref(), &passphrase, history, PassphraseParams::INTERACTIVE)
+        .await
+        .map_err(e)?;
     Ok(Response::new(bytes))
 }
 

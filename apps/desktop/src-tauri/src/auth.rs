@@ -270,10 +270,16 @@ pub async fn change_passphrase(
     let current = Zeroizing::new(current);
     let passphrase = Zeroizing::new(passphrase);
     let c = core(&s).await?;
-    let slots = c.slots().map_err(e)?;
-    let second = match required(&slots) {
-        Some(id) => Some(slot_secret(&window, find(&slots, id)?).await?),
-        None => None,
-    };
+    let second = required_secret(&window, &c).await?;
     c.change_passphrase(&current, &passphrase, second.as_deref()).await.map_err(e)
+}
+
+/// The required hardware key's secret, when one is required: asked for
+/// (touch the key) so that a check of the current passphrase covers both.
+pub(crate) async fn required_secret(window: &WebviewWindow, c: &Core) -> R<Option<Secret>> {
+    let slots = c.slots().map_err(e)?;
+    match required(&slots) {
+        Some(id) => Ok(Some(slot_secret(window, find(&slots, id)?).await?)),
+        None => Ok(None),
+    }
 }

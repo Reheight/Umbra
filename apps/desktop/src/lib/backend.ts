@@ -18,8 +18,9 @@ export interface Backend {
 	subscribe(cb: (evs: CoreEvent[]) => void): Promise<void>;
 	sendFile(meta: FileMeta, bytes: Uint8Array): Promise<Message>;
 	attachment(conv: string, message: string, index: number): Promise<ArrayBuffer>;
-	/** The profile, sealed under `passphrase`, as the bytes of a backup file. */
-	exportBackup(passphrase: string, history: boolean): Promise<ArrayBuffer>;
+	/** The profile, sealed under `passphrase`, as the bytes of a backup file.
+	 * `current` is this profile's passphrase: an unlocked session alone cannot export. */
+	exportBackup(current: string, passphrase: string, history: boolean): Promise<ArrayBuffer>;
 	/** Create the profile from a backup file and unlock it. */
 	importBackup(bytes: Uint8Array, backupPassphrase: string, passphrase: string): Promise<void>;
 	/** Set this device up from an existing one. `onDigits` gets the check digits to show while waiting for approval. */
@@ -48,7 +49,7 @@ async function tauriBackend(): Promise<Backend> {
 		},
 		sendFile: (meta, bytes) => invoke('send_file', bytes, { headers: { 'x-meta': b64url(JSON.stringify(meta)) } }),
 		attachment: (conv, message, index) => invoke('attachment', { conv, message, index }),
-		exportBackup: (passphrase, history) => invoke('export_backup', { passphrase, history }),
+		exportBackup: (current, passphrase, history) => invoke('export_backup', { current, passphrase, history }),
 		importBackup: (bytes, backupPassphrase, passphrase) =>
 			invoke('import_backup', bytes, { headers: { 'x-meta': b64url(JSON.stringify({ backupPassphrase, passphrase })) } }),
 		async linkDevice(args, onDigits) {

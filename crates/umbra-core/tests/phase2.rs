@@ -71,9 +71,9 @@ async fn backup_restores_membership_and_history() {
     eventually("alice has it", || async { has(&alice, &conv, &general, "before the backup").await }).await;
     alice.set_muted(&conv, true).unwrap();
 
-    assert!(alice.export_backup("short", true, P).await.is_err());
-    let full = alice.export_backup("backup-pass", true, P).await.unwrap();
-    let slim = alice.export_backup("backup-pass", false, P).await.unwrap();
+    assert!(alice.export_backup("test-pass", None, "short", true, P).await.is_err());
+    let full = alice.export_backup("test-pass", None, "backup-pass", true, P).await.unwrap();
+    let slim = alice.export_backup("test-pass", None, "backup-pass", false, P).await.unwrap();
     assert!(slim.len() < full.len());
     // Nothing recognisable in the file.
     assert!(!full.windows(17).any(|w| w == b"before the backup"));
