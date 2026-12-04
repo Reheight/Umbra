@@ -317,6 +317,10 @@ impl Core {
         }
         let rec = rec.clone();
         drop(f);
+        // A request from them shows in the DM, so a closed one comes back.
+        if !from_me && on {
+            self.reopen(id, None);
+        }
         self.save_friend(id, &rec);
         self.emit(CoreEvent::ConvListChanged);
     }
@@ -563,6 +567,7 @@ impl Core {
             if let Some(d) = existing {
                 let dm = d.rec.id;
                 drop(st);
+                self.reopen(&dm, None);
                 if friend {
                     self.set_friend(&hx(&dm), true).await?;
                 }

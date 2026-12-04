@@ -90,6 +90,8 @@ enum SelfMsg {
     Mute { conv: ConvId, muted: bool },
     /// Message history for a conversation, uploaded like an attachment.
     History { conv: ConvId, key: [u8; 32], chunks: u32, sha3: [u8; 32], relays: Vec<String> },
+    /// A DM closed at `at`, or opened again with `None`.
+    Closed { conv: ConvId, at: Option<u64> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,6 +346,10 @@ impl Core {
         self.sync_soon(SelfMsg::Mute { conv, muted });
     }
 
+    pub(super) fn sync_closed(&self, conv: ConvId, at: Option<u64>) {
+        self.sync_soon(SelfMsg::Closed { conv, at });
+    }
+
     pub(super) fn device_routes(
         &self,
         st: &St,
@@ -451,6 +457,11 @@ impl Core {
                     self.inner.muted.lock().remove(&conv);
                 }
                 self.emit(CoreEvent::ConvListChanged);
+            }
+            SelfMsg::Closed { conv, at } => {
+                if st.convs.get(&conv).is_some_and(|c| c.rec.is_dm) {
+                    self.mark_closed(conv, at)?;
+                }
             }
             SelfMsg::History { conv, key, chunks, sha3, relays } => {
                 if chunks as usize <= HISTORY_MAX_BYTES / CHUNK + 1 {

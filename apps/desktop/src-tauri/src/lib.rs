@@ -234,6 +234,12 @@ async fn leave(s: State<'_, AppState>, conv: String) -> R<()> {
     core(&s).await?.leave(&conv).await.map_err(e)
 }
 
+/// Hide a DM on this person's devices; the other side is not told.
+#[tauri::command]
+async fn close_dm(s: State<'_, AppState>, conv: String) -> R<()> {
+    core(&s).await?.close_dm(&conv).await.map_err(e)
+}
+
 // ---------------------------------------------------------------- messages
 
 #[tauri::command]
@@ -478,6 +484,7 @@ pub fn run() {
             join,
             cancel_join,
             leave,
+            close_dm,
             messages,
             send_message,
             edit_message,

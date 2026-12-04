@@ -242,7 +242,7 @@ function dmPartnerMenu(id: string): MenuEntry[] {
 			label: 'Close conversation',
 			icon: 'logout',
 			danger: true,
-			run: () => app.confirm(`Leave the conversation with ${d.name}?`, 'Its messages are deleted from your devices.', () => app.leave(d.id))
+			run: () => app.closeDm(d.id)
 		}
 	];
 }
@@ -550,7 +550,7 @@ export function dmMenu(s: ConvSummary): MenuEntry[] {
 			label: 'Close conversation',
 			icon: 'logout',
 			danger: true,
-			run: () => app.confirm(`Leave the conversation with ${s.name}?`, 'Its messages are deleted from your devices.', () => app.leave(s.id))
+			run: () => app.closeDm(s.id)
 		}
 	];
 }

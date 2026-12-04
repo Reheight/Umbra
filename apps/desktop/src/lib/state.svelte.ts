@@ -605,6 +605,17 @@ export class App {
 		return true;
 	}
 
+	/** Count a new message from someone else as a mention, and announce it. */
+	private notifyNew(conv: ConvSummary | undefined, id: string, m: Message) {
+		const k = key(id, m.channel);
+		const direct = m.mentionsMe || (conv?.isDm ?? false);
+		if (direct && !conv?.muted && !this.isMuted(id, m.channel) && this.notifyLevel(id, m.channel) !== 'none') {
+			this.mentions = { ...this.mentions, [k]: (this.mentions[k] ?? 0) + 1 };
+			this.syncBadge();
+		}
+		this.announce(conv, m, direct);
+	}
+
 	private handle(evs: CoreEvent[]) {
 		let listDirty = false;
 		for (const e of evs) {
@@ -618,12 +629,12 @@ export class App {
 						if (!visible) {
 							this.unread = { ...this.unread, [k]: (this.unread[k] ?? 0) + 1 };
 							const conv = this.list.convs.find((c) => c.id === e.conv);
-							const direct = e.message.mentionsMe || (conv?.isDm ?? false);
-							if (direct && !conv?.muted && !this.isMuted(e.conv, e.message.channel) && this.notifyLevel(e.conv, e.message.channel) !== 'none') {
-								this.mentions = { ...this.mentions, [k]: (this.mentions[k] ?? 0) + 1 };
-								this.syncBadge();
+							// Not listed yet: a closed DM this message just brought back.
+							if (conv) this.notifyNew(conv, e.conv, e.message);
+							else {
+								const m = e.message;
+								void this.refreshList().then(() => this.notifyNew(this.list.convs.find((c) => c.id === e.conv), e.conv, m));
 							}
-							this.announce(conv, e.message, direct);
 						}
 					}
 					// They sent it, so whatever they were typing is done.
@@ -865,7 +876,26 @@ export class App {
 	async leave(conv: string) {
 		// Refused while no relay answers: then nothing changed, so stay put.
 		const left = await this.try(() => this.call('leave', { conv }).then(() => true));
-		if (!left) return;
+		if (left) await this.leftConv(conv);
+	}
+
+	/**
+	 * Close a DM on this side only: it is hidden here and on your other
+	 * devices until either of you writes again, and they are not told. A DM
+	 * with nobody else in it is forgotten instead, with its messages.
+	 */
+	closeDm(conv: string) {
+		const s = this.list.convs.find((c) => c.id === conv);
+		const go = async () => {
+			if (await this.try(() => this.call('close_dm', { conv }).then(() => true))) await this.leftConv(conv);
+		};
+		// Nobody else is in it, so it could never come back: it goes for good.
+		if (s && (s.status === 'removed' || !s.peer)) this.confirm(`Remove the conversation with ${s.name}?`, 'Nobody else is in it, so its messages are deleted from your devices.', go);
+		else void go();
+	}
+
+	/** Move off a conversation that just left the list. */
+	private async leftConv(conv: string) {
 		if (this.activeConv === conv) {
 			this.activeConv = null;
 			this.community = null;

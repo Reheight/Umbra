@@ -382,3 +382,58 @@ async fn friend_requests_cannot_be_forged_or_outlive_a_cancel() {
     assert_eq!(alice_dm.members.len(), 1, "a withdrawn request's invite must not admit anyone");
     assert_eq!(friend_state(&alice, &dm).await, None);
 }
+
+async fn listed(c: &Core, dm: &str) -> bool {
+    c.conversations().await.0.iter().any(|s| s.id == dm)
+}
+
+/// Closing a DM is one-sided: it is hidden on your side only, nothing reaches
+/// the other person, and it comes back (with its history) once either of you
+/// writes again. A DM with nobody else left in it goes for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_dm_only_hides_it_on_your_side() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+
+    let bob_card = bob.profile().await.card;
+    let dm = alice.start_dm(&bob_card, "hello bob").await.unwrap();
+    eventually("bob gets the request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    bob.accept_dm(&requests_from(&bob, "alice").await[0].id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    say(&alice, &dm, "one").await;
+    eventually("bob reads one", || async { texts(&bob, &dm).await.contains(&"one".to_owned()) }).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // --- Alice closes it: hidden for her, nothing changes for Bob ------------------
+    alice.close_dm(&dm).await.unwrap();
+    assert!(!listed(&alice, &dm).await, "a closed DM leaves the list");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let theirs = bob.conversations().await.0.into_iter().find(|s| s.id == dm).unwrap();
+    assert!(theirs.peer.is_some(), "the other side is not told");
+
+    // --- Bob writes: it comes back with its history -------------------------------
+    say(&bob, &dm, "still there?").await;
+    eventually("alice's DM comes back", || async { listed(&alice, &dm).await }).await;
+    eventually("alice reads it", || async { texts(&alice, &dm).await.contains(&"still there?".to_owned()) }).await;
+    assert!(texts(&alice, &dm).await.contains(&"one".to_owned()), "closing keeps the history");
+    assert!(requests_from(&alice, "bob").await.is_empty(), "it is the same DM, not a new request");
+
+    // --- Opening it again from his card goes back to the same DM ------------------
+    alice.close_dm(&dm).await.unwrap();
+    assert!(!listed(&alice, &dm).await);
+    assert_eq!(alice.start_dm(&bob_card, "").await.unwrap(), dm);
+    assert!(listed(&alice, &dm).await);
+
+    // --- Once Bob has left, closing forgets it -------------------------------------
+    bob.leave(&dm).await.unwrap();
+    eventually("alice sees bob gone", || async {
+        alice.conversations().await.0.iter().any(|s| s.id == dm && s.peer.is_none())
+    })
+    .await;
+    alice.close_dm(&dm).await.unwrap();
+    assert!(!listed(&alice, &dm).await);
+    assert!(alice.community(&dm).await.is_err(), "a DM with nobody left is forgotten");
+}

@@ -309,6 +309,8 @@ export function mockBackend(): Backend {
 		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, fileCacheMb: 2048, autoUpdate: true }
 	};
 	const muted = new Set<string>();
+	/** DMs closed on this side only; a message from them brings one back. */
+	const closed = new Set<string>();
 
 	const people: RawMember[] = ['ada', 'bashō', 'cypher', 'dot', 'echo', 'ferris'].map((name, i) => ({
 		id: randomHex(32),
@@ -489,7 +491,7 @@ export function mockBackend(): Backend {
 	}
 
 	const list = (): ConvList => ({
-		convs: [...convs.values()].map((c) => {
+		convs: [...convs.values()].filter((c) => !closed.has(c.id)).map((c) => {
 			const v = view(c, me);
 			const peer = c.dm?.joined ? (c.members.find((m) => m.id !== me)?.id ?? null) : null;
 			return {
@@ -517,6 +519,7 @@ export function mockBackend(): Backend {
 	}
 
 	function mkMsg(conv: Conv, channel: string, author: string, text: string, replyTo: string | null = null): Message {
+		if (conv.dm && closed.delete(conv.id)) emit({ type: 'convListChanged' });
 		const arr = conv.msgs.get(channel) ?? [];
 		const raw = conv.members.find((m) => m.id === author)!;
 		const a = memberDto(conv, raw);
@@ -1018,6 +1021,12 @@ export function mockBackend(): Backend {
 			if (c.owner !== me) throw 'not allowed: only the owner can upgrade the community';
 			c.proto = 4;
 			c.ops++;
+		},
+		close_dm: (a) => {
+			const c = get(a.conv);
+			if (!c.dm) throw 'bad input: only a direct message can be closed';
+			closed.add(c.id);
+			emit({ type: 'convListChanged' });
 		},
 		leave: (a) => {
 			const c = get(a.conv);

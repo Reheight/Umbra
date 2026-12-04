@@ -41,6 +41,7 @@ use crate::{
 
 mod calls;
 mod chans;
+mod closing;
 mod devices;
 mod emoji;
 mod friends;
@@ -330,6 +331,8 @@ struct Inner {
     hop: PMutex<Option<(HopKey, HopNet)>>,
     prefs: PMutex<Prefs>,
     muted: PMutex<HashSet<ConvId>>,
+    /// DMs closed on this person's devices, with when: see [`closing`].
+    closed: PMutex<HashMap<ConvId, u64>>,
     blocklists: PMutex<HashMap<ConvId, Blocklist>>,
     friends: PMutex<friends::Friends>,
     /// Last accepted message time per (conversation, channel, sender), for slowmode.
@@ -553,6 +556,7 @@ impl Core {
         }
 
         let friends = friends::Friends::load(&store)?;
+        let closed = closing::load_closed(&store)?;
         let prefs: Prefs =
             store.get_raw("prefs")?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let muted: HashSet<ConvId> =
@@ -592,6 +596,7 @@ impl Core {
                 hop: PMutex::new(None),
                 prefs: PMutex::new(prefs),
                 muted: PMutex::new(muted),
+                closed: PMutex::new(closed),
                 blocklists: PMutex::new(blocklists),
                 friends: PMutex::new(friends),
                 slowmode: PMutex::new(HashMap::new()),
@@ -1641,6 +1646,10 @@ impl Core {
                 if let Some(p) = proved {
                     self.note_proof(id, &msg.id, backfill::Slot::Chat, p);
                 }
+                // Either side writing again brings a closed DM back.
+                if conv.rec.is_dm {
+                    self.reopen(id, Some(sm.ts));
+                }
                 let dto = self.message_dto(conv, &sm);
                 self.emit(CoreEvent::MessageUpserted { conv: hx(id), message: dto });
             }
@@ -2627,6 +2636,7 @@ impl Core {
         let mut convs: Vec<ConvSummary> = st
             .convs
             .values()
+            .filter(|c| !self.is_closed(&c.rec.id))
             .map(|c| {
                 let mut channels: Vec<ChannelDto> =
                     c.ledger.state().map(|s| ChannelDto::visible(s, &c.my_id())).unwrap_or_default();
@@ -2989,7 +2999,11 @@ impl Core {
         // between reconnects), ask the relays themselves.
         let relays = {
             let st = self.inner.st.lock().await;
-            st.convs.get(&id).filter(|c| c.rec.status == ConvStatus::Active).map(|c| c.relays())
+            // Alone in it, there is nobody to tell.
+            st.convs
+                .get(&id)
+                .filter(|c| c.rec.status == ConvStatus::Active && c.ledger.state().is_some_and(|s| s.members.len() > 1))
+                .map(|c| c.relays())
         };
         let reachable = match &relays {
             Some(r) => self.reaches_any(r) || self.answers_any(r).await,
@@ -3029,6 +3043,7 @@ impl Core {
             self.inner.store.delete_conversation(&id)?;
             let _ = self.inner.store.reclaim(u32::MAX);
             self.forget_friend(&id);
+            self.forget_closed(&id);
             self.refresh_subscriptions(&mut st);
             outs
         };
@@ -3339,6 +3354,24 @@ impl Core {
         let card = ContactCard::decode(card)?;
         if card.body.vk.id() == self.inner.home.id() {
             return Err(CoreError::BadInput("that's your own card".into()));
+        }
+        // Already talking to them (maybe in a DM closed since): go back there.
+        let them = card.body.vk.id();
+        let existing = {
+            let st = self.inner.st.lock().await;
+            st.convs
+                .values()
+                .find(|d| {
+                    d.rec.is_dm
+                        && d.rec.status == ConvStatus::Active
+                        && d.ledger.state().is_some_and(|s| s.members.contains_key(&them))
+                        && self.has_card(&d.rec.id, &them)
+                })
+                .map(|d| d.rec.id)
+        };
+        if let Some(dm) = existing {
+            self.reopen(&dm, None);
+            return Ok(hx(&dm));
         }
         let id = self.found("Direct message", GovModel::FounderLed, true).await?;
         let link = self.create_invite(&hx(&id), 1, 24 * 30).await?;

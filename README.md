@@ -43,7 +43,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 - Markdown, replies, edits, retractions, reactions, @mentions with autocomplete, typing indicators and search.
 - File attachments, encrypted and sent in chunks over relays, with a local cache that has a size limit.
 - **Signed messages.** In upgraded communities, the sending device signs every message, edit and retraction. A member who missed history asks another member for it and keeps only what the authors' signatures cover. The member who answers can leave messages out but cannot invent or change any.
-- DMs and friends. You can right-click anyone to message them or send a friend request. Closed DMs come back as message requests, and blocking is enforced in the core, not only hidden in the UI.
+- DMs and friends. You can right-click anyone to message them or send a friend request. Closing a DM only hides it on your side: the other person isn't told, and it comes back with its history when either of you writes again. Blocking is enforced in the core, not only hidden in the UI.
 
 ### Voice and video
 - Calls are a WebRTC full mesh for up to 6 people. When a 7th joins, the call moves to a media forwarder (SFU) on one of the community's relays, which handles up to 50 people.
