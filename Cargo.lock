@@ -8302,6 +8302,7 @@ dependencies = [
  "openmls_libcrux_crypto",
  "openmls_traits",
  "postcard",
+ "proptest",
  "serde",
  "serde_bytes",
  "serde_json",
