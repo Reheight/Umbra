@@ -24,6 +24,8 @@ pub mod hub;
 pub mod p2p;
 pub mod relay;
 pub mod rt;
+#[cfg(all(feature = "upnp", not(target_arch = "wasm32")))]
+pub mod upnp;
 
 pub use hub::{NetConfig, NetEvent, NetHub, Source};
 

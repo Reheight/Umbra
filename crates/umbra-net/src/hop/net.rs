@@ -871,7 +871,9 @@ mod upnp {
         time::Duration,
     };
 
-    use igd_next::{PortMappingProtocol::TCP, SearchOptions, aio::tokio::search_gateway};
+    use igd_next::PortMappingProtocol::TCP;
+
+    use crate::upnp::{find_router, lan_ip};
 
     use super::Inner;
 
@@ -880,24 +882,9 @@ mod upnp {
     const RENEW_EVERY: Duration = Duration::from_secs(20 * 60);
     const RETRY_EVERY: Duration = Duration::from_secs(2 * 60);
 
-    fn opts() -> SearchOptions {
-        let mut o = SearchOptions::default();
-        o.timeout = Some(Duration::from_secs(4));
-        o
-    }
-
-    /// This computer's address on the local network: the source address the
-    /// OS would use to reach the internet. Nothing is sent.
-    fn lan_ip() -> Option<IpAddr> {
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        s.connect("192.0.2.1:9").ok()?;
-        let ip = s.local_addr().ok()?.ip();
-        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
-    }
-
     async fn map_once(port: u16) -> Result<IpAddr, String> {
         let local = lan_ip().ok_or("this computer has no local network address")?;
-        let gw = search_gateway(opts()).await.map_err(|e| format!("no UPnP router answered ({e})"))?;
+        let gw = find_router(Duration::from_secs(4)).await.map_err(|e| format!("no UPnP router answered ({e})"))?;
         gw.add_port(TCP, port, SocketAddr::new(local, port), LEASE_SECS, "Umbra hops").await.map_err(|e| format!("the router refused TCP {port} ({e})"))?;
         gw.get_external_ip().await.map_err(|e| format!("the router gave no public address ({e})"))
     }
@@ -926,7 +913,7 @@ mod upnp {
     }
 
     pub(super) async fn unmap(port: u16) {
-        if let Ok(gw) = search_gateway(opts()).await {
+        if let Ok(gw) = find_router(Duration::from_secs(4)).await {
             let _ = gw.remove_port(TCP, port).await;
         }
     }

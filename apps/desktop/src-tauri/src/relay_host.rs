@@ -227,14 +227,7 @@ impl Inner {
     }
 }
 
-/// This computer's address on the local network: the source address the OS
-/// would use to reach the internet. Nothing is sent.
-pub fn lan_ip() -> Option<IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
-}
+pub use umbra_net::upnp::lan_ip;
 
 impl RelayHost {
     pub fn new(dir: PathBuf) -> Self {
@@ -269,7 +262,7 @@ impl RelayHost {
         if !self.inner.lock().await.cfg.public_host.trim().is_empty() {
             return false;
         }
-        let Ok(gw) = igd_next::aio::tokio::search_gateway(search_opts()).await else { return false };
+        let Ok(gw) = find_router().await else { return false };
         let Ok(ip) = gw.get_external_ip().await else { return false };
         let mut i = self.inner.lock().await;
         if i.public_ip == Some(ip) {
@@ -441,7 +434,7 @@ impl RelayHost {
     /// Learn the public address: from the router (UPnP) or by asking a relay.
     pub async fn detect(&self, via: &str) -> Result<String, String> {
         let ip = if via == "router" {
-            let gw = igd_next::aio::tokio::search_gateway(search_opts()).await.map_err(|err| format!("no UPnP router found ({err})"))?;
+            let gw = find_router().await.map_err(|err| format!("no UPnP router found ({err})"))?;
             gw.get_external_ip().await.map_err(e)?
         } else {
             if !(via.starts_with("https://") || via.starts_with("http://")) {
@@ -514,10 +507,10 @@ fn scope_name(s: Scope) -> &'static str {
     }
 }
 
-fn search_opts() -> igd_next::SearchOptions {
-    let mut o = igd_next::SearchOptions::default();
-    o.timeout = Some(Duration::from_secs(4));
-    o
+/// The router, asked from this computer's local network address first (see
+/// [`umbra_net::upnp`]).
+async fn find_router() -> Result<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>, String> {
+    umbra_net::upnp::find_router(Duration::from_secs(4)).await
 }
 
 /// Ask the router to forward the relay's ports here. The TURN relay range is
@@ -528,7 +521,7 @@ async fn map_ports(i: &mut Inner, cfg: &HostConfig, run: &mut Running) {
         i.upnp = Some("No local network address".into());
         return;
     };
-    let gw = match igd_next::aio::tokio::search_gateway(search_opts()).await {
+    let gw = match find_router().await {
         Ok(g) => g,
         Err(err) => {
             i.upnp = Some(format!("No UPnP router found ({err}). Forward the ports by hand."));
@@ -561,7 +554,7 @@ async fn map_ports(i: &mut Inner, cfg: &HostConfig, run: &mut Running) {
 }
 
 async fn unmap_ports(mapped: &[(igd_next::PortMappingProtocol, u16)]) {
-    let Ok(gw) = igd_next::aio::tokio::search_gateway(search_opts()).await else { return };
+    let Ok(gw) = find_router().await else { return };
     for (proto, port) in mapped {
         let _ = gw.remove_port(*proto, *port).await;
     }
