@@ -29,6 +29,7 @@ if (-not $DesktopOnly) {
     New-Item -ItemType Directory -Force dist | Out-Null
     $zip = "dist/umbra-web-$version.zip"
     if (Test-Path $zip) { Remove-Item $zip }
+    Copy-Item LICENSE.md, THIRD_PARTY_NOTICES.md -Destination "$app/build-web/"
     Compress-Archive -Path "$app/build-web/*" -DestinationPath $zip
     Write-Host "web edition: $zip" -ForegroundColor Green
 }

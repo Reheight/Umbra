@@ -82,6 +82,7 @@ RUN apt-get update \
  && useradd --system --uid 10001 --home-dir /data umbra \
  && mkdir -p /data && chown umbra /data
 COPY --from=relay-build /usr/local/bin/umbra-relay /usr/local/bin/umbra-relay
+COPY LICENSE.md THIRD_PARTY_NOTICES.md /usr/share/doc/umbra/
 USER umbra
 VOLUME /data
 ENV UMBRA_RELAY_LISTEN=0.0.0.0:7700 \
@@ -97,6 +98,9 @@ ENTRYPOINT ["umbra-relay"]
 FROM caddy:2-alpine AS web
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
 COPY --from=web-build /src/apps/desktop/build-web/ /srv/
+# Served next to the app, and kept where image tooling looks for them.
+COPY LICENSE.md THIRD_PARTY_NOTICES.md /srv/
+COPY LICENSE.md THIRD_PARTY_NOTICES.md /usr/share/doc/umbra/
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s \
   CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1

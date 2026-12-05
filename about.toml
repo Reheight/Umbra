@@ -1,0 +1,33 @@
+# cargo-about: which licenses third-party crates may carry, for
+# scripts/third-party-notices.mjs (THIRD_PARTY_NOTICES.md). cargo-deny
+# (deny.toml) enforces the same list in CI.
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    # Umbra's own crates (LICENSE.md); the notices script leaves them out.
+    "LicenseRef-Umbra-Terms-1.0",
+]
+# Every platform Umbra ships for: the Windows app, the Linux relay and
+# images, and the WebAssembly engine and voice isolation.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+ignore-dev-dependencies = true
+ignore-build-dependencies = false

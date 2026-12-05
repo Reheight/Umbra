@@ -1,0 +1,41 @@
+# cargo-deny: every crate Umbra ships must carry a license on this list, so a
+# dependency under the GPL, AGPL or another license that would clash with
+# the Umbra Terms (LICENSE.md) fails CI before it ships. about.toml holds the
+# same list for THIRD_PARTY_NOTICES.md. Checked in CI for both workspaces:
+#
+#   cargo deny check licenses
+#   cargo deny --manifest-path apps/desktop/voice/Cargo.toml --all-features check licenses
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+exclude-dev = true
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    # Umbra's own crates (LICENSE.md).
+    "LicenseRef-Umbra-Terms-1.0",
+]
+confidence-threshold = 0.9
+# The list is shared with about.toml; not every license on it is in use yet.
+unused-allowed-license = "allow"

@@ -2,6 +2,8 @@
 # the Windows app (MSI and NSIS installers) and the web edition (the engine
 # and voice isolation as WebAssembly plus the Svelte app), as workflow
 # artifacts. The server images (relay, and web behind Caddy) are built too.
+# Dependency licenses are checked against deny.toml, and every build ships
+# LICENSE.md and THIRD_PARTY_NOTICES.md (scripts/third-party-notices.mjs).
 #
 # Releases:
 #   - a version tag (vX.Y.Z, made by `node scripts/bump-version.mjs patch`)
@@ -53,6 +55,28 @@ jobs:
         working-directory: apps/desktop
       - run: node scripts/check-commands.mjs
 
+  licenses:
+    name: Licenses (cargo-deny, third-party notices)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-about
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci --ignore-scripts
+        working-directory: apps/desktop
+      # Every shipped crate must carry a license allowed in deny.toml.
+      - run: cargo deny check licenses
+      - run: cargo deny --manifest-path apps/desktop/voice/Cargo.toml --all-features check licenses
+      # THIRD_PARTY_NOTICES.md must match the dependencies being shipped.
+      - run: node scripts/third-party-notices.mjs --check
+
   web:
     name: Web edition
     runs-on: ubuntu-latest
@@ -86,6 +110,7 @@ jobs:
         run: |
           v=$(node -p "require('./apps/desktop/package.json').version")
           mkdir -p dist
+          cp LICENSE.md THIRD_PARTY_NOTICES.md apps/desktop/build-web/
           (cd apps/desktop/build-web && zip -qr "../../../dist/umbra-web-$v.zip" .)
       - uses: actions/upload-artifact@v7
         with:
@@ -131,7 +156,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [check, web, windows]
+    needs: [check, licenses, web, windows]
     if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
@@ -151,6 +176,7 @@ jobs:
           mkdir upload
           find artifacts -type f -exec mv -t upload {} +
           rm -rf artifacts && mv upload artifacts
+          cp LICENSE.md THIRD_PARTY_NOTICES.md artifacts/
           ls -l artifacts
       - name: Version release (vX.Y.Z)
         if: startsWith(github.ref, 'refs/tags/v')
