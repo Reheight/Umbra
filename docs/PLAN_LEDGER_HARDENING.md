@@ -1,6 +1,6 @@
 # Plan: ledger poisoning, abandoned communities, and signed grants
 
-Status: proposal, not started. Date: 2026-12-04.
+Status: implemented, 2026-12-04. See "Implementation status" at the end for what was built, where it differs from the plan, and what is left.
 
 This plan covers:
 
@@ -191,16 +191,12 @@ SecurityPolicy {
 
 ---
 
-## 5. Decisions still open
+## 5. Decisions
 
-1. **A concurrent ban during a split** (E6b): keep today's behaviour, where the fork's newcomers are unwound, or let admissions made under a then-valid grant stand?
-2. **A rival spine from the owner key** (E7): block until the user confirms, or only warn?
-3. **Defaults:**
-   - the grant window N (suggested 14 days);
-   - council silence D (30 days);
-   - vouches needed to end probation (2);
-   - the co-sign default for new communities (`Off`, or `Required { k: 1 }` with `WhenNoneRespond`).
-4. **Upgrading v4 communities to v5:** owner-initiated only, as today, or suggested automatically?
+1. **A concurrent ban during a split** (E6b): admissions made under a grant that was valid at the time **stand**, on protocol 5, when the ban is beside the admission rather than before it. The newcomer starts on probation, and `RemoveLineage` removes them in one step if needed. Protocol 4 keeps unwinding them, with a notice to the newcomer.
+2. **A rival spine from the owner key** (E7): **warn after adopting.** The client takes the spine that wins, as before, then says what was voided and whether its own changes could be made again.
+3. **Defaults:** grant window 14 days (at most 90), council silence 30 days, 2 vouches, co-signing **off** for new communities.
+4. **Upgrading to v5:** owner-initiated only. Communities below v5 show the owner a card suggesting it (Community settings → Security).
 
 ## 6. Order of work
 
@@ -211,3 +207,28 @@ SecurityPolicy {
 5. WS6 + WS7.
 
 Each step ends with `scripts/check.ps1` passing.
+
+---
+
+## Implementation status
+
+**Ledger** (`crates/umbra-ledger`): protocol 5 (`PROTO_V5`, now `PROTO_MAX`) with `Admit`/`Claim` ops carrying signed grants, `Cosigned`, `CouncilAnchor`, and the spine ops `SetCouncil` and `CouncilTransfer`; actions `SetSecurity`, `Vouch`, `EndProbation`, `RemoveLineage`. v5 state lives beside the v4 state (`State::v5`) and enters the digest and snapshots only on v5 ledgers, so v4 checkpoints hash as before. Checkpoints record anchors (at most one per 6 hours). Tests: `tests/poisoning.rs` (L1–L9, P1; L3 at 1k and 10k ops under `UMBRA_SLOW`) and `tests/grants.rs` (L9 flipped, L10–L16, E6b at ledger level, snapshot round trip).
+
+**Engine** (`crates/umbra-core`): new communities start on v5, and `@everyone` may invite only if the founder says so. Invites in v5 are grants (`engine/v5.rs`); co-sign requests and answers, the council's daily check-ins, the fallback after 24 hours, council transfer and re-founding are there too. WS2 notices: relay list changed by another member, rival history adopted or own changes voided (with how many were made again), seat unwound by a merge; lead claims beyond the claimant's backing are ignored. Debug hooks: `debug_inject_ops`, `debug_ledger_pull`, `debug_send_bundle`, `debug_partition`, `debug_author_on`. End-to-end: `tests/common/relays.rs` (restartable relays; policies `DropAll`, `DropFrom`, `Replay`, `Delay`, `Withhold`) and `tests/ledger_e2e.rs` (E1, E2 in part, E3, E4, E6a/b, E10; `UMBRA_SLOW=1 cargo test -p umbra-core --test ledger_e2e -- --ignored`).
+
+**App:** founding toggle "Members can invite" (off by default); Community settings → Security (v5 card for the owner, co-sign requests to approve or decline, co-signing, probation and time limits, recovery council, start a new community from this one); probation badges and Vouch / End probation / Remove everyone they let in on member cards; "waiting for co-signers" on invites. Commands `answer_cosign`, `set_council`, `council_transfer`, `refound_community` in the desktop shell and the web edition.
+
+**Where it differs from the plan:**
+
+- Grants are not sealed to one grantee. An invite grant is for whoever holds the link (`Grantee::Anyone`); its secret stays on the inviter's device, which admits the joiner, so the link works while that device is online. Role grants can name a member.
+- Automatic checkpoints: as before after enough ops or a quiet spell, and on protocol 5 also every 12 hours while the owner is online, so grants keep working in a quiet community.
+- Co-sign requests and answers travel inside the community's MLS group, not sealed to each signer: every member's device sees who asked whom to co-sign what.
+- Pending grants and co-sign requests are stored on the device that made them, not synced to the user's other devices.
+- Ledger level: two final rival owner spines stay split in the ledger (F2); the engine reconciles them by taking the one further on that carries on from its own.
+
+**Not done:**
+
+- `HostileRelay` policies `Reorder` and `Fork`; E2 is covered for replay and withholding only.
+- E5, E7, E8 and E9 as end-to-end tests. Their ledger-level counterparts are L5–L7, L9 flipped and L16; E9 needs days of owner silence, which only the ledger tests can simulate.
+- Inside a grant's window, the user of a grant can still pick the time they claim (THREAT_MODEL.md, "Backdating").
+
