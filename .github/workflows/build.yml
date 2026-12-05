@@ -145,7 +145,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Files to publish (flattened: the Windows artifact keeps msi/ and nsis/)
+      # Flattened, since the Windows artifact keeps msi/ and nsis/ folders.
+      - name: Files to publish
         run: |
           mkdir upload
           find artifacts -type f -exec mv -t upload {} +
