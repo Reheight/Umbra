@@ -181,25 +181,95 @@ impl Core {
         keys.into_iter().filter(|k| *k != mine).find_map(|k| self.inner.store.get::<ContactCard>(&k).ok().flatten())
     }
 
+    /// We share a DM with `them` already, or are joining one they invited us
+    /// to: a request from them now is an old copy that arrived late.
+    pub(super) fn talking_with(&self, st: &St, them: &MemberId) -> bool {
+        st.convs.values().any(|d| {
+            d.rec.is_dm
+                && d.rec.status == ConvStatus::Active
+                && d.ledger.state().is_some_and(|s| s.members.contains_key(them) && s.members.contains_key(&d.my_id()))
+                && self.has_card(&d.rec.id, them)
+        }) || st.pending_joins.values().any(|p| p.is_dm && self.has_card(&p.invite.community, them))
+    }
+
+    /// The DM we started with `them` that they have not joined yet: asking
+    /// again goes there, so they get one request however often it is sent.
+    pub(super) fn waiting_dm_to(&self, st: &St, them: &MemberId) -> Option<ConvId> {
+        st.convs
+            .values()
+            .find(|d| {
+                d.rec.is_dm
+                    && d.rec.status == ConvStatus::Active
+                    && d.ledger.state().is_some_and(|s| s.members.len() == 1 && s.members.contains_key(&d.my_id()) && !s.departed.contains(them))
+                    && self.has_card(&d.rec.id, them)
+            })
+            .map(|d| d.rec.id)
+    }
+
+    /// Drop requests from `them`, except `keep`. Returns how many went.
+    pub(super) fn drop_requests_from(&self, st: &mut St, them: &MemberId, keep: Option<&[u8; 16]>) -> usize {
+        let ids: Vec<[u8; 16]> = st
+            .dm_requests
+            .values()
+            .filter(|r| r.payload.from.body.vk.id() == *them && Some(&r.id) != keep)
+            .map(|r| r.id)
+            .collect();
+        for id in &ids {
+            st.dm_requests.remove(id);
+            let _ = self.inner.store.delete(&format!("dmreq/{}", hx(id)));
+            self.forget_request(id);
+        }
+        ids.len()
+    }
+
+    /// Requests from people we have since started talking to go away.
+    pub(super) fn drop_stale_requests(&self, st: &mut St) {
+        let senders: HashSet<MemberId> = st.dm_requests.values().map(|r| r.payload.from.body.vk.id()).collect();
+        let mut gone = 0;
+        for them in senders {
+            if self.talking_with(st, &them) {
+                gone += self.drop_requests_from(st, &them, None);
+            }
+        }
+        if gone > 0 {
+            self.emit(CoreEvent::ConvListChanged);
+        }
+    }
+
     /// Record a DM request (from a pasted card or a community) and tell the UI.
     pub(super) fn add_dm_request(&self, st: &mut St, payload: DmInvitePayload, friend: bool, via: String) -> Result<()> {
         if payload.from.body.vk.id() == self.inner.home.id() || st.convs.contains_key(&payload.invite.community) {
             return Ok(());
         }
-        if self.blocked(&payload.from.body.vk.id()) {
+        if self.blocked(&payload.from.body.vk.id()) || self.talking_with(st, &payload.from.body.vk.id()) {
             return Ok(());
         }
         // The same conversation again (two of our devices, a resend, another
         // message from someone whose conversation we closed) is one request,
         // showing the latest message.
         if let Some(r) = st.dm_requests.values_mut().find(|r| r.payload.invite.community == payload.invite.community) {
-            if r.payload.from.body.vk.id() == payload.from.body.vk.id()
-                && !payload.greeting.is_empty()
-                && r.payload.greeting != payload.greeting
-            {
+            if r.payload.from.body.vk.id() != payload.from.body.vk.id() {
+                return Ok(());
+            }
+            let mut changed = false;
+            // A message request they have since made a friend request.
+            if friend {
+                let mut f = self.inner.friends.lock();
+                if let Some(x) = f.extra.get_mut(&r.id)
+                    && !x.friend
+                {
+                    x.friend = true;
+                    let _ = self.inner.store.put(&format!("dmreqx/{}", hx(&r.id)), &*x);
+                    changed = true;
+                }
+            }
+            if !payload.greeting.is_empty() && r.payload.greeting != payload.greeting {
                 r.payload = payload;
                 r.received = now_ms();
                 self.inner.store.put(&format!("dmreq/{}", hx(&r.id)), &*r)?;
+                changed = true;
+            }
+            if changed {
                 self.emit(CoreEvent::DmRequest(self.dm_dto(r)));
             }
             return Ok(());
@@ -352,6 +422,7 @@ impl Core {
     /// Post our card where it is missing, deliver requests whose card has
     /// arrived, and tell DM partners whether we want to be friends.
     pub(super) fn friends_tick(&self, st: &mut St, now: u64) -> (Vec<Out>, Vec<FriendNote>) {
+        self.drop_stale_requests(st);
         let mut outs = Vec::new();
         let mut notes = Vec::new();
         let ids: Vec<ConvId> = st.convs.keys().copied().collect();
@@ -681,9 +752,10 @@ impl Core {
         }
         let card_relays = card_relays(&card)?;
         // Already talking to them: say yes in that DM.
-        let existing = {
+        let (existing, waiting) = {
             let st = self.inner.st.lock().await;
-            st.convs
+            let existing = st
+                .convs
                 .values()
                 .find(|d| {
                     d.rec.is_dm
@@ -691,13 +763,19 @@ impl Core {
                         && d.ledger.state().is_some_and(|s| s.members.contains_key(&card.body.vk.id()))
                         && self.has_card(&d.rec.id, &card.body.vk.id())
                 })
-                .map(|d| d.rec.id)
+                .map(|d| d.rec.id);
+            (existing, self.waiting_dm_to(&st, &card.body.vk.id()))
         };
         if let Some(dm) = existing {
             self.set_friend(&hx(&dm), true).await?;
             return Ok(hx(&dm));
         }
-        let dm = self.found("Direct message", GovModel::FounderLed, true).await?;
+        // Asked before and not answered (or not delivered): the same DM, so
+        // however often it is sent they see one request.
+        let dm = match waiting {
+            Some(dm) => dm,
+            None => self.found("Direct message", GovModel::FounderLed, true).await?,
+        };
         let link = self.create_invite(&hx(&dm), 1, 24 * 30).await?;
         let invite = Invite::decode(&link)?;
         let (env, ours) = {

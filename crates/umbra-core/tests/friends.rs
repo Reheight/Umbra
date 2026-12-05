@@ -437,3 +437,70 @@ async fn closing_a_dm_only_hides_it_on_your_side() {
     assert!(!listed(&alice, &dm).await);
     assert!(alice.community(&dm).await.is_err(), "a DM with nobody left is forgotten");
 }
+
+/// Sending a friend request again (after a relay failed, or a double click)
+/// goes to the same DM, so the other person sees one request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resent_friend_request_is_one_request() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+    let card = bob.profile().await.card;
+
+    let dm = alice.add_friend(&card).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(alice.add_friend(&card).await.unwrap(), dm, "sent again into the same DM");
+    }
+    assert_eq!(alice.start_dm(&card, "hi").await.unwrap(), dm, "a DM to them goes there too");
+    let pending = alice.conversations().await.0.into_iter().filter(|s| s.id == dm || s.name == "bob").count();
+    assert_eq!(pending, 1, "one pending DM on alice's side");
+
+    eventually("bob gets the request", || async { !requests_from(&bob, "alice").await.is_empty() }).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let reqs = requests_from(&bob, "alice").await;
+    assert_eq!(reqs.len(), 1, "one request however often it was sent");
+    assert!(reqs[0].friend, "still a friend request after a plain DM to the same place");
+
+    bob.accept_dm(&reqs[0].id).await.unwrap();
+    in_dm_together(&alice, &bob, &dm).await;
+    eventually("friends", || async { friend_state(&bob, &dm).await == Some("friends") }).await;
+}
+
+/// Copies of a request that arrive in separate DMs (sent before this was
+/// fixed, or through a community and a card) go away once one is accepted,
+/// and copies arriving later are not shown at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_requests_go_once_one_is_accepted() {
+    let _ = tracing_subscriber::fmt().with_env_filter("umbra_core=debug,warn").with_test_writer().try_init();
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = client(&dir, "alice", &relay).await;
+    let bob = client(&dir, "bob", &relay).await;
+
+    let conv = alice.create_community("Hangout").await.unwrap();
+    let link = alice.create_invite(&conv, 10, 24).await.unwrap();
+    bob.join(&link).await.unwrap();
+    for c in [&alice, &bob] {
+        eventually("2 members", || async { c.community(&conv).await.is_ok_and(|x| x.members.len() == 2) }).await;
+    }
+    let bob_member = bob.community(&conv).await.unwrap().my_id;
+
+    // Two requests in two DMs: one from the member list, one from his card.
+    let via_community = alice.message_member(&conv, &bob_member, true, "").await.unwrap();
+    let via_card = alice.add_friend(&bob.profile().await.card).await.unwrap();
+    assert_ne!(via_community, via_card);
+    eventually("bob gets both", || async { requests_from(&bob, "alice").await.len() == 2 }).await;
+
+    let keep = requests_from(&bob, "alice").await.into_iter().find(|r| r.via.is_none()).unwrap();
+    bob.accept_dm(&keep.id).await.unwrap();
+    assert!(requests_from(&bob, "alice").await.is_empty(), "the other copy went with the accept");
+    in_dm_together(&alice, &bob, &via_card).await;
+    eventually("friends", || async { friend_state(&bob, &via_card).await == Some("friends") }).await;
+
+    // A copy that turns up now is old news.
+    alice.message_member(&conv, &bob_member, true, "").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(requests_from(&bob, "alice").await.is_empty(), "no request from a friend");
+}

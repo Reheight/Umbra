@@ -3588,7 +3588,15 @@ impl Core {
             self.reopen(&dm, None);
             return Ok(hx(&dm));
         }
-        let id = self.found("Direct message", GovModel::FounderLed, true).await?;
+        // Invited before and not joined yet: the same DM again, so they see
+        // one request however often it is sent.
+        let waiting = self.waiting_dm_to(&*self.inner.st.lock().await, &them);
+        let id = match waiting {
+            Some(dm) => dm,
+            None => self.found("Direct message", GovModel::FounderLed, true).await?,
+        };
+        // Kept before sending, so a send that fails is retried in this DM.
+        self.remember_card(&id, &card);
         let link = self.create_invite(&hx(&id), 1, 24 * 30).await?;
         let invite = Invite::decode(&link)?;
         let (env, ours) = {
@@ -3601,7 +3609,6 @@ impl Core {
             (inbox.seal(period_of(now_ms()), &Wire::DmInvite(sealed)), self.shared_relays(&st.profile.settings.relays))
         };
         self.deliver_to_card(&card_relays, ours, env.mailbox, env.blob, "DM invite").await?;
-        self.remember_card(&id, &card);
         Ok(hx(&id))
     }
 
@@ -3609,7 +3616,11 @@ impl Core {
         let rid: [u8; 16] = unhex(request)?;
         let req = {
             let mut st = self.inner.st.lock().await;
-            let r = st.dm_requests.remove(&rid).ok_or(CoreError::NotFound("DM request"))?;
+            let r = st.dm_requests.get(&rid).cloned().ok_or(CoreError::NotFound("DM request"))?;
+            // Their other requests are copies of this one (sent again while
+            // a relay was down): answered by accepting it.
+            self.drop_requests_from(&mut st, &r.payload.from.body.vk.id(), Some(&rid));
+            st.dm_requests.remove(&rid);
             self.inner.store.delete(&format!("dmreq/{}", hx(&rid)))?;
             r
         };
