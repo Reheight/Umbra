@@ -1015,15 +1015,29 @@ impl Core {
         let offer = PairMsg::Offer { kem: kem.public().clone(), device, name: name.clone() };
         let env = code.offer().seal(0, &Wire::Pair(postcard::to_stdvec(&offer).expect("serializable")));
         let mut posted = 0;
+        let mut why = Vec::new();
         for c in &clients {
-            if let Ok(pow) = c.pow_params().await
-                && c.post(env.mailbox, env.blob.clone(), &pow).await.is_ok()
-            {
-                posted += 1;
+            let sent = async {
+                let pow = c.pow_params().await?;
+                c.post(env.mailbox, env.blob.clone(), &pow).await
+            };
+            match sent.await {
+                Ok(_) => posted += 1,
+                Err(e) => why.push(format!("{} ({e})", c.base)),
             }
         }
         if posted == 0 {
-            return Err(CoreError::Net("couldn't reach any relay named in the link code".into()));
+            // 127.0.0.1 in a code means the other device's relays are all on
+            // that device itself: from here the address names this device.
+            if code.relays.iter().all(|r| super::hosting::is_loopback(r)) {
+                return Err(CoreError::Net(format!(
+                    "the link code only names {}, which is on the other device itself and can't be reached from here. \
+                     On that device, start hosting its relay for the internet or your network (Settings, Hosting), \
+                     or add a relay other devices can reach, then show a new code.",
+                    code.relays.join(", ")
+                )));
+            }
+            return Err(CoreError::Net(format!("couldn't reach any relay named in the link code: {}", why.join("; "))));
         }
         on_digits(check_digits(kem.public(), &device));
 

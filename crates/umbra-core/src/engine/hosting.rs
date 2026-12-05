@@ -14,7 +14,7 @@ fn norm(url: &str) -> String {
 }
 
 /// A relay on this computer: other people cannot reach it at this address.
-fn is_loopback(url: &str) -> bool {
+pub(super) fn is_loopback(url: &str) -> bool {
     let u = norm(url);
     let host = u.split("://").nth(1).unwrap_or(&u);
     host.starts_with("127.") || host.starts_with("[::1]")
