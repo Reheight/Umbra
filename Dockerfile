@@ -49,6 +49,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       /out/umbra_web_bg.wasm -o /out/umbra_web_bg.wasm \
  && sed -i '1i // @ts-nocheck' /out/umbra_web.js
 
+# ---------------------------------------------------------------- voice build
+# Voice isolation (apps/desktop/voice) as WebAssembly, plus its model, built by
+# the app's own script, which needs Node.
+FROM wasm-tools AS voice-build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nodejs \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/apps/desktop
+COPY apps/desktop/voice/ voice/
+COPY apps/desktop/scripts/build-voice.mjs scripts/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/apps/desktop/voice/target,id=umbra-voice-target \
+    node scripts/build-voice.mjs --force
+
 # ------------------------------------------------------------------ web build
 FROM node:22-bookworm-slim AS web-build
 WORKDIR /src/apps/desktop
@@ -56,6 +71,7 @@ COPY apps/desktop/package.json apps/desktop/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY apps/desktop/ ./
 COPY --from=wasm-build /out/ src/lib/wasm/
+COPY --from=voice-build /src/apps/desktop/static/voice/ static/voice/
 RUN npx vite build --mode web
 
 # ---------------------------------------------------------------------- relay

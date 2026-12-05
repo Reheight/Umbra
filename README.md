@@ -357,6 +357,15 @@ While a profile is unlocked, Umbra checks for new versions every few hours. It d
 cd apps/desktop; npm run release
 ```
 
+To publish a version, bump it everywhere it is written (Cargo, npm, Tauri, the voice crate), which commits and tags it, then push the tag:
+
+```powershell
+node scripts/bump-version.mjs patch   # or minor, major, or an exact X.Y.Z
+git push origin main v0.3.1
+```
+
+GitHub Actions then publishes release `vX.Y.Z` with the MSI and NSIS installers and `umbra-web-<version>.zip`, and pushes the server images tagged with the version. Every push to `main` replaces the `nightly` pre-release with that build. With the `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets set, version releases also carry signed update packages and `latest.json`; point `plugins.updater.endpoints` at `https://github.com/Reheight/Umbra/releases/latest/download/latest.json` to use them.
+
 ---
 
 ## Known limitations

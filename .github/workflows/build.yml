@@ -1,13 +1,25 @@
 # Every push and pull request: run the checks, then build both editions,
 # the Windows app (MSI and NSIS installers) and the web edition (the engine
-# as WebAssembly plus the Svelte app), as workflow artifacts. The server
-# images (relay, and web behind Caddy) are built too, and pushed to GHCR from
-# main only.
+# and voice isolation as WebAssembly plus the Svelte app), as workflow
+# artifacts. The server images (relay, and web behind Caddy) are built too.
+#
+# Releases:
+#   - a version tag (vX.Y.Z, made by `node scripts/bump-version.mjs patch`)
+#     publishes GitHub release vX.Y.Z with the installers and the web zip,
+#     and pushes the server images tagged X.Y.Z and latest;
+#   - every push to main replaces the "nightly" pre-release with that build,
+#     and pushes the server images tagged latest.
+#
+# With the TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) repository secrets set,
+# the Windows build also signs update packages, and version releases carry
+# latest.json for the in-app updater.
 
 name: build
 
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -52,6 +64,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm
+          workspaces: |
+            . -> target
+            apps/desktop/voice -> target
       - name: clang and binaryen (SQLite is C; wasm-opt shrinks the engine)
         run: sudo apt-get update && sudo apt-get install -y clang binaryen
       - name: wasm-bindgen-cli at the version in Cargo.lock
@@ -67,10 +82,15 @@ jobs:
         working-directory: apps/desktop
       - run: npm run build:web
         working-directory: apps/desktop
+      - name: Zip (umbra-web-<version>.zip, as scripts/build.ps1 names it)
+        run: |
+          v=$(node -p "require('./apps/desktop/package.json').version")
+          mkdir -p dist
+          (cd apps/desktop/build-web && zip -qr "../../../dist/umbra-web-$v.zip" .)
       - uses: actions/upload-artifact@v4
         with:
           name: umbra-web
-          path: apps/desktop/build-web/
+          path: dist/umbra-web-*.zip
 
   windows:
     name: Windows app
@@ -78,9 +98,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # `npm run build` (Tauri's beforeBuildCommand) builds voice
+          # isolation, which is WebAssembly.
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
+          workspaces: |
+            . -> target
+            apps/desktop/voice -> target
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -90,12 +117,68 @@ jobs:
         working-directory: apps/desktop
       - run: npm run release
         working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - uses: actions/upload-artifact@v4
         with:
           name: umbra-windows
           path: |
             target/release/bundle/msi/*.msi
+            target/release/bundle/msi/*.msi.sig
             target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/*-setup.exe.sig
+
+  release:
+    name: GitHub release
+    needs: [check, web, windows]
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Files to publish (flattened: the Windows artifact keeps msi/ and nsis/)
+        run: |
+          mkdir upload
+          find artifacts -type f -exec mv -t upload {} +
+          rm -rf artifacts && mv upload artifacts
+          ls -l artifacts
+      - name: Version release (vX.Y.Z)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          v="${tag#v}"
+          app=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "$v" != "$app" ]; then
+            echo "::error::tag $tag does not match apps/desktop/package.json version $app (use scripts/bump-version.mjs)"
+            exit 1
+          fi
+          # Updater manifest, when the build signed an update package.
+          sig=$(ls artifacts/*-setup.exe.sig 2>/dev/null | head -n1 || true)
+          if [ -n "$sig" ]; then
+            exe=$(basename "${sig%.sig}")
+            jq -n --arg v "$v" --arg sig "$(cat "$sig")" \
+                  --arg url "https://github.com/${GH_REPO}/releases/download/${tag}/${exe}" \
+                  --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                  '{version: $v, notes: "See the release notes on GitHub.", pub_date: $date,
+                    platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' > artifacts/latest.json
+          fi
+          gh release create "$tag" artifacts/* --title "Umbra $v" --generate-notes --verify-tag
+      - name: Nightly pre-release (main)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly artifacts/* --prerelease --target "$GITHUB_SHA" \
+            --title "Nightly ($(git rev-parse --short HEAD))" \
+            --notes "Latest build of main, commit ${GITHUB_SHA}. Replaced on every push to main; not offered by the in-app updater."
 
   docker:
     name: Server images (relay + web)
@@ -103,13 +186,25 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      PUSH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Image name (registry names must be lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - name: Log in to GHCR (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+      - name: Image name and tags (registry names must be lowercase)
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF_NAME#v}"
+            echo "RELAY_TAGS=$image/relay:$v,$image/relay:latest" >> "$GITHUB_ENV"
+            echo "WEB_TAGS=$image/web:$v,$image/web:latest" >> "$GITHUB_ENV"
+          else
+            echo "RELAY_TAGS=$image/relay:latest" >> "$GITHUB_ENV"
+            echo "WEB_TAGS=$image/web:latest" >> "$GITHUB_ENV"
+          fi
+      - name: Log in to GHCR (main and version tags only)
+        if: env.PUSH == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -120,8 +215,8 @@ jobs:
         with:
           context: .
           target: relay
-          push: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          tags: ${{ env.IMAGE }}/relay:latest
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.RELAY_TAGS }}
           cache-from: type=gha,scope=relay
           cache-to: type=gha,mode=max,scope=relay
       - name: Web image
@@ -129,7 +224,7 @@ jobs:
         with:
           context: .
           target: web
-          push: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          tags: ${{ env.IMAGE }}/web:latest
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.WEB_TAGS }}
           cache-from: type=gha,scope=web
           cache-to: type=gha,mode=max,scope=web

@@ -12,6 +12,8 @@ apps/desktop/build
 apps/desktop/build-web
 apps/desktop/.svelte-kit
 apps/desktop/src/lib/wasm
+apps/desktop/static/voice
+apps/desktop/voice/target
 apps/desktop/src-tauri/target
 apps/desktop/src-tauri/gen
 relay.db*
