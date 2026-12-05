@@ -615,6 +615,9 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
     loop {
         poke.borrow_and_update();
         let relays = inner.relays.lock().clone();
+        // Listed with at least one relay this pass, and the last refusal.
+        let mut listed_at: Option<String> = None;
+        let mut problem: Option<String> = None;
         for relay in &relays {
             let client = RelayClient::new(relay, inner.direct.clone(), None);
             // The address tried, if it got that far, and what went wrong.
@@ -645,15 +648,20 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
             }
             .await;
             match result {
-                Ok(addr) => {
-                    *inner.listed_as.lock() = Some(addr);
-                    *inner.listing_problem.lock() = None;
-                }
+                Ok(addr) => listed_at = listed_at.or(Some(addr)),
                 Err(e) => {
                     tracing::warn!(relay, error = %e, "could not list this node");
-                    *inner.listing_problem.lock() = Some(listing_problem(tried.as_deref(), port, &e));
+                    problem = Some(listing_problem(relay, tried.as_deref(), port, &e));
                 }
             }
+        }
+        // One relay that refuses (an outdated one, say) does not undo a
+        // listing elsewhere: the problem is shown only when none listed it.
+        if let Some(addr) = listed_at {
+            *inner.listed_as.lock() = Some(addr);
+            *inner.listing_problem.lock() = None;
+        } else if problem.is_some() {
+            *inner.listing_problem.lock() = problem;
         }
         // Try again soon while no relay lists this node.
         let listed = inner.listing_problem.lock().is_none() && inner.listed_as.lock().is_some();
@@ -662,15 +670,16 @@ async fn announce_loop(inner: Arc<Inner>, port: u16) {
 }
 
 /// Why a relay would not list this node, in words for the settings page.
-fn listing_problem(addr: Option<&str>, port: u16, e: &RelayError) -> String {
+fn listing_problem(relay: &str, addr: Option<&str>, port: u16, e: &RelayError) -> String {
     let at = addr.unwrap_or("this device");
     match e {
         RelayError::Status(422) => format!(
             "The relay could not reach {at}. Other members connect to TCP port {port} on this device: turn on UPnP on your router, or forward the port by hand."
         ),
         RelayError::Status(403) => format!("The relay refused {at}: it is not the address this device connects from (a VPN or a second connection can cause this)."),
-        RelayError::Status(404) => "The relay does not keep a list of relaying members.".into(),
-        other => format!("Could not reach the relay to list this device ({other})."),
+        RelayError::Status(404) => format!("The relay at {relay} does not keep a list of relaying members."),
+        RelayError::Pow(why) => format!("The relay at {relay} would not list this device: {why}."),
+        other => format!("Could not reach the relay at {relay} to list this device ({other})."),
     }
 }
 

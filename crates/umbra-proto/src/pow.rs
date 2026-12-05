@@ -127,6 +127,11 @@ pub struct PowParams {
 
 impl PowParams {
     pub fn from_info(info: &RelayInfo) -> Result<Self, String> {
+        if info.pow_version == 0 {
+            return Err(format!(
+                "it runs an older Umbra (no proof-of-work version; this app speaks version {VERSION}) and needs updating"
+            ));
+        }
         if info.pow_version != VERSION {
             return Err(format!(
                 "the relay uses proof-of-work version {} and this app version {VERSION}; one of them needs updating",
