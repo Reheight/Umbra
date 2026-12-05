@@ -103,8 +103,9 @@ impl Core {
     }
 
     /// Tell the core about the relay this computer hosts: reached here at
-    /// `local`, and by others at `public` (`None` while it is stopped or
-    /// open to this computer only).
+    /// `local`, and by others at `public` (`None` while it is open to this
+    /// computer only or its address isn't known yet; given even while it is
+    /// stopped, so nothing handed out names 127.0.0.1).
     ///
     /// With an address for others, every community and DM that lists `local`
     /// (or the address the relay had before) and that this device may change

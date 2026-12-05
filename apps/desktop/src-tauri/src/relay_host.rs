@@ -600,7 +600,11 @@ pub async fn share_with_core(app: &AppHandle) {
         }
         s = host.status().await;
     }
-    let public = if s.running && s.config.scope != Scope::Computer { s.url.clone() } else { None };
+    // Named whether or not the relay is up right now: cards, invites and link
+    // codes handed out while it is stopped (or still starting) must still
+    // point at the address it answers on, never at 127.0.0.1, which on
+    // anyone else's device is that device.
+    let public = if s.config.scope != Scope::Computer { s.url.clone() } else { None };
     match core.set_public_relay(&s.local_url, public.clone()).await {
         Ok(0) => {}
         Ok(n) => {
