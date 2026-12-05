@@ -349,7 +349,7 @@ While a profile is unlocked, Umbra checks for new versions every few hours. It d
 
 - Checks follow your privacy settings: none while the network is cut, and through your SOCKS5 proxy when one is set.
 - Every package must carry the release signature, and the signature must name the version it announces, so an old release cannot be passed off as a new one.
-- The updater stays inert until `plugins.updater.endpoints` and `pubkey` are set in `apps/desktop/src-tauri/tauri.conf.json`. Release builds that produce update packages use:
+- The updater stays inert until `plugins.updater.endpoints` and `pubkey` are set in `apps/desktop/src-tauri/tauri.conf.json`. Release builds produce update packages when `TAURI_SIGNING_PRIVATE_KEY` is set, and the installers alone when it is not:
 
 ```powershell
 cd apps/desktop; npm run release
