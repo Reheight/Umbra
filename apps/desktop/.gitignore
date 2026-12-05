@@ -26,3 +26,6 @@ vite.config.ts.timestamp-*
 # Web edition: wasm-bindgen output and the web build
 /src/lib/wasm
 /build-web
+
+# Voice isolation: built by scripts/build-voice.mjs
+/static/voice

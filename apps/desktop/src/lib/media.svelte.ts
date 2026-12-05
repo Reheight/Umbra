@@ -1,7 +1,19 @@
 // Voice and video devices, and how they are used. Device IDs only mean
 // something on one machine, so these choices stay on this device.
 
+import { isolate, preload, running, type Engine } from './voice/index.ts';
+
 const KEY = 'umbra-media';
+
+/**
+ * How background noise is taken out of the microphone:
+ * - off: not at all
+ * - browser: the WebView's own noise suppression (steady noise only)
+ * - light: RNNoise on this device, for any computer
+ * - strong: DeepFilterNet 3 on this device, closest to commercial voice
+ *   isolation; drops to light by itself when the computer can't keep up
+ */
+export type Isolation = 'off' | 'browser' | Engine;
 
 export type ScreenQuality = '720p' | '1080p' | 'source';
 
@@ -10,7 +22,9 @@ interface Saved {
 	output: string;
 	camera: string;
 	echo: boolean;
-	noise: boolean;
+	isolation: Isolation;
+	/** dB: the most the background is turned down (light and strong). 100: no limit. */
+	reduction: number;
 	agc: boolean;
 	/** 0..1: how loud other people play, on top of each person's own volume. */
 	outVolume: number;
@@ -23,7 +37,8 @@ const DEFAULTS: Saved = {
 	output: 'default',
 	camera: 'default',
 	echo: true,
-	noise: true,
+	isolation: 'light',
+	reduction: 100,
 	agc: true,
 	outVolume: 1,
 	screenQuality: '1080p',
@@ -32,7 +47,11 @@ const DEFAULTS: Saved = {
 
 function load(): Saved {
 	try {
-		return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') };
+		const s = JSON.parse(localStorage.getItem(KEY) ?? '{}');
+		// Before isolation, there was a noise suppression switch.
+		if (s.isolation === undefined && s.noise === false) s.isolation = 'off';
+		delete s.noise;
+		return { ...DEFAULTS, ...s };
 	} catch {
 		return { ...DEFAULTS };
 	}
@@ -43,8 +62,11 @@ class MediaPrefs {
 	output = $state('default');
 	camera = $state('default');
 	echo = $state(true);
-	noise = $state(true);
+	isolation = $state<Isolation>('light');
+	reduction = $state(100);
 	agc = $state(true);
+	/** Told to the user when isolation can't run as chosen (set by the call code). */
+	notice: (msg: string) => void = (m) => console.warn(m);
 	outVolume = $state(1);
 	screenQuality = $state<ScreenQuality>('1080p');
 	screenFps = $state(30);
@@ -64,7 +86,8 @@ class MediaPrefs {
 			output: this.output,
 			camera: this.camera,
 			echo: this.echo,
-			noise: this.noise,
+			isolation: this.isolation,
+			reduction: this.reduction,
 			agc: this.agc,
 			outVolume: this.outVolume,
 			screenQuality: this.screenQuality,
@@ -105,9 +128,22 @@ class MediaPrefs {
 		return {
 			...(id ? { deviceId: { exact: id } } : {}),
 			echoCancellation: this.echo,
-			noiseSuppression: this.noise,
+			// Isolation on this device replaces the WebView's: both at once
+			// make voices sound thin.
+			noiseSuppression: this.isolation === 'browser',
 			autoGainControl: this.agc
 		};
+	}
+
+	/** Change how far the background is turned down, live. */
+	setReduction(db: number) {
+		this.reduction = db;
+		for (const i of running()) i.setReduction(db);
+	}
+
+	/** Start loading the chosen engine, so a call doesn't wait for it. */
+	warm() {
+		if (this.isolation === 'light' || this.isolation === 'strong') preload(this.isolation);
 	}
 
 	video(): MediaTrackConstraints {
@@ -128,8 +164,34 @@ class MediaPrefs {
 
 export const media = new MediaPrefs();
 
-/** Try `constraints`; if the chosen device is gone or busy, fall back to the default one. */
+/**
+ * Try `constraints`; if the chosen device is gone or busy, fall back to the
+ * default one. The microphone comes with the chosen isolation on it.
+ */
 export async function capture(constraints: MediaStreamConstraints): Promise<MediaStream> {
+	const s = await open(constraints);
+	const mic = s.getAudioTracks()[0];
+	const engine = media.isolation;
+	if (!mic || (engine !== 'light' && engine !== 'strong')) return s;
+	try {
+		const iso = await isolate(mic, engine, media.reduction, () =>
+			media.notice('This computer can’t keep up with strong voice isolation right now, so the call switched to light. Choose light in Voice settings to keep it that way.')
+		);
+		if (mic.readyState === 'ended') {
+			iso.track.stop();
+			return s;
+		}
+		return new MediaStream([iso.track, ...s.getVideoTracks()]);
+	} catch (e) {
+		console.warn('voice isolation unavailable:', e);
+		// The WebView's own suppression is better than none.
+		await mic.applyConstraints({ ...media.audio(), noiseSuppression: true }).catch(() => {});
+		media.notice('Voice isolation could not start, so the standard noise suppression is used instead.');
+		return s;
+	}
+}
+
+async function open(constraints: MediaStreamConstraints): Promise<MediaStream> {
 	try {
 		return await navigator.mediaDevices.getUserMedia(constraints);
 	} catch (e) {

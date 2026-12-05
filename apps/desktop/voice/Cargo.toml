@@ -1,0 +1,48 @@
+# Voice isolation for calls, compiled to WebAssembly and run in an
+# AudioWorklet (see src/lib/voice/). Its own workspace: the model runtime
+# (tract) is large, and nothing else in Umbra needs it.
+#
+#   node scripts/build-voice.mjs
+
+[package]
+name = "umbra-voice"
+version = "0.3.0"
+edition = "2024"
+license = "LicenseRef-Umbra-Terms-1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Without it, only the light engine: a module of a few hundred KB instead of
+# about 12 MB, for people who never pick the strong one.
+default = ["strong"]
+strong = ["dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-onnx", "dep:tract-pulse", "dep:tract-hir", "dep:getrandom"]
+
+[dependencies]
+# RNNoise, in Rust: the light engine.
+nnnoiseless = { version = "0.5", default-features = false }
+# DeepFilterNet 3: the strong engine. Not on crates.io with the tract runtime;
+# pinned to a commit.
+deep_filter = { optional = true, git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b89", default-features = false, features = ["tract"] }
+ndarray = { version = "0.15", optional = true }
+# deep_filter asks for ^0.21.4 but does not build with later 0.21 releases.
+tract-core = { version = "=0.21.4", optional = true }
+tract-onnx = { version = "=0.21.4", optional = true }
+tract-pulse = { version = "=0.21.4", optional = true }
+tract-hir = { version = "=0.21.4", optional = true }
+
+# tract's random ONNX operators reach getrandom, which needs a source of
+# randomness on wasm. DeepFilterNet uses none of them: see lib.rs.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

@@ -51,6 +51,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 - Calls are a WebRTC full mesh for up to 6 people. When a 7th joins, the call moves to a media forwarder (SFU) on one of the community's relays, which handles up to 50 people.
 - Every frame is SFrame-style AES-256-GCM encrypted in a worker. Signaling travels inside MLS and is sealed to the one member it is for.
 - Camera, screen share, device pickers that switch live during a call, a mic test and voice processing. Members with the right permission can move others between voice channels.
+- Voice isolation on the device, in three strengths: Standard (the WebView's own suppression), Light (RNNoise, fine on any computer) and Strong (DeepFilterNet 3, which removes typing, dogs, traffic and music). Strong drops to Light by itself when the computer can't keep up. A slider limits how far the background is turned down.
 - Calls never connect members to each other directly. Media goes over TURN, over the forwarder, or through its own hop circuit.
 
 ### Privacy and the network
@@ -118,6 +119,7 @@ Messages never travel member to member. Every client posts sealed envelopes to a
 | `crates/umbra-core` | The app engine: one `Core` per unlocked profile, with an async API and an event stream for the UI. `examples/demo.rs` seeds a local relay and two profiles |
 | `crates/umbra-auth` | Platform code: OS credential store, Windows Hello, FIDO2 keys, session-lock detection, protected clipboard |
 | `apps/desktop` | Tauri 2 shell + SvelteKit (Svelte 5) UI, including the WebRTC/SFrame call stack, the bundled relay host, tray, devices and updater. The same UI is the web edition (`src/lib/web`) |
+| `apps/desktop/voice` | Voice isolation (RNNoise and DeepFilterNet 3) as WebAssembly for an AudioWorklet. Its own Cargo workspace; `npm run build:voice` builds it into `static/voice/`, and `dev` and `build` run that first |
 | `crates/umbra-web` | The engine for the web edition: `umbra-core` behind a wasm-bindgen API that mirrors the desktop app's commands |
 | `Dockerfile`, `docker-compose.yml`, `deploy/` | Relay and web edition images and the Caddy config; see `docs/DEPLOY_COOLIFY.md` |
 | `docs/THREAT_MODEL.md` | What Umbra protects, from whom, and where that protection stops |
@@ -128,7 +130,7 @@ Messages never travel member to member. Every client posts sealed envelopes to a
 
 ## Getting started
 
-**Requirements:** Rust (stable, edition 2024), Node 20+, and on Windows the WebView2 runtime (preinstalled on Windows 11).
+**Requirements:** Rust (stable, edition 2024) with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`, for voice isolation), Node 20+, and on Windows the WebView2 runtime (preinstalled on Windows 11).
 
 ### Run the desktop app
 

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { call } from '#lib/call.svelte.ts';
-	import { capture, media, setSink, type ScreenQuality } from '#lib/media.svelte.ts';
+	import { capture, media, setSink, type Isolation, type ScreenQuality } from '#lib/media.svelte.ts';
+	import { running } from '#lib/voice/index.ts';
 	import Icon from './Icon.svelte';
 	import Toggle from './Toggle.svelte';
 
@@ -11,8 +12,17 @@
 	let err = $state('');
 	let meterCtx: AudioContext | null = null;
 	let meterLoop = 0;
+	/** Play the mic test back, to hear what others would. */
+	let hear = $state(false);
+	let hearEl: HTMLAudioElement | null = null;
+	/** The isolation engine running in the mic test, and its share of real time. */
+	let engineNow = $state<'light' | 'strong' | null>(null);
+	let load = $state(0);
 
-	onMount(() => media.refresh());
+	onMount(() => {
+		media.refresh();
+		media.warm();
+	});
 	onDestroy(() => {
 		stopMic();
 		stopCam();
@@ -48,7 +58,14 @@
 		an.fftSize = 1024;
 		meterCtx.createMediaStreamSource(micStream).connect(an);
 		const buf = new Float32Array(an.fftSize);
+		if (hear) playBack(true);
+		let frame = 0;
 		const tick = () => {
+			if (++frame % 15 === 0) {
+				const iso = [...running()].find((i) => micStream?.getAudioTracks().includes(i.track));
+				engineNow = iso?.engine ?? null;
+				load = iso?.load ?? 0;
+			}
 			an.getFloatTimeDomainData(buf);
 			let peak = 0;
 			for (const v of buf) peak = Math.max(peak, Math.abs(v));
@@ -58,8 +75,29 @@
 		tick();
 	}
 
+	function playBack(on: boolean) {
+		if (on && micStream) {
+			hearEl ??= new Audio();
+			hearEl.srcObject = micStream;
+			hearEl.volume = media.outVolume;
+			setSink(hearEl, media.sink);
+			hearEl.play().catch(() => {});
+		} else if (hearEl) {
+			hearEl.pause();
+			hearEl.srcObject = null;
+		}
+	}
+
+	function setHear(on: boolean) {
+		hear = on;
+		playBack(on);
+	}
+
 	function stopMic() {
 		cancelAnimationFrame(meterLoop);
+		playBack(false);
+		engineNow = null;
+		load = 0;
 		micStream?.getTracks().forEach((t) => t.stop());
 		micStream = null;
 		meterCtx?.close().catch(() => {});
@@ -123,9 +161,21 @@
 		if (call.active) await call.switchInput();
 	}
 
-	async function setProcessing(k: 'echo' | 'noise' | 'agc', on: boolean) {
+	async function setProcessing(k: 'echo' | 'agc', on: boolean) {
 		media[k] = on;
 		media.save();
+		await recapture();
+	}
+
+	async function setIsolation(v: Isolation) {
+		if (media.isolation === v) return;
+		media.isolation = v;
+		media.save();
+		media.warm();
+		await recapture();
+	}
+
+	async function recapture() {
 		if (micStream) {
 			stopMic();
 			await testMic();
@@ -147,6 +197,15 @@
 		node.srcObject = s;
 		return { update: (x: MediaStream | null) => (node.srcObject = x) };
 	}
+
+	const ISOLATION: [Isolation, string, string][] = [
+		['off', 'Off', 'Your microphone as it is.'],
+		['browser', 'Standard', 'Filters steady noise like fans and hum. Uses almost nothing.'],
+		['light', 'Light', 'Removes most background noise, on this device. Fine for any computer.'],
+		['strong', 'Strong', 'Removes almost everything but your voice: typing, dogs, traffic, music. Needs a recent computer; switches to Light by itself if this one can’t keep up.']
+	];
+
+	const reductionLabel = $derived(media.reduction >= 100 ? 'Full' : `Up to ${media.reduction} dB`);
 
 	const QUALITY: [ScreenQuality, string][] = [
 		['720p', '720p'],
@@ -187,6 +246,10 @@
 					<div class="absolute inset-y-0 left-0 rounded-full transition-[width] duration-75 {level > 0.9 ? 'bg-danger' : 'bg-ok'}" style="width: {Math.min(100, level * 140)}%"></div>
 				</div>
 			</div>
+			<label class="mt-2 flex items-center gap-2 text-xs text-muted">
+				<Toggle label="Hear yourself" checked={hear} onchange={setHear} />
+				Hear yourself (use headphones)
+			</label>
 		</div>
 		<div>
 			<span class="label">Output volume · {Math.round(media.outVolume * 100)}%</span>
@@ -197,15 +260,55 @@
 		</div>
 	</div>
 
+	<div class="label">Background noise</div>
+	<div class="mb-3 flex flex-col gap-2">
+		<div class="flex gap-1" role="radiogroup" aria-label="Background noise">
+			{#each ISOLATION as [v, t] (v)}
+				<button class="btn flex-1 {media.isolation === v ? 'btn-primary' : ''}" role="radio" aria-checked={media.isolation === v} data-testid="isolation-{v}" onclick={() => setIsolation(v)}>{t}</button>
+			{/each}
+		</div>
+		<p class="text-xs text-faint">{ISOLATION.find(([v]) => v === media.isolation)?.[2]} {media.isolation === 'light' || media.isolation === 'strong' ? 'Your voice never leaves this device for this.' : ''}</p>
+		{#if media.isolation === 'light' || media.isolation === 'strong'}
+			<div class="rounded-lg bg-bg-0 p-3 text-sm">
+				<div class="flex items-center justify-between">
+					<span class="font-semibold">Reduction</span>
+					<span class="text-xs text-muted">{reductionLabel}</span>
+				</div>
+				<input
+					type="range"
+					class="mt-1 w-full accent-[var(--color-accent)]"
+					aria-label="Reduction"
+					min="6"
+					max="51"
+					step="1"
+					value={media.reduction >= 100 ? 51 : Math.min(media.reduction, 50)}
+					oninput={(e) => {
+						// The last step is no limit at all.
+						const v = +e.currentTarget.value;
+						media.setReduction(v > 50 ? 100 : v);
+					}}
+					onchange={() => media.save()}
+				/>
+				<div class="text-xs text-faint">Lower leaves a little of the room in, which can sound more natural.</div>
+			</div>
+		{/if}
+		{#if micStream && engineNow}
+			<p class="text-xs text-muted" data-testid="isolation-load">
+				Mic test: {engineNow === 'strong' ? 'Strong' : 'Light'} isolation, using {Math.max(1, Math.round(load * 100))}% of one processor core.
+				{#if engineNow !== media.isolation}<span class="text-warn">This computer couldn’t keep up with Strong.</span>{/if}
+			</p>
+		{/if}
+	</div>
+
 	<div class="label">Voice processing</div>
 	<div class="mb-5 flex flex-col gap-2">
-		{#each [['echo', 'Echo cancellation', 'Stops others hearing themselves through your speakers.'], ['noise', 'Noise suppression', 'Filters steady background noise like fans and keyboards.'], ['agc', 'Automatic gain control', 'Keeps your voice at an even volume.']] as [k, t, d] (k)}
+		{#each [['echo', 'Echo cancellation', 'Stops others hearing themselves through your speakers.'], ['agc', 'Automatic gain control', 'Keeps your voice at an even volume.']] as [k, t, d] (k)}
 			<div class="flex items-center gap-3 rounded-lg bg-bg-0 p-3 text-sm">
 				<div class="min-w-0 flex-1">
 					<div class="font-semibold">{t}</div>
 					<div class="text-xs text-faint">{d}</div>
 				</div>
-				<Toggle label={t} checked={media[k as 'echo' | 'noise' | 'agc']} onchange={(v) => setProcessing(k as 'echo' | 'noise' | 'agc', v)} />
+				<Toggle label={t} checked={media[k as 'echo' | 'agc']} onchange={(v) => setProcessing(k as 'echo' | 'agc', v)} />
 			</div>
 		{/each}
 	</div>

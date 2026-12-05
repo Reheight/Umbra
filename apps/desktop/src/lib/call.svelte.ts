@@ -969,3 +969,6 @@ class CallController {
 }
 
 export const call = new CallController();
+
+// Isolation problems (can't start, can't keep up) are told like other call news.
+media.notice = (m) => app.toast('info', m);
