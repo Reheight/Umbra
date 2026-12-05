@@ -6,7 +6,7 @@
 
 [package]
 name = "umbra-voice"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "LicenseRef-Umbra-Terms-1.0"
 publish = false
