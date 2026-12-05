@@ -325,6 +325,12 @@ pub struct MemberDto {
     /// Joined again right after leaving (ms): often a new device, possibly
     /// someone else holding this identity.
     pub rejoined: Option<u64>,
+    /// On probation (protocol 5): sees only the welcome channel.
+    pub probation: bool,
+    /// Who vouched for them while on probation.
+    pub vouches: Vec<String>,
+    /// Who let them in (protocol 5).
+    pub admitted_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -362,6 +368,52 @@ pub struct InviteDto {
     pub expires: u64,
     pub mine: bool,
     pub link: Option<String>,
+    /// Waiting for co-signatures before it works.
+    pub waiting: bool,
+}
+
+/// A community's security settings (protocol 5).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityDto {
+    /// Co-signatures needed besides the author's; 0 is off.
+    pub cosign: u8,
+    /// Bits: 1 invites, 2 roles, 4 bans, 8 relays, 16 these settings.
+    pub scope: u8,
+    /// Permission bits whose holders co-sign.
+    pub signers: u64,
+    /// "none", "too_few" or "no_answer".
+    pub fallback: String,
+    pub vouches: u8,
+    pub grant_days: u16,
+    pub council_days: u16,
+    pub welcome: Option<String>,
+}
+
+/// A co-sign request: one sent to us (`from` set) or one of ours.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CosignDto {
+    pub req: String,
+    pub from: String,
+    /// What is asked, in words.
+    pub what: String,
+    pub signed: u32,
+    pub declined: u32,
+    pub asked: u32,
+    pub at: u64,
+}
+
+/// The recovery council (protocol 5).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilDto {
+    pub members: Vec<String>,
+    pub k: u8,
+    /// Time of the council's latest check-in.
+    pub last_anchor: u64,
+    /// Time of the owner's latest op.
+    pub owner_seen: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -402,6 +454,17 @@ pub struct CommunityDto {
     pub blocklists: Vec<String>,
     pub blocked_hashes: usize,
     pub policy: PolicyDto,
+    /// Protocol 5 only.
+    pub security: Option<SecurityDto>,
+    pub council: Option<CouncilDto>,
+    /// Co-sign requests sent to the local member.
+    pub cosign_requests: Vec<CosignDto>,
+    /// Co-sign requests the local member sent, still waiting.
+    pub cosign_asking: Vec<CosignDto>,
+    /// The channel members on probation see.
+    pub welcome: Option<String>,
+    /// This device started a new community to replace this one.
+    pub replaced_by: Option<String>,
 }
 
 /// Disk use of this profile.
@@ -723,6 +786,11 @@ pub enum ActionInput {
     DeleteEmoji { id: String },
     SetEmojiSharing { allow: bool },
     SetStoragePolicy { policy: PolicyDto },
+    Vouch { member: String },
+    EndProbation { member: String },
+    /// Remove everyone `root` let in since `since` (ms; 0 for all of them).
+    RemoveLineage { root: String, since: u64 },
+    SetSecurity { security: SecurityDto },
 }
 
 fn kind_of(s: &str) -> ChannelKind {
@@ -860,6 +928,10 @@ impl ActionInput {
             ActionInput::DeleteEmoji { id } => Action::DeleteEmoji { id: unhex(&id)? },
             ActionInput::SetEmojiSharing { allow } => Action::SetEmojiSharing { allow },
             ActionInput::SetStoragePolicy { policy } => Action::SetStoragePolicy(policy.to_policy()?),
+            ActionInput::Vouch { member } => Action::Vouch { member: unhex(&member)? },
+            ActionInput::EndProbation { member } => Action::EndProbation { member: unhex(&member)? },
+            ActionInput::RemoveLineage { root, since } => Action::RemoveLineage { root: unhex(&root)?, since },
+            ActionInput::SetSecurity { security } => Action::SetSecurity(security.into_security()?),
         })
     }
 }
@@ -889,7 +961,10 @@ pub fn action_kind(a: &Action) -> &'static str {
         | SetRules { .. }
         | Rename { .. }
         | SetIcon { .. }
-        | SetStoragePolicy(_) => "community",
+        | SetStoragePolicy(_)
+        | SetSecurity(_) => "community",
+        Vouch { .. } | EndProbation { .. } => "probation",
+        RemoveLineage { .. } => "kick",
         AddEmoji { .. } | RenameEmoji { .. } | DeleteEmoji { .. } | SetEmojiSharing { .. } => "emoji",
     }
 }
@@ -958,6 +1033,12 @@ pub fn describe(
             format!("Changed what the community keeps (messages for {} days)", p.retention_days)
         }
         Action::SetStoragePolicy(_) => "Changed what the community keeps".into(),
+        Action::SetSecurity(sec) if sec.cosign > 0 => format!("Changed the security settings ({} co-signer(s) needed)", sec.cosign),
+        Action::SetSecurity(_) => "Changed the security settings".into(),
+        Action::Vouch { member } => format!("Vouched for {}", name_of(member)),
+        Action::EndProbation { member } => format!("Ended the probation of {}", name_of(member)),
+        Action::RemoveLineage { root, since: 0 } => format!("Removed everyone {} let in", name_of(root)),
+        Action::RemoveLineage { root, .. } => format!("Removed everyone {} let in recently", name_of(root)),
     }
 }
 

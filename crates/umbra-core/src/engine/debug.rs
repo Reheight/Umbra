@@ -179,4 +179,58 @@ impl Core {
             lamport: c.rec.lamport,
         })
     }
+
+    /// For tests: send signed ops to the group as they are, skipping the
+    /// checks this client makes before it signs.
+    #[doc(hidden)]
+    pub async fn debug_inject_ops(&self, conv: &str, ops: Vec<SignedOp>) -> Result<()> {
+        self.debug_send_app(conv, AppBody::Ledger(ops), None, None).await.map(|_| ())
+    }
+
+    /// For tests: tell the group where this ledger stands, truthfully or not.
+    #[doc(hidden)]
+    pub async fn debug_ledger_pull(&self, conv: &str, heads: Vec<OpHash>, tip: Option<OpHash>, tip_lamport: u64) -> Result<()> {
+        self.debug_send_app(conv, AppBody::LedgerPull { heads, tip, tip_lamport }, None, None).await.map(|_| ())
+    }
+
+    /// For tests: hand the group a whole ledger built by the test.
+    #[doc(hidden)]
+    pub async fn debug_send_bundle(&self, conv: &str, bundle: JoinBundle) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let relays = {
+            let st = self.inner.st.lock().await;
+            st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?.relays()
+        };
+        let bytes = postcard::to_stdvec(&bundle).expect("serializable");
+        let key: [u8; 32] = umbra_crypto::random_bytes();
+        let chunks = seal_chunks(&key, &bytes, SMALL_CHUNK);
+        let body = AppBody::LedgerBundle { key, chunks: chunks.len() as u32, sha3: umbra_crypto::hash(&[&bytes]) };
+        self.flush(chunks.into_iter().map(|env| Out { relays: relays.clone(), env, gossip: false }).collect()).await;
+        self.debug_send_app(conv, body, None, None).await.map(|_| ())
+    }
+
+    /// For tests: use only these of a community's relays (`None`: all of
+    /// them again), as a device on one side of a split would.
+    #[doc(hidden)]
+    pub async fn debug_partition(&self, conv: &str, only: Option<Vec<String>>) -> Result<()> {
+        let id: ConvId = unhex(conv)?;
+        let mut st = self.inner.st.lock().await;
+        let c = st.convs.get_mut(&id).ok_or(CoreError::NotFound("conversation"))?;
+        c.only_relays = only.map(|v| clean_relays(&v));
+        self.refresh_subscriptions(&mut st);
+        Ok(())
+    }
+
+    /// For tests: sign an op on chosen parents at a chosen time, as a
+    /// modified client can (to backdate it, or to build on an old state).
+    /// The op is returned, not sent.
+    #[doc(hidden)]
+    pub async fn debug_author_on(&self, conv: &str, parents: Vec<OpHash>, ts: u64, kind: OpKind) -> Result<SignedOp> {
+        let id: ConvId = unhex(conv)?;
+        let st = self.inner.st.lock().await;
+        let c = st.convs.get(&id).ok_or(CoreError::NotFound("conversation"))?;
+        let lamport = parents.iter().map(|p| c.ledger.get(p).map_or(0, |o| o.op.lamport)).max().unwrap_or(0) + 1;
+        let author = c.persona.sig.verifying_key().clone();
+        Ok(umbra_ledger::Op { community: id, parents, lamport, ts, author, kind }.sign(&c.persona.sig))
+    }
 }

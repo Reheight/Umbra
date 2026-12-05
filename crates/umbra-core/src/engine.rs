@@ -16,7 +16,7 @@ use umbra_crypto::{
     sig::fingerprint,
 };
 use umbra_ledger::{
-    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, PROTO_V4, Perms, SignedOp, Snapshot,
+    ChannelId, Effect, Founding, GovModel, Ledger, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, Perms, SignedOp, Snapshot,
 };
 use umbra_net::{
     NetConfig, NetEvent, NetHub, Source,
@@ -52,6 +52,7 @@ mod footprint;
 mod hosting;
 mod rejoin;
 mod v4;
+mod v5;
 use devices::{DeviceEntry, Pairing, PendingDevice};
 
 const MAX_RETRY: usize = 2000;
@@ -821,6 +822,7 @@ impl Core {
                 outs.extend(self.drive(st, &id));
                 outs.extend(self.chan_tick(st, &id, now));
                 outs.extend(self.v4_tick(st, &id, now));
+                outs.extend(self.v5_tick(st, &id, now));
             }
             if period_of(now) != st.period {
                 st.period = period_of(now);
@@ -1030,6 +1032,14 @@ impl Core {
                         }
                     }
                 }
+                if s.is_v5() {
+                    for g in self.local_grants(id).iter().filter(|g| Self::grant_usable(s, g, now)) {
+                        let rs = invite_routing(&g.secret);
+                        for p in periods(14) {
+                            routes.insert(rs.mailbox(p), (Route::Invite { conv: *id, invite: g.grant.grant.invite_id() }, p));
+                        }
+                    }
+                }
             }
         }
         for (pid, j) in &st.pending_joins {
@@ -1190,7 +1200,12 @@ impl Core {
             }
             Route::Invite { conv, invite } => {
                 let Some(c) = st.convs.get(&conv) else { return Ok(outs) };
-                let secret = c.ledger.state().and_then(|s| s.invites.get(&invite)).map(|i| i.secret);
+                let secret = c
+                    .ledger
+                    .state()
+                    .and_then(|s| s.invites.get(&invite))
+                    .map(|i| i.secret)
+                    .or_else(|| self.local_grant(&conv, &invite).map(|g| g.secret));
                 let Some(secret) = secret else { return Ok(outs) };
                 match invite_routing(&secret).open(period, env)? {
                     Wire::JoinRequest(req) => {
@@ -1407,11 +1422,17 @@ impl Core {
                     outs.extend(self.join_accept_outs(st, id, p.welcome.unwrap_or_default(), &reply_secret));
                     return;
                 }
-                let op = match conv.ledger.author_checked(
-                    &conv.persona.sig,
-                    OpKind::Join { member: binding.vk.clone(), display_name, invite: invite_id },
-                    now,
-                ) {
+                let grant = conv
+                    .ledger
+                    .state()
+                    .filter(|s| s.is_v5() && !s.invites.contains_key(&invite_id))
+                    .and_then(|_| self.local_grant(id, &invite_id));
+                let kind = match grant {
+                    Some(g) => OpKind::Admit { member: binding.vk.clone(), display_name, grant: g.grant },
+                    None => OpKind::Join { member: binding.vk.clone(), display_name, invite: invite_id },
+                };
+                let conv = st.convs.get_mut(id).expect("exists");
+                let op = match conv.ledger.author_checked(&conv.persona.sig, kind, now) {
                     Ok((op, _)) => op,
                     Err(r) => {
                         // Admitted to MLS but the ledger refuses (invite raced
@@ -1783,6 +1804,16 @@ impl Core {
                     self.on_history_bundle(st, id, sender, channel, to, &key, chunks, sha3);
                 }
             }
+            AppBody::CosignRequest { req, what, to } => {
+                if known {
+                    self.on_cosign_request(st, id, sender, req, what, to, outs);
+                }
+            }
+            AppBody::CosignReply { req, to, sig } => {
+                if known {
+                    self.on_cosign_reply(st, id, sender, req, to, sig, outs);
+                }
+            }
             // Unwrapped above; a proof inside a proof is nothing.
             AppBody::Proved { .. } => {}
             AppBody::Card(card) => {
@@ -1972,6 +2003,9 @@ impl Core {
         let now = now_ms();
         let me = conv.my_id();
         let mut left_elsewhere = false;
+        let relays_before = conv.ledger.state().map(|s| s.relays.clone());
+        let was_member = conv.ledger.state().is_some_and(|s| s.members.contains_key(&me));
+        let mut added_all: Vec<OpHash> = Vec::new();
         for op in ops.into_iter().take(5000) {
             if op.op.ts > now + v4::MAX_OP_AHEAD_MS {
                 tracing::debug!("ledger op from the future ignored");
@@ -1995,6 +2029,7 @@ impl Core {
                         }
                     }
                     settled.note(&out);
+                    added_all.extend(&out.added);
                     missing |= out.pending;
                     changed |= !out.added.is_empty();
                     replayed |= out.replayed;
@@ -2017,6 +2052,10 @@ impl Core {
             }
         }
         self.ledger_settled(st, id, settled, outs);
+        self.notice_relays_changed(st, id, relays_before, &added_all);
+        if was_member {
+            self.notice_seat_unwound(st, id);
+        }
         // Said when the commit that takes this device out arrives.
         if left_elsewhere && !rejoin::counts(st, id, &me) {
             effects.retain(|e| !matches!(e, Effect::MemberRemoved(m) if *m == me));
@@ -2068,9 +2107,18 @@ impl Core {
         let St { mls, convs, .. } = st;
         let conv = convs.get_mut(conv_id).ok_or(CoreError::NotFound("conversation"))?;
         let state = conv.ledger.state().ok_or(CoreError::NotFound("ledger"))?;
-        let inv = state.invites.get(&req.invite_id).ok_or(CoreError::Denied("unknown invite".into()))?;
-        if inv.uses >= inv.max_uses || inv.expires_ts < now_ms() {
-            return Err(CoreError::Denied("invite exhausted or expired".into()));
+        match state.invites.get(&req.invite_id) {
+            Some(inv) => {
+                if inv.uses >= inv.max_uses || inv.expires_ts < now_ms() {
+                    return Err(CoreError::Denied("invite exhausted or expired".into()));
+                }
+            }
+            None => {
+                let g = self.local_grant(conv_id, &req.invite_id).ok_or(CoreError::Denied("unknown invite".into()))?;
+                if !Self::grant_usable(state, &g, now_ms()) {
+                    return Err(CoreError::Denied("invite exhausted, expired or not co-signed yet".into()));
+                }
+            }
         }
         let (_, binding) = mls.parse_key_package(&req.key_package)?;
         let mid = binding.member_id();
@@ -2788,6 +2836,9 @@ impl Core {
                     fingerprint: fingerprint(&m.id),
                     joined: m.joined_ts,
                     rejoined: rejoin::rejoined(m.joined_ts, left.get(&m.id).copied()),
+                    probation: s.on_probation(&m.id),
+                    vouches: s.v5.probation.get(&m.id).map(|v| v.iter().map(|x| hx(x)).collect()).unwrap_or_default(),
+                    admitted_by: s.v5.admitted_by.get(&m.id).map(|x| hx(x)),
                 }
             })
             .collect();
@@ -2841,7 +2892,7 @@ impl Core {
         } else {
             Vec::new()
         };
-        let invites = s
+        let mut invites: Vec<InviteDto> = s
             .invites
             .values()
             .map(|i| InviteDto {
@@ -2851,8 +2902,28 @@ impl Core {
                 expires: i.expires_ts,
                 mine: i.creator == me,
                 link: (i.creator == me).then(|| self.invite_link(&st, c, i.id, i.secret)),
+                waiting: false,
             })
             .collect();
+        if s.is_v5() {
+            let now = now_ms();
+            for g in self.local_grants(&id) {
+                let umbra_ledger::GrantWhat::Invite { uses } = g.grant.grant.what else { continue };
+                let gid = g.grant.grant.invite_id();
+                if g.expires <= now || s.v5.revoked.contains_key(&gid) {
+                    continue;
+                }
+                invites.push(InviteDto {
+                    id: hx(&gid),
+                    uses: s.v5.grant_uses.get(&g.grant.grant.id()).map_or(0, |u| u.0),
+                    max_uses: uses,
+                    expires: g.expires,
+                    mine: true,
+                    link: Some(self.invite_link(&st, c, gid, g.secret)),
+                    waiting: !g.ready,
+                });
+            }
+        }
         Ok(CommunityDto {
             id: hx(&id),
             name: c.name(),
@@ -2880,6 +2951,29 @@ impl Core {
             blocklists: s.blocklists.clone(),
             blocked_hashes: self.inner.blocklists.lock().get(&id).map(|b| b.hashes.len()).unwrap_or(0),
             policy: (&s.policy).into(),
+            security: Self::security_dto(s),
+            council: s.v5.council.as_ref().filter(|_| s.is_v5()).map(|k| CouncilDto {
+                members: k.members.iter().map(|x| hx(x)).collect(),
+                k: k.k,
+                last_anchor: k.last_anchor,
+                owner_seen: s.v5.owner_seen,
+            }),
+            cosign_requests: c
+                .cosign_in
+                .iter()
+                .map(|a| CosignDto {
+                    req: hx(&a.req),
+                    from: hx(&a.from),
+                    what: v5::describe(s, &a.what),
+                    signed: 0,
+                    declined: 0,
+                    asked: 0,
+                    at: a.at,
+                })
+                .collect(),
+            cosign_asking: if s.is_v5() { self.asking_dto(&id, s) } else { Vec::new() },
+            welcome: s.is_v5().then(|| s.welcome_channel()).flatten().map(|w| hx(&w)),
+            replaced_by: self.replaced_by(&id),
         })
     }
 
@@ -2895,13 +2989,28 @@ impl Core {
         .encode_with_hint(Self::invite_hint(c).as_ref())
     }
 
-    /// Found a new community. Returns its ID.
+    /// Found a new community in which every member may invite others.
+    /// Returns its ID.
     pub async fn create_community(&self, name: &str) -> Result<String> {
+        self.create_community_with(name, true).await
+    }
+
+    /// Found a new community. Members do not invite others unless
+    /// `members_can_invite`: only the owner and roles given the permission
+    /// do. Returns its ID.
+    pub async fn create_community_with(&self, name: &str, members_can_invite: bool) -> Result<String> {
         let id = hx(&self.found(name, GovModel::FounderLed, false).await?);
         // Nobody else is in it yet, so it can start on the current format
         // without a notice.
         self.with_conv_out(&id, |core, st, cid| {
-            let (_, mut outs) = core.author_op(st, cid, OpKind::Upgrade { proto: PROTO_V4 })?;
+            let (_, mut outs) = core.author_op(st, cid, OpKind::Upgrade { proto: PROTO_MAX })?;
+            if !members_can_invite {
+                let everyone = st.convs[cid].ledger.state().and_then(|s| s.roles.get(&umbra_ledger::EVERYONE_ROLE).cloned());
+                if let Some(e) = everyone {
+                    let edit = umbra_ledger::Action::EditRole { id: e.id, name: e.name, color: e.color, perms: e.perms.difference(Perms::INVITE) };
+                    outs.extend(core.author_op(st, cid, OpKind::Act(edit))?.1);
+                }
+            }
             core.checkpoint_now(st, cid, &mut outs)?;
             Ok(((), outs))
         })
@@ -2960,6 +3069,9 @@ impl Core {
     /// and revoke it).
     pub async fn create_invite(&self, conv: &str, max_uses: u32, expires_hours: u64) -> Result<String> {
         self.with_conv_out(conv, |core, st, id| {
+            if st.convs[id].ledger.state().is_some_and(|s| s.is_v5()) {
+                return core.create_grant_invite(st, id, max_uses, expires_hours);
+            }
             let inv_id: [u8; 16] = umbra_crypto::random_bytes();
             let secret: [u8; 32] = umbra_crypto::random_bytes();
             let expires_ts = now_ms() + expires_hours.clamp(1, 24 * 30) * 3_600_000;
@@ -2976,8 +3088,18 @@ impl Core {
 
     pub async fn revoke_invite(&self, conv: &str, invite: &str) -> Result<()> {
         let inv: [u8; 16] = unhex(invite)?;
-        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::RevokeInvite { id: inv })?.1)))
-            .await
+        self.with_conv_out(conv, |core, st, id| {
+            let outs = core.author_op(st, id, OpKind::RevokeInvite { id: inv })?.1;
+            let mut grants = core.local_grants(id);
+            let before = grants.len();
+            grants.retain(|g| g.grant.grant.invite_id() != inv);
+            if grants.len() != before {
+                let _ = core.inner.store.put(&format!("grants/{}", hx(id)), &grants);
+                core.refresh_subscriptions(st);
+            }
+            Ok(((), outs))
+        })
+        .await
     }
 
     /// Ask to join via an invite link. Membership arrives asynchronously
@@ -3423,7 +3545,13 @@ impl Core {
 
     pub async fn act(&self, conv: &str, action: ActionInput) -> Result<()> {
         let action = action.into_action(now_ms())?;
-        self.with_conv_out(conv, |core, st, id| Ok(((), core.author_op(st, id, OpKind::Act(action))?.1))).await
+        self.with_conv_out(conv, |core, st, id| {
+            if let Some(outs) = core.cosign_instead(st, id, &action)? {
+                return Ok(((), outs));
+            }
+            Ok(((), core.author_op(st, id, OpKind::Act(action))?.1))
+        })
+        .await
     }
 
     pub async fn set_nickname(&self, conv: &str, name: &str) -> Result<()> {

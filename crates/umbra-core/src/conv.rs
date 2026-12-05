@@ -150,6 +150,27 @@ pub struct Conv {
     pub tamper: bool,
     /// A test playing a client that adds people with no ledger decision.
     pub rogue_add: bool,
+    // ---- v5, in memory only ----
+    /// Co-sign requests sent to us, waiting for an answer.
+    pub cosign_in: Vec<CosignAsk>,
+    /// Members whose claims to be further on proved false, and until when
+    /// their claims are ignored.
+    pub ignore_claims: HashMap<MemberId, u64>,
+    /// The last lead each member claimed, until their bundle shows whether
+    /// it was real.
+    pub lead_claims: HashMap<MemberId, u64>,
+    /// For tests: use only these of the community's relays, as a device cut
+    /// off from the others would.
+    pub only_relays: Option<Vec<String>>,
+}
+
+/// A co-sign request someone sent us.
+#[derive(Clone, Debug)]
+pub struct CosignAsk {
+    pub req: [u8; 16],
+    pub from: MemberId,
+    pub what: umbra_proto::CosignWhat,
+    pub at: u64,
 }
 
 /// A queued change to a private channel's group.
@@ -230,13 +251,21 @@ impl Conv {
             seen_at: 0,
             tamper: false,
             rogue_add: false,
+            cosign_in: Vec::new(),
+            ignore_claims: HashMap::new(),
+            lead_claims: HashMap::new(),
+            only_relays: None,
         }
     }
 
     pub fn relays(&self) -> Vec<String> {
         // Whatever a ledger or an invite names, only http(s) relays are used.
         let named = self.ledger.state().map(|s| crate::engine::clean_relays(&s.relays)).unwrap_or_default();
-        if named.is_empty() { crate::engine::clean_relays(&self.rec.fallback_relays) } else { named }
+        let all = if named.is_empty() { crate::engine::clean_relays(&self.rec.fallback_relays) } else { named };
+        match &self.only_relays {
+            Some(only) => all.into_iter().filter(|r| only.contains(r)).collect(),
+            None => all,
+        }
     }
 
     /// The relay that orders commits: the first in the community's list.

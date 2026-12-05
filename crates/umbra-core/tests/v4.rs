@@ -65,7 +65,7 @@ async fn upgraded(dir: &tempfile::TempDir, relay: &str) -> (Core, Core, String, 
     eventually("alice sees bob", || async { alice.community(&conv).await.unwrap().members.len() == 2 }).await;
     assert!(bob.upgrade_community(&conv).await.is_err(), "only the owner upgrades");
     alice.upgrade_community(&conv).await.unwrap();
-    eventually("bob sees the upgrade", || async { bob.community(&conv).await.unwrap().proto == 4 }).await;
+    eventually("bob sees the upgrade", || async { bob.community(&conv).await.unwrap().proto == umbra_ledger::PROTO_MAX }).await;
     (alice, bob, conv, general, link)
 }
 
@@ -77,7 +77,7 @@ async fn upgrade_checkpoints_and_joining_from_a_snapshot() {
     let (alice, bob, conv, general, link) = upgraded(&dir, &relay).await;
     assert!(texts(&bob, &conv, &general).await.iter().any(|t| t.contains("please update the app")), "the notice was posted");
     let fresh = alice.create_community("Early Birds").await.unwrap();
-    assert_eq!(alice.community(&fresh).await.unwrap().proto, 4, "a new community starts on the current format");
+    assert_eq!(alice.community(&fresh).await.unwrap().proto, umbra_ledger::PROTO_MAX, "a new community starts on the current format");
 
     // The ledger grows, then two checkpoints let everyone drop the old part.
     for i in 0..6 {
@@ -98,7 +98,7 @@ async fn upgrade_checkpoints_and_joining_from_a_snapshot() {
     eventually("carol joined", || async { active(&carol, &conv).await }).await;
     eventually("carol sees everything", || async {
         let c = carol.community(&conv).await.unwrap();
-        c.members.len() == 3 && c.proto == 4 && c.channels.iter().any(|ch| ch.name == "after") && c.channels.iter().any(|ch| ch.name == "room-0")
+        c.members.len() == 3 && c.proto == umbra_ledger::PROTO_MAX && c.channels.iter().any(|ch| ch.name == "after") && c.channels.iter().any(|ch| ch.name == "room-0")
     })
     .await;
     says(&carol, &alice, &conv, &general, "hello from the snapshot").await;
@@ -118,7 +118,7 @@ async fn upgrade_checkpoints_and_joining_from_a_snapshot() {
     let carol = Core::unlock(&dir.path().join("carol"), "test-pass", P).await.unwrap();
     let after = carol.community(&conv).await.unwrap();
     assert_eq!(after.channels.len(), before.channels.len());
-    assert_eq!((after.members.len(), after.proto, after.ledger_ops), (3, 4, before.ledger_ops));
+    assert_eq!((after.members.len(), after.proto, after.ledger_ops), (3, umbra_ledger::PROTO_MAX, before.ledger_ops));
     says(&alice, &carol, &conv, &general, "still here?").await;
 }
 

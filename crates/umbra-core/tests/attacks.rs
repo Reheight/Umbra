@@ -114,7 +114,7 @@ async fn community(dir: &tempfile::TempDir, relay: &str, others: usize) -> Commu
     }
     owner.upgrade_community(&conv).await.unwrap();
     for c in &joined {
-        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == 4 }).await;
+        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == umbra_ledger::PROTO_MAX }).await;
     }
     let mallory = joined.remove(0);
     Community { owner, mallory, others: joined, conv, general, link }

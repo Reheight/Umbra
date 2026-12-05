@@ -5,9 +5,16 @@ use thiserror::Error;
 use umbra_crypto::sig::HybridVerifyingKey;
 
 use crate::{
-    Action, CategoryId, ChannelId, ChannelKind, EVERYONE_ROLE, EmojiId, MAX_EMOJIS, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, Perms,
-    RoleId, Scope, SignedOp, Target,
+    ANCHOR_EVERY_MS, Action, CategoryId, ChannelId, ChannelKind, Cosig, CosignScope, EVERYONE_ROLE, EmojiId, Fallback, GrantWhat, Grantee, MAX_COUNCIL,
+    MAX_EMOJIS, MAX_GRANT_DAYS, MemberId, MessageId, OpHash, OpKind, PROTO_MAX, PROTO_V4, PROTO_V5, Perms, RoleId, Scope, Security, SignedGrant,
+    SignedOp, Target,
 };
+
+const DAY_MS: u64 = 86_400_000;
+
+/// What a member on probation may do, in the welcome channel only.
+pub const PROBATION_PERMS: Perms =
+    Perms::SEND_MESSAGES.union(Perms::VIEW_CHANNEL).union(Perms::ADD_REACTIONS).union(Perms::CHANGE_NICKNAME);
 
 /// Most pinned messages per channel.
 pub const MAX_PINS: usize = 50;
@@ -150,6 +157,48 @@ pub enum Reject {
     /// accepted beside it. Its author should write it again.
     #[error("overtaken by a checkpoint")]
     Void,
+    /// The community's security settings ask for co-signatures this op
+    /// does not have.
+    #[error("needs co-signing")]
+    NeedsCosign,
+    #[error("the grant is invalid, expired or used up")]
+    BadGrant,
+}
+
+/// The recovery council (protocol 5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Council {
+    pub members: BTreeSet<MemberId>,
+    pub k: u8,
+    /// Time of the council's latest anchor.
+    pub last_anchor: u64,
+}
+
+/// What protocol 5 adds to a community's state. Encoded after the rest of
+/// the state only once the community is on protocol 5, so that the state
+/// of a protocol 4 community, and the hash its checkpoints sign, stay
+/// exactly what they were.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ext {
+    pub security: Security,
+    /// Spine ops (and council anchors) a grant may be tied to, with their time.
+    pub anchors: BTreeMap<OpHash, u64>,
+    /// Who let each member in, since protocol 5.
+    pub admitted_by: BTreeMap<MemberId, MemberId>,
+    /// Members on probation, with the members who vouched for them.
+    pub probation: BTreeMap<MemberId, BTreeSet<MemberId>>,
+    /// Times each grant was used, with its anchor's time (to forget it later).
+    pub grant_uses: BTreeMap<[u8; 32], (u32, u64)>,
+    /// Grants taken back, by invite id, with when.
+    pub revoked: BTreeMap<[u8; 16], u64>,
+    pub council: Option<Council>,
+    /// Time of the owner's latest op.
+    pub owner_seen: u64,
+    /// Members removed recently: the op that did it, the permissions they
+    /// held and when. Admissions they made beside it may still stand.
+    pub removed: BTreeMap<MemberId, (OpHash, Perms, u64)>,
+    /// Lineages cut off by [`Action::RemoveLineage`]: their root and from when.
+    pub cuts: BTreeMap<MemberId, u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,6 +233,10 @@ pub struct State {
     /// 0 until the owner upgrades the community; then [`PROTO_V4`] or later.
     pub proto: u16,
     pub policy: crate::Policy,
+    /// Protocol 5 state. Not part of the derived encoding: see [`Ext`],
+    /// [`State::digest`] and [`crate::Snapshot`].
+    #[serde(skip)]
+    pub v5: Ext,
 }
 
 /// Entries of the moderation log a checkpoint keeps.
@@ -290,12 +343,167 @@ impl State {
             op_count: 1,
             proto: 0,
             policy: crate::Policy::default(),
+            v5: Ext::default(),
         })
     }
 
     /// The hash a checkpoint signs.
     pub fn digest(&self) -> [u8; 32] {
-        umbra_crypto::hash(&[b"umbra-state", &postcard::to_stdvec(self).expect("serializable")])
+        let base = postcard::to_stdvec(self).expect("serializable");
+        if self.is_v5() {
+            umbra_crypto::hash(&[b"umbra-state", &base, &postcard::to_stdvec(&self.v5).expect("serializable")])
+        } else {
+            umbra_crypto::hash(&[b"umbra-state", &base])
+        }
+    }
+
+    /// The whole state, protocol 5 part included: for comparing states.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = postcard::to_stdvec(self).expect("serializable");
+        if self.is_v5() {
+            v.extend(postcard::to_stdvec(&self.v5).expect("serializable"));
+        }
+        v
+    }
+
+    pub fn is_v5(&self) -> bool {
+        self.proto >= PROTO_V5
+    }
+
+    /// What a checkpoint taken at `ts` after spine op `prev` (taken at
+    /// `prev_ts`) does to the state before it signs it: `prev` becomes an
+    /// anchor for grants, the owner was heard from, and old things go.
+    pub fn seal(&mut self, prev: OpHash, prev_ts: u64, ts: u64) {
+        if self.is_v5() {
+            self.record_anchor(prev, prev_ts);
+            self.v5.owner_seen = self.v5.owner_seen.max(ts);
+        }
+        self.compact(ts);
+    }
+
+    /// Record an anchor, at most one every [`ANCHOR_EVERY_MS`].
+    fn record_anchor(&mut self, h: OpHash, ts: u64) {
+        let newest = self.v5.anchors.values().copied().max();
+        if newest.is_none_or(|n| ts >= n.saturating_add(ANCHOR_EVERY_MS)) {
+            self.v5.anchors.insert(h, ts);
+        }
+    }
+
+    /// The anchor a new grant should use: the newest one.
+    pub fn latest_anchor(&self) -> Option<(OpHash, u64)> {
+        self.v5.anchors.iter().max_by_key(|(h, t)| (**t, **h)).map(|(h, t)| (*h, *t))
+    }
+
+    pub fn on_probation(&self, member: &MemberId) -> bool {
+        self.v5.probation.contains_key(member)
+    }
+
+    /// The one channel members on probation can see.
+    pub fn welcome_channel(&self) -> Option<ChannelId> {
+        if let Some(w) = self.v5.security.welcome
+            && self.channels.contains_key(&w)
+        {
+            return Some(w);
+        }
+        let general = derived_id(&self.id, "general");
+        if self.channels.get(&general).is_some_and(|c| c.kind == ChannelKind::Text && !self.is_private(&general)) {
+            return Some(general);
+        }
+        let cat_pos = |c: &Channel| c.category.and_then(|k| self.categories.get(&k)).map_or(0, |k| k.position + 1);
+        self.channels
+            .values()
+            .filter(|c| c.kind == ChannelKind::Text && !self.is_private(&c.id))
+            .min_by_key(|c| (cat_pos(c), c.position, c.id))
+            .map(|c| c.id)
+    }
+
+    /// Everyone `root` let in, directly or through people they let in.
+    pub fn lineage(&self, root: &MemberId) -> BTreeSet<MemberId> {
+        let mut out = BTreeSet::new();
+        let mut todo = vec![*root];
+        while let Some(x) = todo.pop() {
+            for (m, by) in &self.v5.admitted_by {
+                if *by == x && *m != *root && out.insert(*m) {
+                    todo.push(*m);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `member` may co-sign as one of the community's signers.
+    pub fn is_signer(&self, member: &MemberId, ts: u64) -> bool {
+        self.members.contains_key(member)
+            && !self.on_probation(member)
+            && !self.is_timed_out(member, ts)
+            && (self.is_owner(member) || self.perms(member).intersects(self.v5.security.signers))
+    }
+
+    /// Whether an action needs co-signing when anyone but the owner takes it.
+    pub fn needs_cosign(&self, action: &Action) -> bool {
+        if !self.is_v5() {
+            return false;
+        }
+        if matches!(action, Action::SetSecurity(_)) {
+            return true;
+        }
+        let sec = &self.v5.security;
+        if sec.cosign == 0 {
+            return false;
+        }
+        let scope = sec.scope();
+        match action {
+            Action::CreateRole { .. } | Action::EditRole { .. } | Action::AssignRole { .. } => scope.contains(CosignScope::ROLES),
+            Action::Ban { .. } | Action::RemoveLineage { .. } => scope.contains(CosignScope::BANS),
+            Action::SetRelays { .. } => scope.contains(CosignScope::RELAYS),
+            _ => false,
+        }
+    }
+
+    /// Co-signatures an action or grant needs: 0 when none. A change to the
+    /// security settings needs at least one, whatever they say.
+    pub fn cosigners_needed(&self, action: Option<&Action>) -> usize {
+        let k = self.v5.security.cosign as usize;
+        match action {
+            Some(Action::SetSecurity(_)) => k.max(1),
+            _ => k,
+        }
+    }
+
+    /// Check co-signatures over `payload` for something `author` does,
+    /// judged at `anchor`. `need` is how many are required.
+    pub fn check_cosigs(&self, author: &MemberId, anchor: &OpHash, payload: &[u8], sigs: &[Cosig], need: usize, ts: u64) -> Result<(), Reject> {
+        if need == 0 {
+            return Ok(());
+        }
+        let anchor_ts = *self.v5.anchors.get(anchor).ok_or(Reject::Invalid("the co-signatures name an unknown anchor"))?;
+        let mut seen = BTreeSet::new();
+        let (mut tier1, mut fallback) = (0usize, 0usize);
+        let author_lineage = self.lineage(author);
+        for c in sigs {
+            let who = c.by.id();
+            if who == *author || !seen.insert(who) || !c.verify(payload) {
+                continue;
+            }
+            let Some(m) = self.members.get(&who) else { continue };
+            if self.on_probation(&who) || self.is_timed_out(&who, ts) || m.vk != c.by {
+                continue;
+            }
+            if self.is_signer(&who, ts) {
+                tier1 += 1;
+            } else if m.joined_ts <= anchor_ts && !author_lineage.contains(&who) {
+                fallback += 1;
+            }
+        }
+        if tier1 >= need {
+            return Ok(());
+        }
+        let may_fall_back = match self.v5.security.fallback {
+            Fallback::None => false,
+            Fallback::WhenNoneRespond => true,
+            Fallback::WhenTooFewExist => self.members.keys().filter(|m| *m != author && self.is_signer(m, ts)).count() < need,
+        };
+        if may_fall_back && tier1 + fallback >= need { Ok(()) } else { Err(Reject::NeedsCosign) }
     }
 
     /// Drop what no longer matters at a checkpoint taken at `ts`: old
@@ -321,6 +529,30 @@ impl State {
         }
         let channels = &self.channels;
         self.policy.channel_retention.retain(|c, _| channels.contains_key(c));
+        if self.is_v5() {
+            let keep_ms = MAX_GRANT_DAYS as u64 * DAY_MS;
+            let fresh = |t: u64| t.saturating_add(keep_ms) >= ts;
+            let newest = self.latest_anchor().map(|a| a.0);
+            self.v5.anchors.retain(|h, t| fresh(*t) || Some(*h) == newest);
+            self.v5.grant_uses.retain(|_, (_, t)| fresh(*t));
+            self.v5.revoked.retain(|_, t| fresh(*t));
+            self.v5.removed.retain(|_, (_, _, t)| fresh(*t));
+            self.v5.cuts.retain(|_, t| fresh(*t));
+            let members = &self.members;
+            self.v5.probation.retain(|m, _| members.contains_key(m));
+            // Keep who let in each member, and the chain above them, so
+            // that a lineage can still be followed through people who left.
+            let mut keep: BTreeSet<MemberId> = members.keys().copied().collect();
+            let mut todo: Vec<MemberId> = keep.iter().copied().collect();
+            while let Some(m) = todo.pop() {
+                if let Some(by) = self.v5.admitted_by.get(&m)
+                    && keep.insert(*by)
+                {
+                    todo.push(*by);
+                }
+            }
+            self.v5.admitted_by.retain(|m, _| keep.contains(m));
+        }
     }
 
     /// Apply an op that the ledger has accepted onto the spine.
@@ -337,7 +569,60 @@ impl State {
                 if *proto > PROTO_MAX {
                     return Err(Reject::Invalid("this community needs a newer version of the app"));
                 }
+                let was_v5 = self.is_v5();
                 self.proto = *proto;
+                if self.is_v5() && !was_v5 {
+                    self.v5 = Ext::default();
+                    self.v5.anchors.insert(hash, sop.op.ts);
+                }
+                self.heard_from(&author, sop.op.ts);
+                self.op_count += 1;
+                Ok(vec![Effect::AccessChanged])
+            }
+            OpKind::SetCouncil { members, k } => {
+                if !self.is_owner(&author) {
+                    return Err(Reject::NotOwner);
+                }
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                let set: BTreeSet<MemberId> = members.iter().copied().collect();
+                if set.len() != members.len() || set.len() > MAX_COUNCIL {
+                    return Err(Reject::Invalid("a council has at most 9 different members"));
+                }
+                if set.iter().any(|m| !self.members.contains_key(m) || self.is_owner(m) || self.on_probation(m)) {
+                    return Err(Reject::Invalid("council members must be full members other than the owner"));
+                }
+                if !set.is_empty() && !(1..=set.len()).contains(&(*k as usize)) {
+                    return Err(Reject::Invalid("the council needs between one and all of its members to act"));
+                }
+                self.v5.council = (!set.is_empty()).then_some(Council { members: set, k: *k, last_anchor: 0 });
+                self.heard_from(&author, sop.op.ts);
+                self.op_count += 1;
+                Ok(vec![])
+            }
+            OpKind::CouncilTransfer { to, sigs } => {
+                let council = self.v5.council.as_ref().ok_or(Reject::Invalid("this community has no council"))?;
+                if !council.members.contains(&author) {
+                    return Err(Reject::Invalid("only a council member can do that"));
+                }
+                let payload = crate::council_transfer_payload(&self.id, &self.owner, to);
+                if self.council_votes(&author, &payload, sigs) < council.k as usize {
+                    return Err(Reject::Invalid("not enough of the council signed"));
+                }
+                let quiet = self.v5.security.council_days as u64 * DAY_MS;
+                let silent_since = self.v5.owner_seen.saturating_add(quiet);
+                if council.last_anchor < silent_since || sop.op.ts < silent_since {
+                    return Err(Reject::Invalid("the owner has not been silent long enough"));
+                }
+                if !self.members.contains_key(to) || self.on_probation(to) {
+                    return Err(Reject::NotFound);
+                }
+                if *to == self.owner {
+                    return Err(Reject::Duplicate);
+                }
+                self.owner = *to;
+                self.v5.owner_seen = sop.op.ts;
                 self.op_count += 1;
                 Ok(vec![Effect::AccessChanged])
             }
@@ -353,6 +638,26 @@ impl State {
                 Ok(vec![])
             }
             _ => self.apply(sop, hash),
+        }
+    }
+
+    /// The council members, the author among them, who signed `payload`.
+    fn council_votes(&self, author: &MemberId, payload: &[u8], sigs: &[Cosig]) -> usize {
+        let Some(council) = &self.v5.council else { return 0 };
+        let mut votes = BTreeSet::from([*author]);
+        for c in sigs {
+            let who = c.by.id();
+            if council.members.contains(&who) && self.members.get(&who).is_some_and(|m| m.vk == c.by) && c.verify(payload) {
+                votes.insert(who);
+            }
+        }
+        votes.len()
+    }
+
+    /// The owner was heard from at `ts`.
+    fn heard_from(&mut self, author: &MemberId, ts: u64) {
+        if self.is_v5() && self.is_owner(author) {
+            self.v5.owner_seen = self.v5.owner_seen.max(ts);
         }
     }
 
@@ -382,6 +687,9 @@ impl State {
             // Either side of a DM may ask the other back in after they closed it.
             p |= Perms::INVITE;
         }
+        if self.on_probation(member) {
+            return p.intersection(PROBATION_PERMS);
+        }
         if p.contains(Perms::ADMIN) { Perms::all() } else { p }
     }
 
@@ -399,6 +707,9 @@ impl State {
     /// overwrites. Without VIEW_CHANNEL a member has nothing in the channel.
     pub fn channel_perms(&self, member: &MemberId, channel: &ChannelId) -> Perms {
         let Some(ch) = self.channels.get(channel) else { return Perms::empty() };
+        if self.on_probation(member) && self.welcome_channel() != Some(*channel) {
+            return Perms::empty();
+        }
         self.perms_with(member, self.overwrites(ch))
     }
 
@@ -617,6 +928,7 @@ impl State {
             | Action::Timeout { member, .. }
             | Action::AssignRole { member, .. }
             | Action::UnassignRole { member, .. }
+            | Action::EndProbation { member }
             | Action::SetNickname { member, .. } => Some(member),
             Action::SetOverwrite { target: Target::Member(member), .. }
             | Action::ClearOverwrite { target: Target::Member(member), .. } => Some(member),
@@ -735,21 +1047,66 @@ impl State {
                     return Err(Reject::BadInvite);
                 }
                 inv.uses += 1;
-                self.departed.remove(&mid);
-                self.members.insert(
-                    mid,
-                    Member {
-                        id: mid,
-                        vk: member.clone(),
-                        display_name: sanitize_name(display_name),
-                        nick: None,
-                        roles: BTreeSet::new(),
-                        joined_ts: ts,
-                        timeout_until: 0,
-                    },
-                );
+                self.admit_member(member, display_name, author, ts, false);
                 effects.push(Effect::MemberJoined(mid));
                 effects.push(Effect::AccessChanged);
+            }
+            OpKind::Admit { member, display_name, grant } => {
+                effects.extend(self.apply_admit(author, member, display_name, grant, ts, false)?);
+            }
+            OpKind::Claim { grant } => {
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                let GrantWhat::Role(role) = grant.grant.what else { return Err(Reject::BadGrant) };
+                if grant.grant.grantee != Grantee::Member(author) {
+                    return Err(Reject::BadGrant);
+                }
+                let anchor_ts = self.check_grant(grant, ts, 1)?;
+                let grantor = grant.grantor();
+                let assign = Action::AssignRole { member: author, role };
+                if self.is_timed_out(&grantor, ts) {
+                    return Err(Reject::TimedOut);
+                }
+                self.may_act_directly(&grantor, &assign)?;
+                self.check_hierarchy(&grantor, &assign)?;
+                if !self.is_owner(&grantor) && self.v5.security.scope().contains(CosignScope::ROLES) {
+                    self.check_cosigs(&grantor, &grant.grant.anchor, &grant.grant.cosign_payload(), &grant.cosigs, self.cosigners_needed(None), ts)?;
+                }
+                self.v5.grant_uses.insert(grant.grant.id(), (1, anchor_ts));
+                effects.extend(self.exec(&assign, grantor, ts, hash)?);
+            }
+            OpKind::Cosigned { action, anchor, sigs } => {
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                action.check_limits().map_err(Reject::Invalid)?;
+                if self.is_timed_out(&author, ts) {
+                    return Err(Reject::TimedOut);
+                }
+                self.may_act_directly(&author, action)?;
+                self.check_hierarchy(&author, action)?;
+                if !self.is_owner(&author) {
+                    let payload = crate::cosign_payload(&self.id, anchor, &author, action);
+                    self.check_cosigs(&author, anchor, &payload, sigs, self.cosigners_needed(Some(action)), ts)?;
+                }
+                effects.extend(self.exec(action, author, ts, hash)?);
+            }
+            OpKind::CouncilAnchor { day, sigs } => {
+                let council = self.v5.council.as_ref().ok_or(Reject::Invalid("this community has no council"))?;
+                if !council.members.contains(&author) {
+                    return Err(Reject::Invalid("only a council member can do that"));
+                }
+                if ts / DAY_MS != *day {
+                    return Err(Reject::Invalid("the anchor is for another day"));
+                }
+                if self.council_votes(&author, &crate::council_anchor_payload(&self.id, *day), sigs) < council.k as usize {
+                    return Err(Reject::Invalid("not enough of the council signed"));
+                }
+                if let Some(c) = self.v5.council.as_mut() {
+                    c.last_anchor = c.last_anchor.max(ts);
+                }
+                self.record_anchor(hash, ts);
             }
             OpKind::Leave => {
                 // A DM has nothing to hand over: either side may close it.
@@ -768,6 +1125,9 @@ impl State {
                 self.members.get_mut(&author).ok_or(Reject::NotMember)?.display_name = sanitize_name(display_name);
             }
             OpKind::CreateInvite { id, secret, max_uses, expires_ts } => {
+                if self.is_v5() {
+                    return Err(Reject::Invalid("invites are signed grants in this community"));
+                }
                 if !self.perms(&author).contains(Perms::INVITE) {
                     return Err(Reject::MissingPerm(Perms::INVITE));
                 }
@@ -783,16 +1143,30 @@ impl State {
                 );
             }
             OpKind::RevokeInvite { id } => {
-                let inv = self.invites.get(id).ok_or(Reject::NotFound)?;
-                if inv.creator != author && !self.perms(&author).contains(Perms::MANAGE_COMMUNITY) {
-                    return Err(Reject::MissingPerm(Perms::MANAGE_COMMUNITY));
+                // A grant is not in the ledger until used: its grantor, or a
+                // manager, may revoke it by id at any time.
+                if self.is_v5() && !self.invites.contains_key(id) {
+                    if !self.perms(&author).intersects(Perms::INVITE | Perms::MANAGE_COMMUNITY) {
+                        return Err(Reject::MissingPerm(Perms::MANAGE_COMMUNITY));
+                    }
+                    if self.v5.revoked.insert(*id, ts).is_some() {
+                        return Err(Reject::Duplicate);
+                    }
+                } else {
+                    let inv = self.invites.get(id).ok_or(Reject::NotFound)?;
+                    if inv.creator != author && !self.perms(&author).contains(Perms::MANAGE_COMMUNITY) {
+                        return Err(Reject::MissingPerm(Perms::MANAGE_COMMUNITY));
+                    }
+                    self.invites.remove(id);
                 }
-                self.invites.remove(id);
             }
             OpKind::Act(action) => {
                 action.check_limits().map_err(Reject::Invalid)?;
                 if self.is_timed_out(&author, ts) {
                     return Err(Reject::TimedOut);
+                }
+                if !self.is_owner(&author) && self.needs_cosign(action) && self.cosigners_needed(Some(action)) > 0 {
+                    return Err(Reject::NeedsCosign);
                 }
                 self.may_act_directly(&author, action)?;
                 self.check_hierarchy(&author, action)?;
@@ -802,12 +1176,155 @@ impl State {
                 return Err(Reject::VotingRemoved);
             }
             // These only ever take effect through `apply_spine`.
-            OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } => {
+            OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } | OpKind::SetCouncil { .. } | OpKind::CouncilTransfer { .. } => {
                 return Err(Reject::Invalid("not accepted onto the spine"));
             }
         }
+        self.heard_from(&author, ts);
         self.op_count += 1;
         Ok(effects)
+    }
+
+    /// Put a newcomer in the member list. Under protocol 5, remember who let
+    /// them in, and start them on probation unless a signer did (or the
+    /// admission only stands because it was made beside its admitter's
+    /// removal).
+    fn admit_member(&mut self, member: &HybridVerifyingKey, display_name: &str, by: MemberId, ts: u64, grandfathered: bool) {
+        let mid = member.id();
+        let trusted = !grandfathered && self.is_signer(&by, ts);
+        self.departed.remove(&mid);
+        self.members.insert(
+            mid,
+            Member {
+                id: mid,
+                vk: member.clone(),
+                display_name: sanitize_name(display_name),
+                nick: None,
+                roles: BTreeSet::new(),
+                joined_ts: ts,
+                timeout_until: 0,
+            },
+        );
+        if self.is_v5() {
+            self.v5.admitted_by.insert(mid, by);
+            if !trusted && !self.is_dm {
+                self.v5.probation.insert(mid, BTreeSet::new());
+            }
+        }
+    }
+
+    /// Check a grant for use at `ts`: signed by its grantor for this
+    /// community, tied to an anchor this state holds, not expired, revoked
+    /// or used `max` times. Returns the anchor's time.
+    fn check_grant(&self, g: &SignedGrant, ts: u64, max: u32) -> Result<u64, Reject> {
+        let gr = &g.grant;
+        if gr.community != self.id || !g.verify() {
+            return Err(Reject::BadGrant);
+        }
+        let anchor_ts = *self.v5.anchors.get(&gr.anchor).ok_or(Reject::BadGrant)?;
+        let days = gr.valid_days.min(self.v5.security.grant_days) as u64;
+        if ts < anchor_ts || ts > anchor_ts.saturating_add(days * DAY_MS) {
+            return Err(Reject::BadGrant);
+        }
+        if self.v5.revoked.contains_key(&gr.invite_id()) {
+            return Err(Reject::BadGrant);
+        }
+        if self.v5.grant_uses.get(&gr.id()).is_some_and(|(n, _)| *n >= max) {
+            return Err(Reject::BadGrant);
+        }
+        Ok(anchor_ts)
+    }
+
+    /// Whether a lineage cut covers admissions by `grantor` at `ts`.
+    fn cut_off(&self, grantor: &MemberId, ts: u64) -> bool {
+        self.v5.cuts.iter().any(|(root, since)| ts >= *since && (root == grantor || self.lineage(root).contains(grantor)))
+    }
+
+    /// The member `author` removed and when, if an admission they wrote
+    /// beside that removal may still stand: see [`Self::apply_admit`].
+    pub fn removal_of(&self, author: &MemberId) -> Option<OpHash> {
+        self.v5.removed.get(author).filter(|(_, perms, _)| perms.contains(Perms::INVITE)).map(|(h, _, _)| *h)
+    }
+
+    /// Let someone in with an invite grant. `grandfathered`: the grantor was
+    /// removed by an op this one does not build on (the two were written
+    /// on either side of a split), and the grant was valid when they made
+    /// it; the newcomer then starts on probation.
+    pub fn apply_admit(
+        &mut self,
+        author: MemberId,
+        member: &HybridVerifyingKey,
+        display_name: &str,
+        grant: &SignedGrant,
+        ts: u64,
+        grandfathered: bool,
+    ) -> Result<Vec<Effect>, Reject> {
+        if !self.is_v5() {
+            return Err(Reject::Invalid("upgrade the community first"));
+        }
+        if self.is_dm {
+            return Err(Reject::Invalid("a direct message has two people"));
+        }
+        if !crate::fits(display_name, crate::MAX_NAME_CHARS) {
+            return Err(Reject::Invalid("that name is too long"));
+        }
+        let GrantWhat::Invite { uses } = grant.grant.what else { return Err(Reject::BadGrant) };
+        let grantor = grant.grantor();
+        let mid = member.id();
+        // Only the grantor's devices admit people with a grant.
+        if author != grantor {
+            return Err(Reject::BadGrant);
+        }
+        if let Grantee::Member(m) = grant.grant.grantee
+            && m != mid
+        {
+            return Err(Reject::BadGrant);
+        }
+        let anchor_ts = self.check_grant(grant, ts, uses.min(1000))?;
+        if grandfathered {
+            let (_, _, removed_ts) = self.v5.removed.get(&grantor).ok_or(Reject::NotMember)?;
+            if ts > *removed_ts {
+                return Err(Reject::Banned);
+            }
+        } else {
+            if !self.perms(&grantor).contains(Perms::INVITE) {
+                return Err(Reject::MissingPerm(Perms::INVITE));
+            }
+            if self.is_timed_out(&grantor, ts) {
+                return Err(Reject::TimedOut);
+            }
+            if self.members.get(&grantor).is_some_and(|m| m.vk != grant.by) {
+                return Err(Reject::BadGrant);
+            }
+        }
+        if self.cut_off(&grantor, ts) {
+            return Err(Reject::Banned);
+        }
+        if !self.is_owner(&grantor) && self.v5.security.scope().contains(CosignScope::INVITES) {
+            self.check_cosigs(&grantor, &grant.grant.anchor, &grant.grant.cosign_payload(), &grant.cosigs, self.cosigners_needed(None), ts)?;
+        }
+        if self.banned.contains_key(&mid) {
+            return Err(Reject::Banned);
+        }
+        if self.members.contains_key(&mid) {
+            return Err(Reject::Duplicate);
+        }
+        let used = self.v5.grant_uses.entry(grant.grant.id()).or_insert((0, anchor_ts));
+        used.0 += 1;
+        self.admit_member(member, display_name, grantor, ts, grandfathered);
+        if grandfathered {
+            self.op_count += 1;
+        }
+        Ok(vec![Effect::MemberJoined(mid), Effect::AccessChanged])
+    }
+
+    /// Remember a removal, for admissions written beside it.
+    fn note_removal(&mut self, member: &MemberId, op: OpHash, ts: u64) {
+        if self.is_v5() && self.members.contains_key(member) {
+            let perms = self.perms(member);
+            self.v5.removed.insert(*member, (op, perms, ts));
+            self.v5.probation.remove(member);
+        }
     }
 
     /// A category for a v1/v2 string category name, created on first use.
@@ -1112,6 +1629,7 @@ impl State {
                 fx.push(Effect::AccessChanged);
             }
             Action::Kick { member, .. } => {
+                self.note_removal(member, op, ts);
                 self.members.remove(member).ok_or(Reject::NotFound)?;
                 self.departed.insert(*member);
                 fx.push(Effect::MemberRemoved(*member));
@@ -1121,11 +1639,76 @@ impl State {
                 if self.banned.contains_key(member) {
                     return Err(Reject::Duplicate);
                 }
+                self.note_removal(member, op, ts);
                 if self.members.remove(member).is_some() {
                     fx.push(Effect::MemberRemoved(*member));
                     fx.push(Effect::AccessChanged);
                 }
                 self.banned.insert(*member, reason.chars().take(512).collect());
+            }
+            Action::SetSecurity(sec) => {
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                sec.valid().map_err(Reject::Invalid)?;
+                if sec.welcome.is_some_and(|w| !self.channels.contains_key(&w)) {
+                    return Err(Reject::NotFound);
+                }
+                self.v5.security = sec.clone();
+                fx.push(Effect::AccessChanged);
+            }
+            Action::Vouch { member } => {
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                if self.on_probation(&actor) {
+                    return Err(Reject::Invalid("members on probation cannot vouch"));
+                }
+                let admitter = *self.v5.admitted_by.get(member).ok_or(Reject::NotFound)?;
+                if actor == *member || actor == admitter || self.lineage(&admitter).contains(&actor) {
+                    return Err(Reject::Invalid("someone from the same invite chain cannot vouch"));
+                }
+                let need = self.v5.security.vouches as usize;
+                let vouches = self.v5.probation.get_mut(member).ok_or(Reject::NotFound)?;
+                if !vouches.insert(actor) {
+                    return Err(Reject::Duplicate);
+                }
+                if vouches.len() >= need {
+                    self.v5.probation.remove(member);
+                    fx.push(Effect::AccessChanged);
+                }
+            }
+            Action::EndProbation { member } => {
+                if self.v5.probation.remove(member).is_none() {
+                    return Err(Reject::NotFound);
+                }
+                fx.push(Effect::AccessChanged);
+            }
+            Action::RemoveLineage { root, since } => {
+                if !self.is_v5() {
+                    return Err(Reject::Invalid("upgrade the community first"));
+                }
+                let my_rank = self.rank(&actor);
+                let owner_acts = self.is_owner(&actor);
+                let gone: Vec<MemberId> = self
+                    .lineage(root)
+                    .into_iter()
+                    .filter(|m| {
+                        self.members.get(m).is_some_and(|x| x.joined_ts >= *since)
+                            && !self.is_owner(m)
+                            && *m != actor
+                            && (owner_acts || self.rank(m) < my_rank)
+                    })
+                    .collect();
+                let cut = self.v5.cuts.entry(*root).or_insert(*since);
+                *cut = (*cut).min(*since);
+                for m in gone {
+                    self.note_removal(&m, op, ts);
+                    self.members.remove(&m);
+                    self.departed.insert(m);
+                    fx.push(Effect::MemberRemoved(m));
+                }
+                fx.push(Effect::AccessChanged);
             }
             Action::Unban { member } => {
                 self.banned.remove(member).ok_or(Reject::NotFound)?;

@@ -44,12 +44,7 @@ pub(super) struct Settled {
 /// The spine of a ledger from its genesis to its tip, as far as this ledger
 /// holds it: each op with whether it is a checkpoint.
 fn spine_of(l: &Ledger) -> Vec<(OpHash, bool)> {
-    let on_spine = |o: &SignedOp| {
-        matches!(
-            o.op.kind,
-            OpKind::Genesis { .. } | OpKind::Upgrade { .. } | OpKind::Checkpoint { .. } | OpKind::Act(Action::TransferOwnership { .. })
-        )
-    };
+    let on_spine = |o: &SignedOp| matches!(o.op.kind, OpKind::Genesis { .. }) || o.op.kind.is_spine(true);
     let checkpoint = |o: &SignedOp| matches!(o.op.kind, OpKind::Checkpoint { .. });
     let mut out: Vec<(OpHash, bool)> =
         l.snapshot().map(|s| s.spine.iter().map(|o| (o.hash(), checkpoint(o))).collect()).unwrap_or_default();
@@ -105,26 +100,36 @@ impl Core {
             let _ = self.inner.store.delete_ops(id, &s.pruned);
         }
         let me = conv.my_id();
-        let again: Vec<OpKind> = s
-            .voided
-            .iter()
-            .filter_map(|h| conv.ledger.get(h))
-            .filter(|op| op.author_id() == me && !op.op.kind.is_spine(true))
-            .map(|op| op.op.kind.clone())
-            .collect();
-        self.write_again(st, id, again, outs);
+        let mine: Vec<&SignedOp> = s.voided.iter().filter_map(|h| conv.ledger.get(h)).filter(|op| op.author_id() == me).collect();
+        // Spine ops of ours that lost: another device holding the owner key
+        // signed a rival history, and this one gave way to it.
+        let spine_lost = mine.iter().filter(|op| op.op.kind.is_spine(true)).count();
+        let again: Vec<OpKind> = mine.iter().filter(|op| !op.op.kind.is_spine(true)).map(|op| op.op.kind.clone()).collect();
+        let name = conv.ledger.state().map(|s| s.name.clone()).unwrap_or_default();
+        let lost = again.len();
+        let failed = self.write_again(st, id, again, outs);
+        if lost > 0 || spine_lost > 0 {
+            self.emit(CoreEvent::Notice { level: "warn", text: voided_text(&name, spine_lost > 0, lost, failed) });
+        }
     }
 
-    fn write_again(&self, st: &mut St, id: &ConvId, kinds: Vec<OpKind>, outs: &mut Vec<Out>) {
+    /// Sign ops again that a rival history voided. Returns how many could
+    /// not be: the new history no longer allows them.
+    fn write_again(&self, st: &mut St, id: &ConvId, kinds: Vec<OpKind>, outs: &mut Vec<Out>) -> usize {
+        let mut failed = 0;
         for kind in kinds {
             let conv = st.convs.get_mut(id).expect("exists");
-            if let Ok((op, _)) = conv.ledger.author_checked(&conv.persona.sig, kind, now_ms()) {
-                self.save_op(id, &op);
-                if let Ok(o) = self.send_app(st, id, AppBody::Ledger(vec![op])) {
-                    outs.push(o);
+            match conv.ledger.author_checked(&conv.persona.sig, kind, now_ms()) {
+                Ok((op, _)) => {
+                    self.save_op(id, &op);
+                    if let Ok(o) = self.send_app(st, id, AppBody::Ledger(vec![op])) {
+                        outs.push(o);
+                    }
                 }
+                Err(_) => failed += 1,
             }
         }
+        failed
     }
 
     /// Sign the ledger's current state as the owner.
@@ -138,8 +143,9 @@ impl Core {
         Ok(())
     }
 
-    /// Move a community to protocol 4. Owner only. Posts a notice first:
-    /// members on older versions of the app cannot follow.
+    /// Move a community to the newest protocol. Owner only. Coming from
+    /// before protocol 4, posts a notice first: members on older versions of
+    /// the app cannot follow.
     pub async fn upgrade_community(&self, conv: &str) -> Result<()> {
         let id: ConvId = unhex(conv)?;
         let channel = {
@@ -150,8 +156,20 @@ impl Core {
             if !s.is_owner(&me) {
                 return Err(CoreError::Denied("only the owner can upgrade a community".into()));
             }
-            if s.proto >= PROTO_V4 {
+            if s.proto >= umbra_ledger::PROTO_MAX {
                 return Ok(());
+            }
+            // From protocol 4 on, older apps already stopped working here:
+            // the next step needs no notice in the channel.
+            if s.proto >= PROTO_V4 {
+                drop(st);
+                return self
+                    .with_conv_out(conv, |core, st, id| {
+                        let (_, mut outs) = core.author_op(st, id, OpKind::Upgrade { proto: umbra_ledger::PROTO_MAX })?;
+                        core.checkpoint_now(st, id, &mut outs)?;
+                        Ok(((), outs))
+                    })
+                    .await;
             }
             let now = now_ms();
             let mut open: Vec<_> = s
@@ -166,7 +184,7 @@ impl Core {
             let _ = self.post_chat(conv, channel, UPGRADE_NOTICE.into(), None, vec![]).await;
         }
         self.with_conv_out(conv, |core, st, id| {
-            let (_, mut outs) = core.author_op(st, id, OpKind::Upgrade { proto: PROTO_V4 })?;
+            let (_, mut outs) = core.author_op(st, id, OpKind::Upgrade { proto: umbra_ledger::PROTO_MAX })?;
             core.checkpoint_now(st, id, &mut outs)?;
             Ok(((), outs))
         })
@@ -271,7 +289,10 @@ impl Core {
         if beacon {
             conv.last_beacon = now;
         }
-        if n >= CHECKPOINT_EVERY_OPS || (n > 0 && now.saturating_sub(newest) >= quiet) {
+        // On protocol 5, grants run out a set time after the owner's latest
+        // check-in: an owner who is online keeps them working, ops or not.
+        let refresh = owner && state.is_v5() && conv.ledger.tip_time().is_some_and(|t| now.saturating_sub(t) >= CHECK_IN_EVERY_MS + spread);
+        if n >= CHECKPOINT_EVERY_OPS || (n > 0 && now.saturating_sub(newest) >= quiet) || refresh {
             let _ = self.checkpoint_now(st, id, &mut outs);
         }
         self.reconcile(st, id);
@@ -372,6 +393,60 @@ impl Core {
         outs.extend(self.pull_out(st, id));
     }
 
+    /// Another member changed the relay list: say who, and from what to
+    /// what. A member with that permission can move the whole community to
+    /// relays they run, so it is never silent.
+    pub(super) fn notice_relays_changed(&self, st: &St, id: &ConvId, before: Option<Vec<String>>, added: &[OpHash]) {
+        let Some(conv) = st.convs.get(id) else { return };
+        let Some(state) = conv.ledger.state() else { return };
+        let Some(before) = before else { return };
+        if before == state.relays {
+            return;
+        }
+        let me = conv.my_id();
+        let by = added
+            .iter()
+            .filter(|h| conv.ledger.rejection(h).is_none())
+            .filter_map(|h| conv.ledger.get(h))
+            .filter(|op| matches!(op.op.kind.action(), Some(Action::SetRelays { .. })))
+            .max_by_key(|op| op.op.lamport)
+            .map(|op| op.author_id());
+        let Some(by) = by.filter(|b| *b != me) else { return };
+        let who = state.members.get(&by).map(|m| m.shown_name().to_owned()).unwrap_or_else(|| "A former member".into());
+        let list = |v: &[String]| if v.is_empty() { "none".to_owned() } else { v.join(", ") };
+        self.emit(CoreEvent::Notice {
+            level: "warn",
+            text: format!("{}: {who} changed the community's relays from {} to {}.", state.name, list(&before), list(&state.relays)),
+        });
+    }
+
+    /// This device was a member and no longer is, without anyone removing
+    /// it: the op that let it in was undone when two histories merged.
+    pub(super) fn notice_seat_unwound(&self, st: &St, id: &ConvId) {
+        let Some(conv) = st.convs.get(id) else { return };
+        let Some(state) = conv.ledger.state() else { return };
+        let me = conv.my_id();
+        if state.members.contains_key(&me) || state.banned.contains_key(&me) {
+            return;
+        }
+        let unwound = conv.ledger.ops().any(|op| {
+            let member = match &op.op.kind {
+                OpKind::Join { member, .. } | OpKind::Admit { member, .. } => member.id(),
+                _ => return false,
+            };
+            member == me && conv.ledger.rejection(&op.hash()).is_some()
+        });
+        if unwound {
+            self.emit(CoreEvent::Notice {
+                level: "warn",
+                text: format!(
+                    "{}: your place in the community was undone. The invite you joined with was cancelled while part of the                      community was cut off from the rest. Ask a moderator for a new invite.",
+                    state.name
+                ),
+            });
+        }
+    }
+
     /// Show a warning, at most once an hour per community.
     pub(super) fn alarm(&self, conv: &mut Conv, text: String) {
         let now = now_ms();
@@ -413,7 +488,18 @@ impl Core {
         let ahead = heads.iter().any(|h| !conv.ledger.contains(h));
         let (my_l, my_h) = mine.unwrap_or((0, [0xff; 32]));
         // Whose spine is further on, when they are not the same.
-        let they_lead = !same_spine && (tip_lamport > my_l || (tip_lamport == my_l && tip.is_some_and(|t| t < my_h)));
+        let mut they_lead = !same_spine && (tip_lamport > my_l || (tip_lamport == my_l && tip.is_some_and(|t| t < my_h)));
+        // A claim far beyond anything we hold, or one this member made
+        // before and could not back with a ledger, is not worth a bundle.
+        if they_lead
+            && (tip_lamport > my_l.saturating_add(MAX_LEAD)
+                || conv.ignore_claims.get(&sender).is_some_and(|&false_lead| tip_lamport >= false_lead))
+        {
+            they_lead = false;
+        }
+        if they_lead {
+            conv.lead_claims.insert(sender, tip_lamport);
+        }
         if (same_spine && ahead) || they_lead {
             if now.saturating_sub(conv.last_asked) > PULL_GAP_MS {
                 conv.last_asked = now;
@@ -518,8 +604,15 @@ impl Core {
             _ => false,
         };
         if !further {
+            // They said they were further on and the ledger they sent is
+            // not: stop believing that claim of theirs.
+            if let Some(claimed) = conv.lead_claims.remove(&sender) {
+                conv.ignore_claims.insert(sender, claimed);
+            }
             return outs;
         }
+        conv.lead_claims.remove(&sender);
+        conv.ignore_claims.remove(&sender);
         // Further on is not enough: it must be further along our own spine.
         // A former owner can sign a spine that skips their handover.
         if !extends(&conv.ledger, &theirs) {
@@ -544,7 +637,17 @@ impl Core {
             tracing::error!(error = %e, "could not store the adopted ledger");
         }
         tracing::info!(conv = %hx(&id[..4]), "took over a ledger that was further on");
-        self.write_again(st, id, lost, &mut outs);
+        let name = conv.ledger.state().map(|s| s.name.clone()).unwrap_or_default();
+        let n = lost.len();
+        let failed = self.write_again(st, id, lost, &mut outs);
+        self.emit(CoreEvent::Notice {
+            level: "warn",
+            text: if n == 0 {
+                format!("{name}: took over the owner's history from another member. None of your changes were lost.")
+            } else {
+                voided_text(&name, false, n, failed)
+            },
+        });
         self.reconcile(st, id);
         outs.extend(self.drive(st, id));
         self.refresh_subscriptions(st);
@@ -605,4 +708,35 @@ impl Core {
         }
         conv.suspects.truncate(256);
     }
+}
+
+/// How often an online owner checks in on protocol 5, with no ops to
+/// checkpoint. Each check-in anchors the one before it, so grants count
+/// from at most twice this long ago.
+pub(super) const CHECK_IN_EVERY_MS: u64 = 12 * 3_600_000;
+
+/// How far past our own ledger a member may claim theirs runs before the
+/// claim is dropped as false. A real lead this large needs a bundle anyway,
+/// and a claimant who has one sends it on the next pull.
+pub(super) const MAX_LEAD: u64 = 1_000_000;
+
+/// The notice for changes of ours that a rival history voided.
+pub(super) fn voided_text(name: &str, spine: bool, lost: usize, failed: usize) -> String {
+    let mut t = format!("{name}: ");
+    if spine {
+        t.push_str("another device holding the owner key signed a different history, and this device gave way to it. ");
+    } else {
+        t.push_str("another history of the community won over the one this device had. ");
+    }
+    if lost > 0 {
+        t.push_str(&format!("{lost} of your changes were undone"));
+        if failed == 0 {
+            t.push_str(" and have been made again.");
+        } else if failed == lost {
+            t.push_str(" and could not be made again: you no longer have the permission.");
+        } else {
+            t.push_str(&format!("; {} could not be made again.", failed));
+        }
+    }
+    t.trim_end().to_owned()
 }

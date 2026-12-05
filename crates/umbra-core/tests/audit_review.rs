@@ -137,7 +137,7 @@ async fn found(owner: &Core, others: &[&Core]) -> (String, String) {
     }
     owner.upgrade_community(&conv).await.unwrap();
     for c in others {
-        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == 4 }).await;
+        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == umbra_ledger::PROTO_MAX }).await;
     }
     (conv, general)
 }
@@ -291,7 +291,7 @@ async fn b05_dm_with_someone_written_in_is_not_reused_for_them() {
         .map(|o| o.op.author.clone())
         .or_else(|| {
             community_ops.iter().find_map(|o| match &o.op.kind {
-                OpKind::Join { member, .. } if hex::encode(member.id()) == bob_id => Some(member.clone()),
+                OpKind::Join { member, .. } | OpKind::Admit { member, .. } if hex::encode(member.id()) == bob_id => Some(member.clone()),
                 _ => None,
             })
         })

@@ -63,10 +63,51 @@ pub struct Founding {
 /// change of owner, the upgrade and the latest checkpoint the holder builds
 /// on, with the state that checkpoint signed. Earlier checkpoints are not
 /// kept, so this stays small however old the community is.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Encoded as the spine, the state, and then, only for a protocol 5
+/// community, the state's protocol 5 part ([`crate::Ext`]): a protocol 4
+/// snapshot encodes exactly as it always did.
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub spine: Vec<SignedOp>,
     pub state: State,
+}
+
+impl Serialize for Snapshot {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let v5 = self.state.is_v5();
+        let mut t = s.serialize_tuple(if v5 { 3 } else { 2 })?;
+        t.serialize_element(&self.spine)?;
+        t.serialize_element(&self.state)?;
+        if v5 {
+            t.serialize_element(&self.state.v5)?;
+        }
+        t.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Snapshot;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a ledger snapshot")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Snapshot, A::Error> {
+                use serde::de::Error;
+                let spine = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let mut state: State = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                if state.is_v5() {
+                    state.v5 = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                }
+                Ok(Snapshot { spine, state })
+            }
+        }
+        // Postcard does not encode a tuple's length: ask for the longest.
+        d.deserialize_tuple(3, V)
+    }
 }
 
 /// A spine op accepted after the base.
@@ -145,7 +186,8 @@ impl Ledger {
         }
         let mut owner = first.author_id();
         let mut lamport = first.op.lamport;
-        let mut upgraded = false;
+        let mut proto = 0u16;
+        let mut council: Option<(std::collections::BTreeSet<crate::MemberId>, u8)> = None;
         let mut last = None;
         if verify {
             first.verify().map_err(|_| LedgerError::BadSignature)?;
@@ -157,7 +199,8 @@ impl Ledger {
             if verify {
                 sop.verify().map_err(|_| LedgerError::BadSignature)?;
             }
-            if sop.author_id() != owner {
+            let by_council = matches!(sop.op.kind, OpKind::CouncilTransfer { .. });
+            if sop.author_id() != owner && !by_council {
                 return Err(Bad("not signed by the owner"));
             }
             if sop.op.lamport <= lamport {
@@ -173,8 +216,29 @@ impl Ledger {
             }
             match &sop.op.kind {
                 OpKind::Act(Action::TransferOwnership { to }) => owner = *to,
-                OpKind::Upgrade { proto } if !upgraded && (PROTO_V4..=PROTO_MAX).contains(proto) => upgraded = true,
-                OpKind::Checkpoint { state_hash, .. } if upgraded => last = Some(*state_hash),
+                OpKind::Upgrade { proto: p } if *p > proto && (PROTO_V4..=PROTO_MAX).contains(p) => proto = *p,
+                OpKind::Checkpoint { state_hash, .. } if proto >= PROTO_V4 => last = Some(*state_hash),
+                OpKind::SetCouncil { members, k } if proto >= crate::PROTO_V5 => {
+                    council = (!members.is_empty()).then(|| (members.iter().copied().collect(), *k));
+                }
+                OpKind::CouncilTransfer { to, sigs } if proto >= crate::PROTO_V5 => {
+                    // The silence rule needs the dropped ops; the signatures do not.
+                    let (members, k) = council.as_ref().ok_or(Bad("a council transfer without a council"))?;
+                    let payload = crate::council_transfer_payload(&community, &owner, to);
+                    let mut votes: std::collections::BTreeSet<crate::MemberId> = std::collections::BTreeSet::new();
+                    if members.contains(&sop.author_id()) {
+                        votes.insert(sop.author_id());
+                    }
+                    for c in sigs {
+                        if members.contains(&c.by.id()) && c.verify(&payload) {
+                            votes.insert(c.by.id());
+                        }
+                    }
+                    if !members.contains(&sop.author_id()) || votes.len() < *k as usize {
+                        return Err(Bad("a council transfer without enough of the council"));
+                    }
+                    owner = *to;
+                }
                 _ => return Err(Bad("unexpected op on the spine")),
             }
         }
@@ -329,7 +393,7 @@ impl Ledger {
         let state = self.state.as_ref().ok_or(Reject::Genesis)?;
         // The new op builds on every head, so it folds last: applying it to
         // a clone of the current state is exact.
-        apply_last(&mut state.clone(), &op, op.hash(), self.tip)?;
+        apply_last(&mut state.clone(), &op, op.hash(), self.tip_at())?;
         let out = self.insert(op.clone()).expect("locally authored op is structurally valid");
         Ok((op, out))
     }
@@ -338,11 +402,22 @@ impl Ledger {
     /// upgraded community.
     pub fn checkpoint(&mut self, key: &HybridSigningKey, now_ms: u64) -> Result<(SignedOp, InsertOutcome), Reject> {
         let state = self.state.as_ref().ok_or(Reject::Genesis)?;
-        let prev = self.tip.ok_or(Reject::Invalid("checkpoints need an upgraded community"))?;
+        let (prev, prev_ts) = self.tip_at().ok_or(Reject::Invalid("checkpoints need an upgraded community"))?;
         let (_, _, ts) = self.next_clock(now_ms);
         let mut s = state.clone();
-        s.compact(ts);
+        s.seal(prev, prev_ts, ts);
         self.author_checked(key, OpKind::Checkpoint { prev, state_hash: s.digest() }, now_ms)
+    }
+
+    /// When the latest spine op was signed.
+    pub fn tip_time(&self) -> Option<u64> {
+        self.tip_at().map(|t| t.1)
+    }
+
+    /// The latest spine op and its time.
+    fn tip_at(&self) -> Option<(OpHash, u64)> {
+        let t = self.tip?;
+        Some((t, self.clocks.get(&t).map_or(0, |c| c.1)))
     }
 
     /// Where an op authored now would go: (parents, lamport, ts). For a
@@ -514,12 +589,13 @@ impl Ledger {
 
     fn fold_last(&mut self, h: OpHash, out: &mut InsertOutcome) {
         let key = (self.clocks[&h].0, h);
+        let tip = self.tip_at();
         let sop = &self.ops[&key];
         let state = self.state.as_mut().expect("checked");
         let v4 = state.proto >= PROTO_V4;
         let spine = sop.op.kind.is_spine(v4);
         let mut next = state.clone();
-        match apply_last(&mut next, sop, h, self.tip) {
+        match apply_last(&mut next, sop, h, tip) {
             Ok(fx) => {
                 *state = next;
                 out.effects.extend(fx);
@@ -553,7 +629,7 @@ impl Ledger {
         out.replayed = true;
         let ops = &self.ops;
         let mut state = self.base.as_ref().map(|b| b.1.clone());
-        let mut tip = self.base.as_ref().map(|b| b.0);
+        let mut tip = self.base.as_ref().map(|b| (b.0, self.clocks.get(&b.0).map_or(0, |c| c.1)));
         // The ops that build on the tip and nothing beside it.
         let mut cur: BTreeSet<Key> = ops.keys().copied().collect();
         let mut effects: Vec<(OpHash, Vec<Effect>)> = Vec::new();
@@ -595,7 +671,7 @@ impl Ledger {
             let signed = matches!(ops[&c].op.kind, OpKind::Checkpoint { .. }).then(|| s.clone());
             self.chain.push(Link { hash: c.1, op: ops[&c].clone(), state: signed });
             state = Some(s);
-            tip = Some(c.1);
+            tip = Some((c.1, ops[&c].op.ts));
             let (next, beside) = split_after(ops, &cur, c, &before);
             for h in beside {
                 self.void.insert(h);
@@ -609,14 +685,14 @@ impl Ledger {
         effects.extend(fold.effects);
         self.chain.extend(fold.links);
 
-        self.heads = cur.iter().map(|k| k.1).chain(tip).collect();
+        self.heads = cur.iter().map(|k| k.1).chain(tip.map(|t| t.0)).collect();
         for k in &cur {
             for p in &ops[k].op.parents {
                 self.heads.remove(p);
             }
         }
         self.state = state;
-        self.tip = tip;
+        self.tip = tip.map(|t| t.0);
         self.last_key = ops.keys().next_back().copied();
         for (h, fx) in effects {
             if out.added.contains(&h) {
@@ -683,7 +759,10 @@ type Tried = (Key, BTreeSet<Key>, State, Fold);
 
 /// Judge candidate `c` for the place after `tip`, on the fold of its own
 /// ancestors in `cur` only.
-fn try_candidate(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &Option<State>, tip: Option<OpHash>, c: Key) -> Option<Tried> {
+/// The latest spine op and its time.
+type Tip = Option<(OpHash, u64)>;
+
+fn try_candidate(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &Option<State>, tip: Tip, c: Key) -> Option<Tried> {
     let before = ancestors(ops, cur, c);
     let mut s = state.clone();
     let mut fold = Fold::default();
@@ -740,12 +819,12 @@ fn is_checkpoint(ops: &BTreeMap<Key, SignedOp>, k: &Key) -> bool {
 fn is_final(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, t: &Tried) -> bool {
     let (c, before, s, _) = t;
     let (next, _) = split_after(ops, cur, *c, before);
-    reaches(ops, &next, s, c.1, 2 - usize::from(is_checkpoint(ops, c)))
+    reaches(ops, &next, s, (c.1, ops[c].op.ts), 2 - usize::from(is_checkpoint(ops, c)))
 }
 
 /// Whether some run of valid spine ops in `cur`, starting after `tip`, holds
 /// at least `need` checkpoints.
-fn reaches(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &State, tip: OpHash, need: usize) -> bool {
+fn reaches(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &State, tip: (OpHash, u64), need: usize) -> bool {
     if need == 0 {
         return true;
     }
@@ -754,27 +833,27 @@ fn reaches(ops: &BTreeMap<Key, SignedOp>, cur: &BTreeSet<Key>, state: &State, ti
     cur.iter().filter(|k| is_candidate(&ops[k].op.kind, v4)).any(|k| {
         try_candidate(ops, cur, &st, Some(tip), *k).is_some_and(|(c, before, s, _)| {
             let (next, _) = split_after(ops, cur, c, &before);
-            reaches(ops, &next, &s, c.1, need - usize::from(is_checkpoint(ops, &c)))
+            reaches(ops, &next, &s, (c.1, ops[&c].op.ts), need - usize::from(is_checkpoint(ops, &c)))
         })
     })
 }
 
 /// Apply an op that folds after everything it builds on: an ordinary op, or
 /// one asking for the next place on the spine after `tip`.
-fn apply_last(state: &mut State, sop: &SignedOp, h: OpHash, tip: Option<OpHash>) -> Result<Vec<Effect>, Reject> {
+fn apply_last(state: &mut State, sop: &SignedOp, h: OpHash, tip: Tip) -> Result<Vec<Effect>, Reject> {
     match &sop.op.kind {
         OpKind::Checkpoint { prev, state_hash } => {
-            if Some(*prev) != tip {
+            let Some((t, t_ts)) = tip.filter(|t| t.0 == *prev) else {
                 return Err(Reject::Invalid("checkpoint is not next on the spine"));
-            }
+            };
             state.apply_spine(sop, h)?;
-            state.compact(sop.op.ts);
+            state.seal(t, t_ts, sop.op.ts);
             if state.digest() != *state_hash {
                 return Err(Reject::Invalid("checkpoint does not match the ledger"));
             }
             Ok(vec![])
         }
-        OpKind::Upgrade { .. } => state.apply_spine(sop, h),
+        OpKind::Upgrade { .. } | OpKind::SetCouncil { .. } | OpKind::CouncilTransfer { .. } => state.apply_spine(sop, h),
         _ => state.apply(sop, h),
     }
 }
@@ -827,7 +906,16 @@ impl Fold {
                 self.rejected.insert(k.1, Reject::Invalid("not accepted onto the spine"));
                 continue;
             }
-            match st.apply(sop, k.1) {
+            let applied = match st.apply(sop, k.1) {
+                Err(_) if v4 && grandfathered(ops, set, st, sop, k) => match &sop.op.kind {
+                    OpKind::Admit { member, display_name, grant } => {
+                        st.apply_admit(sop.author_id(), member, display_name, grant, sop.op.ts, true)
+                    }
+                    _ => unreachable!("checked"),
+                },
+                r => r,
+            };
+            match applied {
                 Ok(fx) => {
                     self.effects.push((k.1, fx));
                     if !v4 && matches!(sop.op.kind, OpKind::Act(Action::TransferOwnership { .. })) {
@@ -840,6 +928,19 @@ impl Fold {
             }
         }
     }
+}
+
+/// Whether an admission whose grantor is no longer a member may still
+/// stand: the removal was written beside it, not before it (the two sides of
+/// a split each did their own thing), so the grant was valid where it was
+/// used. A removal that was dropped with old history counts as before it.
+fn grandfathered(ops: &BTreeMap<Key, SignedOp>, set: &BTreeSet<Key>, st: &State, sop: &SignedOp, k: Key) -> bool {
+    if !matches!(sop.op.kind, OpKind::Admit { .. }) || st.members.contains_key(&sop.author_id()) {
+        return false;
+    }
+    let Some(removal) = st.removal_of(&sop.author_id()) else { return false };
+    let Some(r) = set.iter().find(|x| x.1 == removal) else { return false };
+    !ancestors(ops, set, k).contains(r)
 }
 
 /// The v4 fold order of one interval: a topological order of the DAG in

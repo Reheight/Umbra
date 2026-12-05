@@ -80,6 +80,38 @@ pub enum AppBody {
     HistoryPull { channel: ChannelId, to: MemberId, after: u64, before: u64, kem: umbra_crypto::kem::XWingPublicKey },
     /// The answer: a [`HistoryData`] in chunks, under a key only `to` can open.
     HistoryBundle { channel: ChannelId, to: MemberId, key: SealedBox, chunks: u32, sha3: [u8; 32] },
+    // ---- v5. Append only. ----
+    /// "Please co-sign this": sent to the members named in `to`, who see
+    /// what is asked and by whom and may approve or decline.
+    CosignRequest { req: [u8; 16], what: CosignWhat, to: Vec<MemberId> },
+    /// The answer to a [`AppBody::CosignRequest`]: a co-signature, or
+    /// `None` for a refusal.
+    CosignReply { req: [u8; 16], to: MemberId, sig: Option<umbra_ledger::Cosig> },
+}
+
+/// What a co-sign request asks others to sign (protocol 5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CosignWhat {
+    /// An invite or role grant.
+    Grant(umbra_ledger::Grant),
+    /// An action the requester takes, judged at `anchor`.
+    Act { action: umbra_ledger::Action, anchor: OpHash },
+    /// The recovery council is still here on `day`.
+    CouncilAnchor { day: u64 },
+    /// The recovery council hands the community from `owner` to `to`.
+    CouncilTransfer { owner: MemberId, to: MemberId },
+}
+
+impl CosignWhat {
+    /// The bytes a co-signer signs, for `community`, asked by `requester`.
+    pub fn payload(&self, community: &[u8; 32], requester: &MemberId) -> Vec<u8> {
+        match self {
+            CosignWhat::Grant(g) => g.cosign_payload(),
+            CosignWhat::Act { action, anchor } => umbra_ledger::cosign_payload(community, anchor, requester, action),
+            CosignWhat::CouncilAnchor { day } => umbra_ledger::council_anchor_payload(community, *day),
+            CosignWhat::CouncilTransfer { owner, to } => umbra_ledger::council_transfer_payload(community, owner, to),
+        }
+    }
 }
 
 /// A device's signature on one of its messages.
@@ -196,6 +228,8 @@ impl AppBody {
             | AppBody::Direct { .. }
             | AppBody::LedgerPull { .. }
             | AppBody::LedgerBundle { .. }
+            | AppBody::CosignRequest { .. }
+            | AppBody::CosignReply { .. }
             | AppBody::Friend { .. } => None,
         }
     }

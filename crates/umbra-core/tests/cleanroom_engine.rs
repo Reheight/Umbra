@@ -235,7 +235,7 @@ async fn found(owner: &Core, others: &[&Core]) -> (String, String, String) {
     }
     owner.upgrade_community(&conv).await.unwrap();
     for c in others {
-        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == 4 }).await;
+        eventually("upgraded", || async { c.community(&conv).await.unwrap().proto == umbra_ledger::PROTO_MAX }).await;
     }
     (conv, general, link)
 }
