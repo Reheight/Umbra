@@ -22,6 +22,21 @@
 	/** Discord's rule: you can only act on members below you. */
 	const above = $derived(!!c && !dm && !self && !m?.owner && (iOwn || c.myRank > theirRank));
 	const assignable = $derived(dm ? [] : (c?.roles.filter((r) => r.id !== EVERYONE) ?? []));
+	const me = $derived(c?.members.find((x) => x.id === c.myId));
+	/** How many members joined through them, directly or not. */
+	const lineage = $derived.by(() => {
+		if (!c || !m) return 0;
+		const tree = new Set([m.id]);
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const x of c.members)
+				if (!tree.has(x.id) && x.admittedBy && tree.has(x.admittedBy)) {
+					tree.add(x.id);
+					grew = true;
+				}
+		}
+		return tree.size - 1;
+	});
 	let reason = $state('');
 	let seconds = $state(600);
 	let nick = $state('');
@@ -84,6 +99,12 @@
 						Left and joined again {fmtDay(m.rejoined)}, maybe from a new device
 					</div>
 				{/if}
+				{#if m.probation}
+					<div class="text-xs text-warn" data-testid="probation">
+						On probation: sees only the welcome channel{m.vouches.length ? ` · ${m.vouches.length} of ${c.security?.vouches ?? 2} vouches` : ''}
+					</div>
+				{/if}
+				{#if m.admittedBy}<div class="text-xs text-faint">Let in by {app.memberName(m.admittedBy)}</div>{/if}
 				{#if m.timeoutUntil > Date.now()}
 					<div class="flex items-center gap-2 text-xs text-warn">
 						Timed out until {new Date(m.timeoutUntil).toLocaleTimeString()}
@@ -156,6 +177,31 @@
 					{/if}
 				{/each}
 			</div>
+		{/if}
+
+		{#if m.probation && !self && (!me?.probation || hasPerm(perms, P.KICK))}
+			<div class="label">Probation</div>
+			<p class="mb-2 text-xs text-muted">Members let in by someone who is not a moderator start here. A moderator can end it, or {c.security?.vouches ?? 2} members can vouch for them. Nobody they let in can vouch.</p>
+			<div class="mb-4 flex flex-wrap gap-2">
+				{#if !me?.probation && !m.vouches.includes(c.myId)}
+					<button class="btn" data-testid="vouch" onclick={() => app.act({ type: 'vouch', member: m.id }, `Vouched for ${m.name}`)}>Vouch for {m.name}</button>
+				{/if}
+				{#if hasPerm(perms, P.KICK)}
+					<button class="btn" data-testid="end-probation" onclick={() => app.act({ type: 'endProbation', member: m.id }, `${m.name} is a full member`)}>End probation</button>
+				{/if}
+			</div>
+		{/if}
+		{#if above && lineage > 0 && hasPerm(perms, P.BAN) && c.proto >= 5}
+			<div class="label">People they let in</div>
+			<p class="mb-2 text-xs text-muted">{lineage} member{lineage === 1 ? '' : 's'} joined through {m.name}, directly or through someone they let in.</p>
+			<button
+				class="btn btn-danger mb-4"
+				data-testid="remove-lineage"
+				onclick={() =>
+					app.confirm(`Remove everyone ${m.name} let in?`, `${lineage} member${lineage === 1 ? '' : 's'} will be removed. ${m.name} stays; kick or ban them separately.`, () =>
+						app.act({ type: 'removeLineage', root: m.id, since: 0 }, `Removed everyone ${m.name} let in`).then(() => {})
+					)}>Remove everyone they let in</button
+			>
 		{/if}
 
 		{#if above && (hasPerm(perms, P.KICK) || hasPerm(perms, P.BAN) || hasPerm(perms, P.TIMEOUT))}

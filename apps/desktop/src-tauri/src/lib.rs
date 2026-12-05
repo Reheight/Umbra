@@ -175,8 +175,8 @@ async fn community(s: State<'_, AppState>, conv: String) -> R<CommunityDto> {
 }
 
 #[tauri::command]
-async fn create_community(s: State<'_, AppState>, name: String) -> R<String> {
-    core(&s).await?.create_community(&name).await.map_err(e)
+async fn create_community(s: State<'_, AppState>, name: String, members_can_invite: Option<bool>) -> R<String> {
+    core(&s).await?.create_community_with(&name, members_can_invite.unwrap_or(false)).await.map_err(e)
 }
 
 #[tauri::command]
@@ -187,6 +187,26 @@ async fn create_invite(s: State<'_, AppState>, conv: String, max_uses: u32, expi
 #[tauri::command]
 async fn upgrade_community(s: State<'_, AppState>, conv: String) -> R<()> {
     core(&s).await?.upgrade_community(&conv).await.map_err(e)
+}
+
+#[tauri::command]
+async fn answer_cosign(s: State<'_, AppState>, conv: String, req: String, approve: bool) -> R<()> {
+    core(&s).await?.answer_cosign(&conv, &req, approve).await.map_err(e)
+}
+
+#[tauri::command]
+async fn set_council(s: State<'_, AppState>, conv: String, members: Vec<String>, k: u8) -> R<()> {
+    core(&s).await?.set_council(&conv, members, k).await.map_err(e)
+}
+
+#[tauri::command]
+async fn council_transfer(s: State<'_, AppState>, conv: String, to: String) -> R<()> {
+    core(&s).await?.council_transfer(&conv, &to).await.map_err(e)
+}
+
+#[tauri::command]
+async fn refound_community(s: State<'_, AppState>, conv: String, name: String, members: Vec<String>) -> R<String> {
+    core(&s).await?.refound_community(&conv, &name, members).await.map_err(e)
 }
 
 #[tauri::command]
@@ -472,6 +492,10 @@ pub fn run() {
             create_community,
             create_invite,
             upgrade_community,
+            answer_cosign,
+            set_council,
+            council_transfer,
+            refound_community,
             request_history,
             update::update_status,
             update::update_check,

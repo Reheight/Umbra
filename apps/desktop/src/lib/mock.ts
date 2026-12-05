@@ -4,7 +4,7 @@
 // rules as umbra-ledger so the settings screens behave realistically.
 
 import { DESKTOP_CAPS, type Backend } from './backend';
-import type { ActionInput, Category, Channel, ChannelKind, Community, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Settings } from './types';
+import type { ActionInput, Category, Channel, ChannelKind, Community, Council, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Security, Settings } from './types';
 import { P, OWNER_RANK, DEFAULT_POLICY, type Policy } from './types';
 import { randomHex } from './util';
 
@@ -30,6 +30,9 @@ interface RawMember {
 	timeoutUntil: number;
 	fingerprint: string;
 	joined: number;
+	probation?: boolean;
+	vouches?: string[];
+	admittedBy?: string | null;
 }
 interface RawChannel {
 	id: string;
@@ -62,6 +65,9 @@ interface Conv {
 	ops: number;
 	proto?: number;
 	policy?: Policy;
+	security?: Security;
+	council?: Council;
+	replacedBy?: string;
 	msgs: Map<string, Message[]>;
 	/** A direct message: friendship and whether the other person has joined. */
 	dm?: { friend: FriendState | null; joined: boolean };
@@ -168,7 +174,10 @@ function memberDto(c: Conv, m: RawMember): Member {
 		timeoutUntil: m.timeoutUntil,
 		fingerprint: m.fingerprint,
 		joined: m.joined,
-		rejoined: null
+		rejoined: null,
+		probation: !!m.probation,
+		vouches: [...(m.vouches ?? [])],
+		admittedBy: m.admittedBy ?? null
 	};
 }
 
@@ -182,6 +191,17 @@ function channelDto(c: Conv, ch: RawChannel, me: string): Channel {
 		keys: true
 	};
 }
+
+const DEFAULT_SECURITY: Security = {
+	cosign: 0,
+	scope: 31,
+	signers: P.BAN,
+	fallback: 'none',
+	vouches: 2,
+	grantDays: 14,
+	councilDays: 30,
+	welcome: null
+};
 
 function view(c: Conv, me: string): Community {
 	const mine = basePerms(c, me);
@@ -211,7 +231,13 @@ function view(c: Conv, me: string): Community {
 		blocklists: [...c.blocklists],
 		blockedHashes: 0,
 		proto: c.proto ?? 0,
-		policy: structuredClone(c.policy ?? DEFAULT_POLICY)
+		policy: structuredClone(c.policy ?? DEFAULT_POLICY),
+		security: (c.proto ?? 0) >= 5 ? structuredClone(c.security ?? DEFAULT_SECURITY) : null,
+		council: c.council ? structuredClone(c.council) : null,
+		cosignRequests: [],
+		cosignAsking: [],
+		welcome: (c.proto ?? 0) >= 5 ? (c.security?.welcome ?? c.channels.find((ch) => ch.kind === 'text')?.id ?? null) : null,
+		replacedBy: c.replacedBy ?? null
 	};
 }
 
@@ -771,6 +797,39 @@ export function mockBackend(): Backend {
 				e!.name = act.name;
 				return `Renamed an emoji to :${act.name}:|emoji`;
 			}
+			case 'setSecurity': {
+				check(c, can(P.MANAGE_COMMUNITY));
+				check(c, (c.proto ?? 0) >= 5, 'invalid: upgrade the community first');
+				c.security = structuredClone(act.security);
+				return `${act.security.cosign ? `Changed the security settings (${act.security.cosign} co-signer(s) needed)` : 'Changed the security settings'}|community`;
+			}
+			case 'vouch': {
+				const m = mem(act.member);
+				check(c, !!m.probation, 'invalid: not on probation');
+				m.vouches = [...new Set([...(m.vouches ?? []), me])];
+				if (m.vouches.length >= (c.security?.vouches ?? 2)) m.probation = false;
+				return `Vouched for ${nameOf(act.member)}|probation`;
+			}
+			case 'endProbation': {
+				check(c, can(P.KICK));
+				mem(act.member).probation = false;
+				return `Ended the probation of ${nameOf(act.member)}|probation`;
+			}
+			case 'removeLineage': {
+				check(c, can(P.BAN) && memberBelow(act.root));
+				const gone = new Set([act.root]);
+				for (let grew = true; grew; ) {
+					grew = false;
+					for (const m of c.members)
+						if (!gone.has(m.id) && m.admittedBy && gone.has(m.admittedBy) && m.joined >= act.since) {
+							gone.add(m.id);
+							grew = true;
+						}
+				}
+				gone.delete(act.root);
+				c.members = c.members.filter((m) => !gone.has(m.id) || !memberBelow(m.id));
+				return `Removed everyone ${nameOf(act.root)} let in|kick`;
+			}
 			case 'setStoragePolicy': {
 				check(c, can(P.MANAGE_COMMUNITY));
 				check(c, (c.proto ?? 0) >= 4, 'invalid: upgrade the community first');
@@ -947,7 +1006,9 @@ export function mockBackend(): Backend {
 		create_community: (a) => {
 			const x = mkCommunity(a.name, true);
 			x.msgs.clear();
-			x.proto = 4;
+			x.proto = 5;
+			const everyone = x.roles.find((r) => r.id === EVERYONE);
+			if (everyone && !a.membersCanInvite) everyone.perms = N(BigInt(everyone.perms) & ~BigInt(P.INVITE));
 			convs.set(x.id, x);
 			emit({ type: 'convListChanged' });
 			return x.id;
@@ -1024,8 +1085,30 @@ export function mockBackend(): Backend {
 		upgrade_community: (a) => {
 			const c = get(a.conv);
 			if (c.owner !== me) throw 'not allowed: only the owner can upgrade the community';
-			c.proto = 4;
+			c.proto = 5;
 			c.ops++;
+		},
+		answer_cosign: () => undefined,
+		set_council: (a) => {
+			const c = get(a.conv);
+			if (c.owner !== me) throw 'not allowed: only the owner can do that';
+			if ((c.proto ?? 0) < 5) throw 'invalid: upgrade the community first';
+			c.council = a.members.length ? { members: [...a.members], k: a.k, lastAnchor: 0, ownerSeen: Date.now() } : undefined;
+			c.ops++;
+			emit({ type: 'convUpdated', conv: c.id });
+		},
+		council_transfer: () => {
+			throw 'not allowed: the owner has been seen too recently';
+		},
+		refound_community: (a) => {
+			const old = get(a.conv);
+			const x = mkCommunity(a.name, true);
+			x.msgs.clear();
+			x.proto = 5;
+			convs.set(x.id, x);
+			old.replacedBy = x.id;
+			emit({ type: 'convListChanged' });
+			return x.id;
 		},
 		close_dm: (a) => {
 			const c = get(a.conv);

@@ -8,6 +8,7 @@
 	import MemberModal from './MemberModal.svelte';
 	import ServerSettings from './ServerSettings.svelte';
 	import ChannelSettings from './ChannelSettings.svelte';
+	import Toggle from './Toggle.svelte';
 
 	const close = () => (app.modal = null);
 	const m = $derived(app.modal);
@@ -25,13 +26,15 @@
 
 	// create community
 	let cName = $state('');
+	let cInvite = $state(false);
 
 	async function create() {
 		await run(async () => {
-			const id = await app.try(() => app.call<string>('create_community', { name: cName.trim() }));
+			const id = await app.try(() => app.call<string>('create_community', { name: cName.trim(), membersCanInvite: cInvite }));
 			if (id) {
 				close();
 				cName = '';
+				cInvite = false;
 				await app.refreshList();
 				await app.openConv(id);
 				app.showMain();
@@ -153,6 +156,13 @@
 		<label class="label" for="cn">Name</label>
 		<!-- svelte-ignore a11y_autofocus -->
 		<input id="cn" class="input mb-4" bind:value={cName} maxlength="64" autofocus />
+		<div class="mb-4 flex items-center gap-3 rounded-lg border border-line p-3">
+			<div class="flex-1 text-sm">
+				<div class="font-medium">Members can invite</div>
+				<div class="text-xs text-muted">Off: only you and the roles you choose can invite. People a member lets in start on probation either way.</div>
+			</div>
+			<Toggle checked={cInvite} label="Members can invite" onchange={(v) => (cInvite = v)} />
+		</div>
 		<p class="text-xs text-faint">You can add roles, channels and an icon afterwards. Content rules and relays are set by the community, not by any platform.</p>
 		{#snippet footer()}
 			<button class="btn btn-ghost" onclick={close}>Cancel</button>

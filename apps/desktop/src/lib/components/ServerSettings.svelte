@@ -5,6 +5,7 @@
 	import Icon from './Icon.svelte';
 	import Avatar from './Avatar.svelte';
 	import Toggle from './Toggle.svelte';
+	import SecuritySettings from './SecuritySettings.svelte';
 	import { emojiImage, emojiName, squareWebp, toBase64 } from '#lib/images.ts';
 	import { emojis } from '#lib/cemoji.svelte.ts';
 
@@ -30,11 +31,12 @@
 		bans: ['Bans', 'x', 'Members removed for good', can(P.BAN)],
 		log: ['Audit log', 'history', 'Every change, signed by whoever made it', can(P.VIEW_AUDIT_LOG)],
 		safety: ['Relays & safety', 'globe', 'Where messages travel, and shared blocklists', can(P.MANAGE_COMMUNITY)],
+		security: ['Security', 'lock', 'Co-signing, probation and the recovery council', true],
 		danger: [owner ? 'Ownership' : 'Leave', owner ? 'crown' : 'logout', owner ? 'Hand the community to someone else' : 'Leave this community', true]
 	});
 	const GROUPS: [string, ServerTab[]][] = [
 		['Community', ['overview', 'roles', 'members', 'emoji', 'storage', 'invites']],
-		['Moderation', ['bans', 'log', 'safety']],
+		['Moderation', ['bans', 'log', 'safety', 'security']],
 		['', ['danger']]
 	];
 	// svelte-ignore state_referenced_locally
@@ -250,6 +252,7 @@
 		ban: 'Bans',
 		emoji: 'Emoji',
 		kick: 'Kicks',
+		probation: 'Probation',
 		timeout: 'Timeouts',
 		message: 'Removed messages',
 		pin: 'Pins',
@@ -508,6 +511,7 @@
 											{#if m.nick}<span>{m.displayName} ·</span>{/if}
 											<span class="font-mono">{shortFp(m.fingerprint)}</span>
 											<span>· joined {fmtDay(m.joined)}</span>
+											{#if m.probation}<span class="text-warn">· on probation</span>{/if}
 											{#if m.rejoined}<span class="text-warn" title="Left and joined again right away: usually a new device, possibly someone else holding their recovery phrase.">· rejoined</span>{/if}
 											{#each m.roles as rid (rid)}
 												{@const r = roleById(rid)}
@@ -697,7 +701,7 @@
 							{#each c.invites as i (i.id)}
 								<div class="mb-2 flex items-center gap-3 rounded-lg bg-bg-0 p-3 text-sm">
 									<span class="font-mono text-xs text-muted">{i.id.slice(0, 8)}</span>
-									<span class="flex-1 text-xs text-faint">{i.uses}/{i.maxUses || '∞'} uses · expires {fmtRelative(i.expires, now)}{i.mine ? ' · yours' : ''}</span>
+									<span class="flex-1 text-xs text-faint">{i.uses}/{i.maxUses || '∞'} uses · expires {fmtRelative(i.expires, now)}{i.mine ? ' · yours' : ''}{#if i.waiting}<span class="text-warn"> · waiting for co-signers</span>{/if}</span>
 									{#if i.link}<button class="icon-btn" title="Copy link" onclick={() => copy(i.link ?? '').then(() => app.toast('info', 'Invite copied'))}><Icon name="copy" size={15} /></button>{/if}
 									{#if i.mine || can(P.MANAGE_COMMUNITY)}
 										<button class="btn btn-ghost py-0.5 text-xs" onclick={() => app.try(() => app.call('revoke_invite', { conv: app.activeConv, invite: i.id }), 'Invite revoked').then(() => app.refreshCommunity())}>Revoke</button>
@@ -753,6 +757,8 @@
 							{/if}
 							<textarea id="bl" class="input h-16 resize-y font-mono text-xs" bind:value={blocklists} placeholder="https://…"></textarea>
 							<div class="mt-2 flex justify-end"><button class="btn" onclick={() => app.act({ type: 'setBlocklists', lists: lines(blocklists) }, 'Blocklists updated')}>Save blocklists</button></div>
+						{:else if tab === 'security'}
+							<SecuritySettings />
 						{:else if tab === 'danger'}
 							{#if owner}
 								<div class="rounded-xl border border-warn/40 p-4">

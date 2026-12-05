@@ -27,7 +27,7 @@ const RELOADED_LOCKED = 'umbra-locked';
 
 export type Phase = 'loading' | 'onboarding' | 'locked' | 'ready';
 export type View = 'chat';
-export type ServerTab = 'overview' | 'roles' | 'members' | 'emoji' | 'storage' | 'invites' | 'bans' | 'log' | 'safety' | 'danger';
+export type ServerTab = 'overview' | 'roles' | 'members' | 'emoji' | 'storage' | 'invites' | 'bans' | 'log' | 'safety' | 'security' | 'danger';
 export type ModalKind =
 	| null
 	| 'settings'

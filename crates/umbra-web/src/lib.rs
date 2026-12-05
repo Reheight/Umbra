@@ -534,8 +534,8 @@ async fn dispatch(st: &Rc<State>, cmd: &str, a: JsValue) -> R<JsValue> {
             to_js(&st.core()?.community(&conv).await.map_err(e)?)
         }
         "create_community" => {
-            args!(a; name: String);
-            to_js(&st.core()?.create_community(&name).await.map_err(e)?)
+            args!(a; name: String, members_can_invite: Option<bool>);
+            to_js(&st.core()?.create_community_with(&name, members_can_invite.unwrap_or(false)).await.map_err(e)?)
         }
         "create_invite" => {
             args!(a; conv: String, max_uses: u32, expires_hours: u64);
@@ -545,6 +545,25 @@ async fn dispatch(st: &Rc<State>, cmd: &str, a: JsValue) -> R<JsValue> {
             args!(a; conv: String);
             st.core()?.upgrade_community(&conv).await.map_err(e)?;
             none()
+        }
+        "answer_cosign" => {
+            args!(a; conv: String, req: String, approve: bool);
+            st.core()?.answer_cosign(&conv, &req, approve).await.map_err(e)?;
+            none()
+        }
+        "set_council" => {
+            args!(a; conv: String, members: Vec<String>, k: u8);
+            st.core()?.set_council(&conv, members, k).await.map_err(e)?;
+            none()
+        }
+        "council_transfer" => {
+            args!(a; conv: String, to: String);
+            st.core()?.council_transfer(&conv, &to).await.map_err(e)?;
+            none()
+        }
+        "refound_community" => {
+            args!(a; conv: String, name: String, members: Vec<String>);
+            to_js(&st.core()?.refound_community(&conv, &name, members).await.map_err(e)?)
         }
         "request_history" => {
             args!(a; conv: String, channel: String);

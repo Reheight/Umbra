@@ -199,6 +199,12 @@ export interface Member {
 	/** Joined again right after leaving (ms): often a new device, possibly
 	 * someone else holding this identity. */
 	rejoined: number | null;
+	/** On probation (protocol 5): sees only the welcome channel. */
+	probation: boolean;
+	/** Who vouched for them while on probation. */
+	vouches: string[];
+	/** Who let them in. */
+	admittedBy: string | null;
 }
 
 export interface Role {
@@ -229,6 +235,48 @@ export interface InviteInfo {
 	expires: number;
 	mine: boolean;
 	link: string | null;
+	/** Waiting for co-signatures before it works. */
+	waiting: boolean;
+}
+
+/** A community's security settings (protocol 5). */
+export interface Security {
+	/** Co-signatures needed besides the author's; 0 is off. */
+	cosign: number;
+	/** Bits: see `COSIGN_SCOPE`. */
+	scope: number;
+	/** Permission bits whose holders co-sign. */
+	signers: number;
+	fallback: 'none' | 'too_few' | 'no_answer';
+	vouches: number;
+	grantDays: number;
+	councilDays: number;
+	/** Channel id members on probation see. */
+	welcome: string | null;
+}
+
+export const COSIGN_SCOPE = { INVITES: 1, ROLES: 2, BANS: 4, RELAYS: 8, POLICY: 16 } as const;
+
+/** A co-sign request: one sent to you (`from` set) or one of yours. */
+export interface CosignRequest {
+	req: string;
+	from: string;
+	/** What is asked, in words. */
+	what: string;
+	signed: number;
+	declined: number;
+	asked: number;
+	at: number;
+}
+
+/** The recovery council (protocol 5). */
+export interface Council {
+	members: string[];
+	k: number;
+	/** Time of the council's latest check-in. */
+	lastAnchor: number;
+	/** Time of the owner's latest op. */
+	ownerSeen: number;
 }
 
 export interface Community {
@@ -266,6 +314,17 @@ export interface Community {
 	/** 0 until the owner upgrades the community, then 4 or later. */
 	proto: number;
 	policy: Policy;
+	/** Protocol 5 only. */
+	security: Security | null;
+	council: Council | null;
+	/** Co-sign requests sent to you. */
+	cosignRequests: CosignRequest[];
+	/** Co-sign requests you sent, still waiting. */
+	cosignAsking: CosignRequest[];
+	/** The channel members on probation see. */
+	welcome: string | null;
+	/** This device started a new community to replace this one. */
+	replacedBy: string | null;
 }
 
 /** Where automatic updates stand. */
@@ -574,7 +633,12 @@ export type ActionInput =
 	| { type: 'renameEmoji'; id: string; name: string }
 	| { type: 'deleteEmoji'; id: string }
 	| { type: 'setEmojiSharing'; allow: boolean }
-	| { type: 'setStoragePolicy'; policy: Policy };
+	| { type: 'setStoragePolicy'; policy: Policy }
+	| { type: 'vouch'; member: string }
+	| { type: 'endProbation'; member: string }
+	/** Removes everyone `root` let in since `since` (ms; 0 for all). */
+	| { type: 'removeLineage'; root: string; since: number }
+	| { type: 'setSecurity'; security: Security };
 
 /** Permission bits (umbra-ledger `Perms`). */
 export const P = {
