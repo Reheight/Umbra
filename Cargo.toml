@@ -5,7 +5,7 @@ default-members = ["crates/*", "apps/desktop/src-tauri"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "LicenseRef-Umbra-Terms-1.0"
 
