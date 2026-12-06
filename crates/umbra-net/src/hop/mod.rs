@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use umbra_crypto::kem::XWingPublicKey;
 
 pub use circuit::Circuit;
-pub use link::{BoxIo, Dialer, TcpDialer};
+pub use link::{BoxIo, Dialer, SocksDialer, TcpDialer};
 pub use net::{HopConfig, HopNet, HopStatus, test_on_loopback};
 pub use node::{ExitPolicy, Node, NodeConfig};
 pub use path::select_path;

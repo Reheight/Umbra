@@ -380,7 +380,7 @@ impl WebEngine {
             if socks5.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                 return Err(unsupported("a SOCKS5 proxy"));
             }
-            let c = Core::link(&st.data_dir, &passphrase, &code, &name, None, prefs.unwrap_or_default(), PARAMS, move |d| {
+            let c = Core::link(&st.data_dir, &passphrase, &code, &name, None, umbra_core::NetRoute::Hops, prefs.unwrap_or_default(), PARAMS, move |d| {
                 let _ = on_digits.call1(&JsValue::NULL, &JsValue::from_str(&d));
             })
             .await
@@ -740,6 +740,7 @@ async fn dispatch(st: &Rc<State>, cmd: &str, a: JsValue) -> R<JsValue> {
 
         // ------------------------------------------------------------ desktop only
         c if c.starts_with("relay_") => Err(unsupported("hosting a relay")),
+        c if c.starts_with("tor_") => Err(unsupported("Tor")),
         c if c.starts_with("update_") => Err(unsupported("the built-in updater (the web edition updates itself on reload)")),
         other => Err(format!("unknown command: {other}")),
     }

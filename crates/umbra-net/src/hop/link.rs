@@ -44,6 +44,45 @@ impl Dialer for TcpDialer {
     }
 }
 
+/// Links through a SOCKS5 proxy (Tor): the node at the other end sees the
+/// proxy's exit, not this device. Used when hop circuits themselves ride
+/// on Tor, so not even the first hop learns where the client is.
+#[derive(Clone)]
+pub struct SocksDialer {
+    proxy: url::Url,
+}
+
+impl SocksDialer {
+    pub fn new(proxy: &str) -> Result<Self, crate::relay::RelayError> {
+        Ok(Self { proxy: crate::relay::normalize_proxy(proxy)? })
+    }
+}
+
+/// Tor can take a while to open a stream, more so while it bootstraps.
+const SOCKS_DIAL_TIMEOUT: Duration = Duration::from_secs(90);
+
+impl Dialer for SocksDialer {
+    fn dial(&self, addr: &str) -> BoxFuture<io::Result<BoxIo>> {
+        let target = addr.strip_prefix("tcp://").map(str::to_owned);
+        let p = self.proxy.clone();
+        Box::pin(async move {
+            let target = target.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a tcp:// address"))?;
+            let paddr = format!("{}:{}", p.host_str().unwrap_or_default(), p.port().unwrap_or_default());
+            let open = async {
+                match p.password() {
+                    Some(pw) => tokio_socks::tcp::Socks5Stream::connect_with_password(paddr.as_str(), target.as_str(), p.username(), pw).await,
+                    None => tokio_socks::tcp::Socks5Stream::connect(paddr.as_str(), target.as_str()).await,
+                }
+            };
+            let s = tokio::time::timeout(SOCKS_DIAL_TIMEOUT, open)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect through Tor timed out"))?
+                .map_err(|e| io::Error::other(format!("through Tor: {e}")))?;
+            Ok(Box::new(s.into_inner()) as BoxIo)
+        })
+    }
+}
+
 pub async fn write_cell<W: AsyncWrite + Unpin>(w: &mut W, cell: &Cell) -> Result<(), HopError> {
     w.write_all(&cell.encode()?).await?;
     w.flush().await?;

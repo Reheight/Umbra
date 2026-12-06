@@ -957,6 +957,7 @@ impl Core {
         code: &str,
         name: &str,
         socks5: Option<&str>,
+        route: NetRoute,
         prefs: Prefs,
         params: PassphraseParams,
         on_digits: impl FnOnce(String),
@@ -967,13 +968,33 @@ impl Core {
         let code = LinkCode::decode(code)?;
         let prefs = super::clean_prefs(prefs);
         let socks5 = socks5.map(str::trim).filter(|s| !s.is_empty());
+        // A proxy set before routes existed meant "everything through it".
+        let route = if socks5.is_some() && route == NetRoute::Hops { NetRoute::Tor } else { route };
         // Linking talks to the relays before there is a profile. It takes the
-        // same path the profile will: the proxy, or hops, or (only if asked
+        // same path the profile will: Tor, hops, both, or (only if asked
         // for) a direct connection.
-        let hop = match socks5 {
-            None if prefs.hops > 0 => {
-                let h = HopNet::start(HopConfig { hops: prefs.hops as usize, relay_for_others: false, ..Default::default() })
-                    .map_err(|e| CoreError::Net(e.to_string()))?;
+        let tor = match (socks5, route.uses_tor() || code.relays.iter().any(|r| umbra_net::is_onion_url(r))) {
+            (Some(p), _) => Some(p.to_owned()),
+            (None, true) => match super::tor::builtin_at(data_dir) {
+                Ok(t) => {
+                    super::tor::warm_up(&t);
+                    Some(super::tor::proxy_url(&t))
+                }
+                Err(e) if route.uses_tor() => return Err(CoreError::Net(format!("Tor could not start ({e})"))),
+                Err(_) => None,
+            },
+            (None, false) => None,
+        };
+        let hop = match route {
+            NetRoute::Hops | NetRoute::Both if prefs.hops > 0 => {
+                let h = HopNet::start(HopConfig {
+                    hops: prefs.hops as usize,
+                    relay_for_others: false,
+                    tor: tor.clone(),
+                    over_tor: route == NetRoute::Both,
+                    ..Default::default()
+                })
+                .map_err(|e| CoreError::Net(e.to_string()))?;
                 h.set_relays(&code.relays);
                 let enough = |h: &HopNet| h.status().nodes >= prefs.hops as usize;
                 for _ in 0..100 {
@@ -1004,10 +1025,23 @@ impl Core {
         }
         let hop = StopOnDrop(hop);
         let hop_proxy = hop.0.as_ref().map(HopNet::proxy_url);
-        let via = hop_proxy.as_deref().or(socks5);
+        let via = match route {
+            NetRoute::Hops => hop_proxy.as_deref(),
+            NetRoute::Tor => tor.as_deref(),
+            NetRoute::Both => hop_proxy.as_deref().or(tor.as_deref()),
+        };
         let http = http_client(via).map_err(|e| CoreError::Net(e.to_string()))?;
-        let clients: Vec<RelayClient> =
-            code.relays.iter().map(|r| RelayClient::new(r, http.clone(), via.map(str::to_owned))).collect();
+        let onion_http = tor.as_deref().map(|t| http_client(Some(t))).transpose().map_err(|e| CoreError::Net(e.to_string()))?;
+        let clients: Vec<RelayClient> = code
+            .relays
+            .iter()
+            // Onion relays only through Tor; without it, not at all.
+            .filter_map(|r| match (umbra_net::is_onion_url(r), &onion_http) {
+                (true, Some(h)) => Some(RelayClient::new(r, h.clone(), tor.clone())),
+                (true, None) => None,
+                (false, _) => Some(RelayClient::new(r, http.clone(), via.map(str::to_owned))),
+            })
+            .collect();
 
         let kem = XWingKeypair::generate();
         let device: DeviceId = umbra_crypto::random_bytes();
@@ -1069,9 +1103,9 @@ impl Core {
             let store = Store::open(&path, passphrase, params)?;
             store.put_raw("root", &bundle.root)?;
             let mut settings = bundle.settings.clone();
-            if let Some(p) = socks5 {
-                settings.socks5 = Some(p.to_owned());
-            }
+            // How this device connects is its own choice, not the other's.
+            settings.socks5 = socks5.map(str::to_owned);
+            settings.route = Some(route);
             store.put("profile", &Profile { display_name: clean_name(&bundle.display_name), settings })?;
             store.put_raw("prefs", &serde_json::to_vec(&prefs).expect("serializable"))?;
             let now = now_ms();

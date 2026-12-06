@@ -33,6 +33,8 @@ pub struct HopConfig {
     pub max_circuits: usize,
     pub allow_internal: bool,
     pub upnp: bool,
+    pub tor: Option<String>,
+    pub over_tor: bool,
 }
 
 impl Default for HopConfig {
@@ -46,6 +48,8 @@ impl Default for HopConfig {
             max_circuits: 0,
             allow_internal: false,
             upnp: false,
+            tor: None,
+            over_tor: false,
         }
     }
 }

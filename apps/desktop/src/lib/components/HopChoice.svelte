@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { hopHint, RELAY_OFF_WARNING, ZERO_HOPS_WARNING } from '#lib/hops.ts';
 
-	let { hops = $bindable(), relayForOthers = $bindable() }: { hops: number; relayForOthers: boolean } = $props();
+	// `overTor`: the hops ride on Tor (the Tor + hops route), so no node runs
+	// here and 0 hops still leaves Tor in between.
+	let { hops = $bindable(), relayForOthers = $bindable(), overTor = false }: { hops: number; relayForOthers: boolean; overTor?: boolean } = $props();
 </script>
 
 <fieldset data-testid="hop-choice">
@@ -10,10 +12,11 @@
 		<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={hops} aria-label="Hops" />
 		<span class="w-14 text-right font-mono text-sm">{hops === 0 ? 'Off' : hops}</span>
 	</div>
-	<p class="mt-1 text-xs {hops === 0 ? 'text-danger' : 'text-faint'}">{hops === 0 ? ZERO_HOPS_WARNING : hopHint(hops)}</p>
+	<p class="mt-1 text-xs {hops === 0 && !overTor ? 'text-danger' : 'text-faint'}">{hops === 0 ? (overTor ? 'Off. Tor alone carries your connections.' : ZERO_HOPS_WARNING) : hopHint(hops)}</p>
 	{#if hops > 0}
 		<p class="mt-1 text-xs text-faint">Umbra stays offline until at least {hops} other member{hops === 1 ? ' is' : 's are'} relaying. You can change this later in Settings.</p>
 	{/if}
+	{#if !overTor}
 	<label class="mt-3 flex cursor-pointer items-start gap-2 text-sm">
 		<input type="checkbox" class="mt-0.5 size-4 accent-accent" bind:checked={relayForOthers} />
 		<span>
@@ -23,4 +26,5 @@
 			</span>
 		</span>
 	</label>
+	{/if}
 </fieldset>

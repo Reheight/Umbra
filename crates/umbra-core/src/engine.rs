@@ -51,6 +51,7 @@ pub use debug::DebugGroup;
 mod footprint;
 mod hosting;
 mod rejoin;
+mod tor;
 mod v4;
 mod v5;
 use devices::{DeviceEntry, Pairing, PendingDevice};
@@ -351,6 +352,8 @@ struct Inner {
     /// A relay this computer hosts, as `(address here, address others use)`:
     /// what goes to other people names the second.
     public_relay: PMutex<Option<(String, String)>>,
+    /// The Tor in use, if any (see [`tor`]).
+    tor: PMutex<Option<tor::TorUse>>,
     /// When each member was last heard from in each community, as
     /// (latest, latest written to disk). See [`rejoin`].
     active: PMutex<HashMap<(ConvId, MemberId), (u64, u64)>>,
@@ -616,6 +619,7 @@ impl Core {
                 pairing: PMutex::new(None),
                 last_announce: PMutex::new(0),
                 public_relay: PMutex::new(None),
+                tor: PMutex::new(None),
                 events,
                 data_dir: data_dir.to_owned(),
                 tasks: PMutex::new(Vec::new()),
@@ -661,20 +665,63 @@ impl Core {
     }
 
     /// (Re)create the network hub from current settings.
+    ///
+    /// Where relay traffic goes, by [`NetRoute`]:
+    ///
+    /// | route | relay traffic           | call media              | onion relays |
+    /// |-------|-------------------------|-------------------------|--------------|
+    /// | hops  | hops (direct with 0)    | call hops, or direct    | Tor          |
+    /// | tor   | Tor                     | call hops over Tor      | Tor          |
+    /// | both  | Tor, then hops          | call hops over Tor      | Tor          |
+    ///
+    /// "Tor" is the user's own proxy when one is set, else the built-in one.
+    /// Whatever a route needs and cannot get, nothing connects: no route
+    /// falls back to a more exposed one.
     async fn restart_net(&self) -> Result<()> {
         let settings = self.inner.st.lock().await.profile.settings.clone();
         if let Some(old) = self.inner.net.lock().take() {
             old.shutdown();
         }
-        let mut socks5 = settings.socks5.clone().filter(|s| !s.trim().is_empty());
+        let route = settings.route();
+        let custom = settings.custom_proxy().map(str::to_owned);
         let mut blocked = net_blocked(&settings);
-        // The hop network. A proxy the user set takes its place: traffic
-        // goes through one or the other. With a proxy (or High anonymity)
-        // this device runs no node either, since listing a node tells the
-        // relays where it is.
+        // Tor: the user's own, or the built-in one. Started (without any
+        // network traffic) whenever the profile might need it: to route
+        // through, or for an onion relay.
+        let builtin = match (&blocked, &custom) {
+            (None, None) => match self.builtin_tor() {
+                Ok(t) => Some(t),
+                Err(e) if route.uses_tor() => {
+                    blocked = Some(format!("Tor could not start ({e})"));
+                    None
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "no Tor: onion relays are unreachable");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let tor_url = custom.clone().or_else(|| builtin.as_ref().map(tor::proxy_url));
+        if route.uses_tor()
+            && let Some(t) = &builtin
+        {
+            // It will be needed at once: connect now.
+            tor::warm_up(t);
+        }
+        *self.inner.tor.lock() = (tor_url.is_some()).then(|| tor::TorUse { builtin: builtin.clone(), custom: custom.is_some() });
+
+        // The hop network. With Tor in the route, hops ride on Tor and this
+        // device runs no node (listing one would name its address).
         let prefs = self.prefs();
-        let want = (blocked.is_none() && socks5.is_none() && settings.anonymity != Anonymity::High && (prefs.hops > 0 || prefs.call_hops > 0 || prefs.relay_for_others))
-            .then_some(HopKey { hops: prefs.hops, call_hops: prefs.call_hops, relay_for_others: prefs.relay_for_others, port: prefs.node_port });
+        let over_tor = route.uses_tor();
+        let (hops, call_hops, relay_for_others) = match route {
+            NetRoute::Hops => (prefs.hops, prefs.call_hops, prefs.relay_for_others),
+            NetRoute::Tor => (0, prefs.call_hops, false),
+            NetRoute::Both => (prefs.hops, prefs.call_hops, false),
+        };
+        let want = (blocked.is_none() && (route.uses_tor() || settings.anonymity != Anonymity::High) && (hops > 0 || call_hops > 0 || relay_for_others))
+            .then(|| HopKey { hops, call_hops, relay_for_others, port: prefs.node_port, tor: tor_url.clone(), over_tor });
         let stale = self.inner.hop.lock().take_if(|(key, _)| Some(&*key) != want.as_ref());
         if let Some((key, old)) = stale {
             old.shutdown();
@@ -683,6 +730,7 @@ impl Core {
                 umbra_net::rt::sleep(Duration::from_millis(200)).await;
             }
         }
+        let mut hop_proxy = None;
         if let Some(key) = want {
             let running = self.inner.hop.lock().as_ref().map(|(_, h)| h.clone());
             let started = match running {
@@ -692,6 +740,8 @@ impl Core {
                     call_hops: key.call_hops as usize,
                     relay_for_others: key.relay_for_others,
                     listen: std::net::SocketAddr::from(([0, 0, 0, 0], key.port)),
+                    tor: key.tor.clone(),
+                    over_tor: key.over_tor,
                     ..Default::default()
                 })
                 .inspect(|h| {
@@ -700,18 +750,29 @@ impl Core {
                 }),
             };
             match started {
-                Ok(h) if key.hops > 0 => socks5 = Some(h.proxy_url()),
+                Ok(h) if key.hops > 0 => hop_proxy = Some(h.proxy_url()),
                 Ok(_) => {}
                 Err(e) if key.hops > 0 => blocked = Some(format!("the hop network could not start ({e})")),
-                Err(e) => tracing::warn!(error = %e, "not relaying for others"),
+                Err(e) => tracing::warn!(error = %e, "hop network not started"),
             }
+        }
+        // Relay traffic: hops when there are any, else Tor in a Tor route,
+        // else (hops route, 0 hops) directly.
+        let socks5 = match route {
+            _ if blocked.is_some() => None,
+            NetRoute::Hops => hop_proxy,
+            NetRoute::Tor => tor_url.clone(),
+            NetRoute::Both => hop_proxy.or_else(|| tor_url.clone()),
+        };
+        if route.uses_tor() && socks5.is_none() && blocked.is_none() {
+            blocked = Some("Tor is not available".into());
         }
         if let Some(why) = &blocked {
             self.emit(CoreEvent::Notice { level: "error", text: format!("Umbra is offline: {why}") });
         }
         // Direct peer-to-peer (gossip, LAN discovery) shows this device's
         // address to other members, so it never starts on its own.
-        let cfg = NetConfig { socks5, p2p: false, p2p_bootstrap: vec![], blocked };
+        let cfg = NetConfig { socks5, onion_proxy: tor_url, p2p: false, p2p_bootstrap: vec![], blocked };
         let weak = Arc::downgrade(&self.inner);
         let cursors: CursorFn = Arc::new(move |relay: &str, mb: &MailboxId| {
             weak.upgrade().and_then(|i| i.store.cursor(relay, mb).ok()).unwrap_or(0)
@@ -2526,7 +2587,7 @@ impl Core {
             home_id: hx(&self.inner.home.id()),
             fingerprint: self.inner.home.sig.verifying_key().fingerprint(),
             card: card.encode(),
-            settings: st.profile.settings.clone(),
+            settings: st.profile.settings.clone().settled(),
             prefs: self.prefs(),
         }
     }
@@ -2661,9 +2722,10 @@ impl Core {
     }
 
     pub async fn update_settings(&self, s: Settings) -> Result<()> {
-        if let Some(p) = s.socks5.as_deref().filter(|p| !p.trim().is_empty()) {
+        if let Some(p) = s.custom_proxy() {
             umbra_net::relay::normalize_proxy(p).map_err(|e| CoreError::BadInput(e.to_string()))?;
         }
+        let s = s.settled();
         {
             let mut st = self.inner.st.lock().await;
             st.profile.settings = s;
@@ -2731,14 +2793,20 @@ impl Core {
             }
             None => (vec![], 0),
         };
+        let route = self.inner.st.lock().await.profile.settings.route();
         let hop = self.inner.hop.lock().as_ref().map(|(_, h)| h.status());
         let net = self.net();
+        let custom = self.inner.tor.lock().as_ref().is_some_and(|t| t.custom);
+        let with_hops = hop.as_ref().is_some_and(|h| h.hops > 0);
         let path = match &net {
             Some(n) if n.blocked().is_some() => "blocked",
-            _ if hop.as_ref().is_some_and(|h| h.hops > 0) => "hops",
-            Some(n) if n.config().socks5.is_some() => "proxy",
+            _ if with_hops && route == NetRoute::Both => "torHops",
+            _ if with_hops => "hops",
+            Some(n) if n.config().socks5.is_some() && custom => "proxy",
+            Some(n) if n.config().socks5.is_some() => "tor",
             _ => "direct",
         };
+        let tor = self.tor_status();
         let hops = hop.map(|h| HopStatusDto {
             hops: h.hops,
             nodes: h.nodes,
@@ -2750,7 +2818,7 @@ impl Core {
             carried: h.carried.circuits,
             problem: h.problem,
         });
-        StatusDto { relays, peers, anonymity, path, hops }
+        StatusDto { relays, peers, anonymity, path, route, hops, tor }
     }
 
     pub async fn conversations(&self) -> (Vec<ConvSummary>, Vec<PendingJoinDto>, Vec<DmRequestDto>) {
@@ -3888,6 +3956,10 @@ struct HopKey {
     call_hops: u8,
     relay_for_others: bool,
     port: u16,
+    /// Tor's proxy, for onion relays' directories and (with `over_tor`)
+    /// for every link.
+    tor: Option<String>,
+    over_tor: bool,
 }
 
 fn clean_prefs(mut p: Prefs) -> Prefs {
@@ -3912,13 +3984,19 @@ fn clean_prefs(mut p: Prefs) -> Prefs {
 /// that is required but missing, or one whose address cannot be used. Going
 /// ahead without it would show relays the address it is there to hide.
 fn net_blocked(s: &Settings) -> Option<String> {
-    match s.socks5.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => umbra_net::relay::normalize_proxy(p).err().map(|e| format!("the proxy setting cannot be used ({e}). Fix it in Settings.")),
-        None if s.anonymity == Anonymity::High => {
-            Some("High anonymity needs a SOCKS5 proxy (Tor) and none is set. Set one in Settings.".into())
-        }
-        None => None,
+    if let Some(p) = s.custom_proxy()
+        && let Err(e) = umbra_net::relay::normalize_proxy(p)
+    {
+        return Some(format!("the proxy setting cannot be used ({e}). Fix it in Settings."));
     }
+    if s.anonymity == Anonymity::High && !s.route().uses_tor() {
+        return Some("High anonymity needs Tor. Choose \"Tor\" or \"Tor + hops\" in Settings.".into());
+    }
+    #[cfg(target_arch = "wasm32")]
+    if s.route().uses_tor() {
+        return Some("a browser cannot use Tor. Choose another route in Settings, or use the desktop app.".into());
+    }
+    None
 }
 
 /// Shared blocklists are fetched by every member, so the address must not be

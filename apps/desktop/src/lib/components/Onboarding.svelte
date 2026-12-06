@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { errText, isWeb } from '#lib/backend.ts';
-	import type { Anonymity, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
+	import type { NetRoute, Settings, SlotKind, UnlockInfo } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import Logo from './Logo.svelte';
 	import HopChoice from './HopChoice.svelte';
+	import RouteChoice from './RouteChoice.svelte';
 
 	type Step = 'welcome' | 'create' | 'restore' | 'backup' | 'link' | 'mnemonic' | 'unlock';
 	let step = $state<Step>(app.phase === 'locked' ? 'unlock' : 'welcome');
@@ -12,8 +13,9 @@
 	let pass = $state('');
 	let pass2 = $state('');
 	let phrase = $state('');
-	let anonymity = $state<Anonymity>('standard');
-	let socks = $state('socks5h://127.0.0.1:9050');
+	let route = $state<NetRoute>('hops');
+	let socks = $state('');
+	let high = $state(false);
 	// The web edition is served by its relay, so that is the default there.
 	let relays = $state(isWeb ? location.origin : 'http://127.0.0.1:7700');
 	let hops = $state(3);
@@ -42,8 +44,9 @@
 				.split(/[\s,]+/)
 				.map((r) => r.trim())
 				.filter(Boolean),
-			anonymity,
-			socks5: anonymity === 'high' ? socks.trim() || null : null,
+			anonymity: high && route !== 'hops' ? 'high' : 'standard',
+			socks5: route !== 'hops' ? socks.trim() || null : null,
+			route,
 			p2pBootstrap: [],
 			linkedPersonas: false,
 			iceServers: []
@@ -93,7 +96,7 @@
 		linkDigits = '';
 		run(async () => {
 			try {
-				await app.linkDevice({ passphrase: pass, code: linkCode.trim(), name: deviceName.trim(), socks5: linkProxy.trim() || null, prefs: hopPrefs() }, (d) => (linkDigits = d));
+				await app.linkDevice({ passphrase: pass, code: linkCode.trim(), name: deviceName.trim(), socks5: route !== 'hops' ? linkProxy.trim() || null : null, route: app.caps.socks5 ? route : 'hops', prefs: hopPrefs() }, (d) => (linkDigits = d));
 				linkCode = pass = pass2 = '';
 			} finally {
 				linkDigits = '';
@@ -241,25 +244,18 @@
 					In the browser, Umbra connects straight to your relay: the relay sees your IP address, other members don't. The desktop app can hide it with hops or Tor.
 				</p>
 				{:else}
-				<fieldset>
-					<legend class="label">Network anonymity</legend>
-					<div class="grid grid-cols-2 gap-2">
-						{#each [['standard', 'Standard', 'Through relays, by way of other members. Nobody sees both you and your relay.'], ['high', 'High', 'Through Tor instead. Offline unless the proxy works.']] as [v, t, d] (v)}
-							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
-								<input type="radio" class="sr-only" bind:group={anonymity} value={v} />
-								<div class="font-semibold">{t}</div>
-								<div class="mt-0.5 text-xs text-muted">{d}</div>
-							</label>
-						{/each}
-					</div>
-				</fieldset>
-				{#if anonymity === 'high'}
-					<div>
-						<label class="label" for="socks">Tor SOCKS5 proxy</label>
-						<input id="socks" class="input font-mono text-sm" bind:value={socks} />
-					</div>
-				{:else}
-					<HopChoice bind:hops bind:relayForOthers />
+				<RouteChoice bind:route bind:proxy={socks} />
+				{#if route !== 'tor'}
+					<HopChoice bind:hops bind:relayForOthers overTor={route === 'both'} />
+				{/if}
+				{#if route !== 'hops'}
+					<label class="flex cursor-pointer items-start gap-2 text-sm">
+						<input type="checkbox" class="mt-0.5 size-4 accent-accent" bind:checked={high} />
+						<span>
+							High anonymity
+							<span class="block text-xs text-faint">Never connect without Tor, even if you change the route later.</span>
+						</span>
+					</label>
 				{/if}
 				{/if}
 				<details class="text-sm">
@@ -309,14 +305,10 @@
 						{#if pass2 && pass !== pass2}<p class="mt-1 text-xs text-danger">Passphrases do not match</p>{/if}
 					</div>
 					{#if app.caps.socks5}
-					<div>
-						<label class="label" for="lproxy">SOCKS5 proxy (optional)</label>
-						<input id="lproxy" class="input font-mono text-sm" bind:value={linkProxy} placeholder="127.0.0.1:9050" />
-						<p class="mt-1 text-xs text-faint">Set this to link through Tor instead of hops.</p>
-					</div>
+						<RouteChoice bind:route bind:proxy={linkProxy} />
 					{/if}
-					{#if app.caps.hops && !linkProxy.trim()}
-						<HopChoice bind:hops bind:relayForOthers />
+					{#if app.caps.hops && route !== 'tor'}
+						<HopChoice bind:hops bind:relayForOthers overTor={route === 'both'} />
 					{/if}
 					{#if error}<p class="rounded-lg bg-danger/10 p-2.5 text-sm text-danger">{error}</p>{/if}
 					<div class="flex gap-2">

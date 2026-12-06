@@ -209,9 +209,12 @@ pub fn normalize_proxy(proxy: &str) -> Result<url::Url, RelayError> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> {
     crate::init_tls();
+    // Through a proxy, connecting can mean building a circuit first (or Tor
+    // bootstrapping, or an onion service being looked up): allow longer.
+    let (total, connect) = if socks5.is_some() { (120, 90) } else { (60, 30) };
     let mut b = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(total))
+        .connect_timeout(Duration::from_secs(connect))
         .user_agent("umbra")
         .pool_max_idle_per_host(4);
     if let Some(p) = socks5 {

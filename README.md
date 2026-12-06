@@ -2,7 +2,7 @@
 
 Umbra is a community chat app with servers, channels, roles, DMs, friends, voice, video and screen share. It is built around three goals:
 
-- **Anonymity.** You sign up with no phone number, email or account server. Each community you join sees its own persona, and nobody can link it to your others. Relays see only rotating mailbox IDs and padded ciphertext. By default, every connection to a relay goes through a circuit of other members' devices, much as Tor does it, so the relay never sees your IP address. Tor and other SOCKS5 proxies are also supported.
+- **Anonymity.** You sign up with no phone number, email or account server. Each community you join sees its own persona, and nobody can link it to your others. Relays see only rotating mailbox IDs and padded ciphertext. By default, every connection to a relay goes through a circuit of other members' devices, much as Tor does it, so the relay never sees your IP address. Tor is built in too: each device chooses **Umbra hops**, **Tor**, or **Tor + hops**, and a relay can be hosted as a Tor onion service.
 - **Post-quantum encryption.** Messages use MLS (RFC 9420) with the X-Wing hybrid KEM (ML-KEM-768 + X25519). Identities sign with hybrid Ed25519 + ML-DSA-65, and both signatures must verify. Call media is encrypted frame by frame with keys exported from MLS.
 - **Works like Discord.** Each community has one owner and Discord-style roles: a role hierarchy, channel and category permission overwrites, private channels, nicknames, pins, slowmode, timeouts, kicks, bans and custom emoji. Every change is a signed op in a hash-linked ledger, and every client checks the whole ledger itself. Nobody can fake a moderator action or exceed their permissions. There are no tokens and no blockchain to pay for.
 
@@ -56,7 +56,8 @@ No company server is involved. Anyone can run a relay, including from inside the
 
 ### Privacy and the network
 - **Hop network.** Relay traffic leaves through a circuit of 0–10 members' devices (default 3), and calls use a separate circuit (default 2). With too few relaying members, Umbra stays offline instead of falling back to a direct connection.
-- SOCKS5 or Tor (`socks5h://`), plus a "High anonymity" mode. Proxy settings fail closed: if the proxy is missing, nothing connects.
+- **Three routes to relays**, chosen per device: Umbra hops; Tor; or Tor, then hops (the links to member nodes ride on Tor, so not even the first hop sees your address). Tor is built in ([Arti](https://gitlab.torproject.org/tpo/core/arti)), with circuits isolated per relay, or uses your own tor daemon or Tor Browser. "High anonymity" allows only the Tor routes. Every route fails closed: if it can't be used, nothing connects.
+- Relays at `.onion` addresses work in every route, always through Tor and never any other way. Calls, which Tor cannot carry, go through member hops over Tor in the Tor routes, or are refused.
 - Padding to size buckets, mailbox IDs that rotate daily, and proof of work on every relay write.
 
 ### Accounts and devices
@@ -69,7 +70,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 - Protected clipboard for the recovery phrase: kept out of Windows clipboard history and cloud sync, and cleared after a minute.
 
 ### Running the network yourself
-- A relay is bundled in the app, with LAN or internet exposure, UPnP port mapping, a reachability check, a public-address hint, optional TURN and media forwarder, and a tray mode.
+- A relay is bundled in the app, with LAN, internet or **Tor onion service** exposure, UPnP port mapping, a reachability check, a public-address hint, optional TURN and media forwarder, and a tray mode.
 - A standalone `umbra-relay` binary with TTL expiry, a storage cap, a takedown endpoint and Prometheus metrics.
 - Automatic, signed updates that follow your privacy settings.
 
@@ -114,6 +115,7 @@ Messages never travel member to member. Every client posts sealed envelopes to a
 | `crates/umbra-ledger` | The signed op DAG and its deterministic state machine: owner, roles, the permission and overwrite algorithm, channels and categories, emoji, storage policy, and the v4 checkpoint spine |
 | `crates/umbra-proto` | Wire types: envelopes, routing secrets, invites, app messages, padding, proof of work, the relay API |
 | `crates/umbra-store` | Encrypted local SQLite: values sealed one by one with XChaCha20-Poly1305 under a data key wrapped by one or more unlock slots, schema migrations, tamper summaries, usage reports |
+| `crates/umbra-tor` | The built-in Tor (Arti): a password-protected SOCKS5 proxy on loopback with per-relay circuit isolation, and onion services for hosted relays |
 | `crates/umbra-net` | Relay client (HTTP + WebSocket, optionally over SOCKS5/Tor), `NetHub` fan-out, and the hop network (cells, nodes, telescoping circuits, path selection, a loopback SOCKS5 proxy and a UDP tunnel for calls). libp2p code is present but never started |
 | `crates/umbra-relay` | Store-and-forward relay (HTTP + WebSocket), PoW anti-spam, TTL expiry, storage cap, takedown endpoint, metrics, hop node directory, TURN and media forwarder. A library the app embeds, plus a standalone binary |
 | `crates/umbra-core` | The app engine: one `Core` per unlocked profile, with an async API and an event stream for the UI. `examples/demo.rs` seeds a local relay and two profiles |
@@ -207,7 +209,9 @@ docker compose up -d --build
 
 ### From the app
 
-Settings → Relay runs the same relay inside Umbra. Choose who can connect: this computer, your local network, or the internet.
+Settings → Relay runs the same relay inside Umbra. Choose who can connect: this computer, your local network, the internet, or anyone through Tor.
+
+- **Tor onion service** needs no port forwarding and shows nobody your IP address. The relay listens on this computer only and is published at a `.onion` address, which stays the same between runs (its key is in the `tor` folder next to your profile). Members' desktop apps reach it through Tor by themselves, whatever route they use. It runs without TURN, the media forwarder and the hop-node directory, which would reveal where it is; a community can list a second relay for calls.
 
 - For the internet, you need your public address and TCP port 7700 forwarded to you. The app can ask one of your relays or your router for the address. It can also ask the router to forward the port with UPnP, and it removes that mapping when the relay stops. If you would otherwise be listed by IP, it suggests a dynamic DNS name.
 - While the relay is open beyond this computer, everything you hand out names its public address: invites, new communities, contact cards and link codes. Communities you can manage move to that address, and if your IP changes, the host moves them off the old one.
@@ -238,6 +242,8 @@ cargo run --release -p umbra-relay -- --listen 0.0.0.0:7700 --db relay.db --ttl-
 | `--turn-listen` | — | Run TURN/STUN, for example `0.0.0.0:3478` (UDP) |
 | `--turn-min-port` / `--turn-max-port` | `49152` / `49999` | TURN relay port range |
 | `--sfu-listen` | — | Run the media forwarder, for example `0.0.0.0:7701` (UDP) |
+| `--onion` | off | Also publish the relay as a Tor onion service (port 80 of a `.onion` address, printed at start). With `--listen 127.0.0.1:7700` it is reachable only that way. Turns off the node directory; refuses TURN and the forwarder when listening on loopback only |
+| `--tor-dir` | `tor` | Tor's state, including the onion service's key: keep it (and back it up) to keep the address |
 | `--trusted-proxies` | — | Comma-separated addresses or ranges of reverse proxies whose `X-Forwarded-For` is believed. Without it the header is ignored |
 
 Notes:
@@ -287,11 +293,13 @@ Notes:
 
 9. **History and storage.** Retention is enforced on every device. Messages past their retention are deleted along with their cached files, and the store shrinks after deletes. Missed history (backfill) comes from one other member, is sealed to the asker, is limited to what the asker may read, and is checked against the authors' signatures. Community settings show the community's **footprint**: what it costs on every member's device, how fast it grows, and warnings when its relays cannot carry what it uses.
 
-10. **Hops.** Each device can run a hop node and list it on its relays. A client builds a telescoping circuit through N nodes. Each node holds one layer key and passes only fixed-size cells. The circuit is offered to the rest of the app as a password-protected SOCKS5 proxy on loopback. Nodes from the same /24 (or /48) are never used twice in one path, and the exit node connects only to relays it uses itself.
+10. **Routes and Tor.** Relay traffic leaves a device by its route: hops (below), Tor, or Tor then hops. The built-in Tor is offered to the rest of the app as a SOCKS5 proxy on loopback, the same shape as the hop network's, so the relay client needs nothing new. It starts without contacting the network and bootstraps on first use. In Tor + hops the hop network dials member nodes and fetches its directory through Tor. Onion relays are dialled only through Tor, in every route.
 
-11. **Calls.** Full mesh up to 6 people, then a media forwarder on one of the community's relays, which passes on frames it cannot decrypt. Clients follow a move only to a relay already in the community's list. With hops on, the app gets a UDP tunnel on loopback in place of the TURN or forwarder address, and datagrams leave from the last hop. Only relayed ICE candidates ever leave a device: the core drops anything else.
+11. **Hops.** Each device can run a hop node and list it on its relays. A client builds a telescoping circuit through N nodes. Each node holds one layer key and passes only fixed-size cells. The circuit is offered to the rest of the app as a password-protected SOCKS5 proxy on loopback. Nodes from the same /24 (or /48) are never used twice in one path, and the exit node connects only to relays it uses itself.
 
-12. **Devices and backups.** A linked device gets its own MLS leaf, bound to the persona by a signature. Unlinking removes its leaves and rotates routing in every group. A backup is an Argon2id + XChaCha20-Poly1305 file holding one device's full state.
+12. **Calls.** Full mesh up to 6 people, then a media forwarder on one of the community's relays, which passes on frames it cannot decrypt. Clients follow a move only to a relay already in the community's list. With hops on, the app gets a UDP tunnel on loopback in place of the TURN or forwarder address, and datagrams leave from the last hop. Only relayed ICE candidates ever leave a device: the core drops anything else.
+
+13. **Devices and backups.** A linked device gets its own MLS leaf, bound to the persona by a signature. Unlinking removes its leaves and rotates routing in every group. A backup is an Argon2id + XChaCha20-Poly1305 file holding one device's full state.
 
 ---
 
@@ -336,10 +344,11 @@ What the suites cover:
 
 | Suite | Covers |
 |---|---|
-| `umbra-core/tests/e2e.rs`, `phase2.rs`, `private.rs`, `devices.rs`, `friends.rs`, `emoji.rs`, `calls.rs`, `hops.rs`, `v4.rs` | Multi-profile end-to-end runs against real relays: joins, roles, private channels, linking, DMs, emoji, call keys, hop circuits, ledger v4 upgrade and catch-up |
+| `umbra-core/tests/e2e.rs`, `phase2.rs`, `private.rs`, `devices.rs`, `friends.rs`, `emoji.rs`, `calls.rs`, `hops.rs`, `tor.rs`, `v4.rs` | Multi-profile end-to-end runs against real relays: joins, roles, private channels, linking, DMs, emoji, call keys, hop circuits, the Tor routes, ledger v4 upgrade and catch-up |
 | `umbra-core/tests/attacks.rs` | A modified client among honest members: clocks set to extreme values, forged or edited messages, unauthorized group changes, forked groups, banned members returning. Each test was confirmed to fail with its defence switched off |
 | `umbra-ledger/tests/roles.rs`, `robustness.rs` | Permission algorithm and property tests on the ledger |
-| `umbra-net/tests/hop.rs`, `hopnet.rs`, `relay_roundtrip.rs` | Cells, circuits, path selection, node directory, relay client |
+| `umbra-net/tests/hop.rs`, `hopnet.rs`, `tor_route.rs`, `relay_roundtrip.rs` | Cells, circuits, path selection, node directory, hops over Tor, onion relays only through Tor, relay client |
+| `umbra-tor` | The SOCKS5 proxy and its password; `cargo test -p umbra-tor -- --ignored` also connects through the real Tor network |
 | `umbra-relay/tests/host.rs`, `media.rs` | Relay hosting, TURN and the forwarder |
 | `umbra-proto/tests/robustness.rs`, `fuzz/` | Decoders for hostile input |
 
@@ -384,7 +393,7 @@ These are real gaps, not polish items. The threat model has the complete list.
   - Relay TURN is UDP only.
   - Relayed calls end after 12 hours, when the credentials expire.
   - Large calls need a relay running `--sfu-listen`. A forwarded call is limited to 50 people, VP8 and Opus only, with no simulcast. It does not move back to a mesh when people leave.
-  - A SOCKS5 proxy replaces hops, but call media does not go through it, so the relay carrying the call sees your address.
+  - Tor carries no UDP. In the Tor routes call media goes through member hops (over Tor); with call hops at 0, calls are refused there. In the hop route with call hops at 0, the relay carrying the call sees your address.
 - **Private channels.**
   - A new viewer sees only messages sent after their device joined the channel's group.
   - Channel names, topics and permissions live in the shared ledger, so a modified client could list them.
@@ -395,7 +404,8 @@ These are real gaps, not polish items. The threat model has the complete list.
 - **Security keys (FIDO2)** have not been tested against a real key. They need Windows 11 (WebAuthn API v4+) and a key with `hmac-secret`. Other platforms offer the passphrase and "stay signed in" only.
 - **"Stay signed in"** lets anyone who can use your OS account open Umbra at launch. It is off by default.
 - **Wrong-passphrase delays** are enforced by the app. Someone who copies the data file can guess offline at Argon2id speed.
-- **Tor** works through an external SOCKS5 proxy (Tor Browser or the tor daemon). It is not embedded.
+- **Tor** is built in with Arti, which is newer than the C Tor daemon and less battle-tested, above all for onion services. You can point Umbra at your own tor daemon or Tor Browser instead. Tor's state (`tor/` next to the profile) is not encrypted. The web edition has no Tor and cannot reach onion relays.
+- **Onion relays** carry no calls (no UDP over Tor) and list no hop nodes. A new onion service can take a few minutes to become reachable.
 - **Linked devices** share one root secret. Unlinking cuts a device off from new traffic, but it cannot make that device forget your identity. A device offline for more than about two weeks may need linking again. Calls are not coordinated between your devices.
 - **Restoring from the phrase** recovers your identities but not your memberships or history. Use a backup file for those, run only one copy, and expect a backup older than about two weeks to need fresh invites.
 - **Shared blocklists** match exact files (SHA-256) only. The list's host can see that someone fetched it, and lists are not fetched through hops.

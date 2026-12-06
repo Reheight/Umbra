@@ -31,12 +31,15 @@ use tokio::{
 use umbra_proto::pow::PowParams;
 
 use super::{
-    Circuit, Dialer, ExitPolicy, HopError, MAX_HOPS, MIN_HOPS, Node, NodeConfig, NodeDescriptor, TcpDialer,
+    Circuit, Dialer, ExitPolicy, HopError, MAX_HOPS, MIN_HOPS, Node, NodeConfig, NodeDescriptor, SocksDialer, TcpDialer,
     cell::{Deframer, frame},
     node::NodeStats,
     select_path,
 };
-use crate::relay::{RelayClient, RelayError, http_client};
+use crate::{
+    is_onion_url,
+    relay::{RelayClient, RelayError, http_client},
+};
 
 const DIRECTORY_EVERY: Duration = Duration::from_secs(60);
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(240);
@@ -67,6 +70,16 @@ pub struct HopConfig {
     pub allow_internal: bool,
     /// Ask the router (UPnP) to forward the node's port while it runs.
     pub upnp: bool,
+    /// Tor's SOCKS5 proxy, when Tor is available. Relays at `.onion`
+    /// addresses are always asked for their directories through it (no
+    /// circuit of ours can reach them).
+    pub tor: Option<String>,
+    /// Build every circuit on top of Tor: links to the first node, and the
+    /// directory requests made before any circuit exists, go through
+    /// [`Self::tor`]. No node then learns this device's address, and no
+    /// relay sees it fetch a directory. Needs `tor`, and rules out
+    /// relaying for others (a listed node names its address).
+    pub over_tor: bool,
 }
 
 impl Default for HopConfig {
@@ -80,6 +93,8 @@ impl Default for HopConfig {
             max_circuits: 256,
             allow_internal: false,
             upnp: true,
+            tor: None,
+            over_tor: false,
         }
     }
 }
@@ -129,6 +144,8 @@ struct Inner {
     token: String,
     socks: SocketAddr,
     direct: reqwest::Client,
+    /// Through Tor, when [`HopConfig::tor`] is set.
+    tor_http: Option<reqwest::Client>,
     listed_as: Mutex<Option<String>>,
     listing_problem: Mutex<Option<String>>,
     upnp: Mutex<Option<String>>,
@@ -185,6 +202,10 @@ fn exit_target(relay: &str, allow_internal: bool) -> Option<(String, u16)> {
     if !matches!(u.scheme(), "http" | "https") {
         return None;
     }
+    // A node reaches relays over the open internet: never an onion service.
+    if u.host_str().is_some_and(crate::is_onion_host) {
+        return None;
+    }
     let internal = match u.host()? {
         url::Host::Ipv4(ip) => super::node::is_internal(ip.into()),
         url::Host::Ipv6(ip) => super::node::is_internal(ip.into()),
@@ -210,7 +231,19 @@ impl HopNet {
         if cfg.hops != 0 && !(MIN_HOPS..=MAX_HOPS).contains(&cfg.hops) {
             return Err(HopError::BadHopCount);
         }
-        let dialer: Arc<dyn Dialer> = Arc::new(TcpDialer);
+        let io_err = |e: RelayError| HopError::Io(std::io::Error::other(e.to_string()));
+        if cfg.over_tor {
+            if cfg.tor.is_none() {
+                return Err(HopError::Io(std::io::Error::other("hops over Tor need Tor")));
+            }
+            // A node would have to be listed under this device's address.
+            cfg.relay_for_others = false;
+        }
+        let tor_http = cfg.tor.as_deref().map(|p| http_client(Some(p))).transpose().map_err(io_err)?;
+        let dialer: Arc<dyn Dialer> = match (&cfg.tor, cfg.over_tor) {
+            (Some(p), true) => Arc::new(SocksDialer::new(p).map_err(io_err)?),
+            _ => Arc::new(TcpDialer),
+        };
         let exit = Arc::new(ExitPolicy::default());
         let socks_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         let socks = socks_listener.local_addr()?;
@@ -251,6 +284,7 @@ impl HopNet {
             token: hex::encode(umbra_crypto::random_bytes::<16>()),
             socks,
             direct,
+            tor_http,
             listed_as: Mutex::new(None),
             listing_problem: Mutex::new(None),
             upnp: Mutex::new(None),
@@ -304,7 +338,7 @@ impl HopNet {
     pub async fn learn_relays(&self, relays: &[String]) -> usize {
         let i = &self.inner;
         let lists = futures_util::future::join_all(relays.iter().map(|r| {
-            let c = RelayClient::new(r, i.direct.clone(), None);
+            let c = RelayClient::new(r, i.bootstrap_http(r), None);
             async move { tokio::time::timeout(Duration::from_secs(8), c.nodes()).await.ok().and_then(|r| r.ok()).unwrap_or_default() }
         }))
         .await;
@@ -423,6 +457,15 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    /// How to reach a relay before (or without) a circuit: through Tor for
+    /// an onion relay or when the hops ride on Tor, otherwise directly.
+    fn bootstrap_http(&self, relay: &str) -> reqwest::Client {
+        match &self.tor_http {
+            Some(t) if self.cfg.over_tor || is_onion_url(relay) => t.clone(),
+            _ => self.direct.clone(),
+        }
+    }
+
     fn own_id(&self) -> Option<[u8; 32]> {
         self.node.as_ref().map(|n| n.descriptor("").id())
     }
@@ -572,7 +615,7 @@ async fn directory_loop(inner: Arc<Inner>) {
                 && host_port(relay).is_some_and(|(h, p)| select_path(&inner.usable_nodes(), inner.cfg.hops, &h, p, None, None).is_ok());
             let http = match (&proxied, through_hops) {
                 (Some(p), true) => p.clone(),
-                _ => inner.direct.clone(),
+                _ => inner.bootstrap_http(relay),
             };
             match RelayClient::new(relay, http, None).nodes().await {
                 Ok(list) => {

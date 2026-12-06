@@ -17,7 +17,8 @@ import type {
 	Settings,
 	Status,
 	UnlockInfo,
-	NotifyLevel
+	NotifyLevel,
+	NetRoute
 } from './types';
 import { FOREVER, OWNER_RANK } from './types';
 import { emojis } from './cemoji.svelte.ts';
@@ -70,7 +71,7 @@ export class App {
 	caps = $state<Caps>(DESKTOP_CAPS);
 	profile = $state<Profile | null>(null);
 	list = $state<ConvList>({ convs: [], pending: [], dmRequests: [] });
-	status = $state<Status>({ relays: [], peers: 0, anonymity: 'standard', path: 'direct', hops: null });
+	status = $state<Status>({ relays: [], peers: 0, anonymity: 'standard', path: 'direct', route: 'hops', hops: null, tor: null });
 	relayErrors = $state<Record<string, string | null>>({});
 
 	activeConv = $state<string | null>(null);
@@ -374,7 +375,7 @@ export class App {
 		}
 	}
 
-	async linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null; prefs?: Partial<Prefs> }, onDigits: (digits: string) => void) {
+	async linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null; route?: NetRoute; prefs?: Partial<Prefs> }, onDigits: (digits: string) => void) {
 		await this.be.linkDevice(args, onDigits);
 		await this.enter();
 	}

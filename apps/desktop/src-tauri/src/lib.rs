@@ -153,6 +153,13 @@ async fn status(s: State<'_, AppState>) -> R<StatusDto> {
     Ok(core(&s).await?.status().await)
 }
 
+/// New Tor circuits for new connections (the built-in Tor).
+#[tauri::command]
+async fn tor_new_identity(s: State<'_, AppState>) -> R<()> {
+    core(&s).await?.tor_new_identity();
+    Ok(())
+}
+
 // ---------------------------------------------------------------- conversations
 
 #[derive(serde::Serialize)]
@@ -474,6 +481,7 @@ pub fn run() {
             pinned,
             create_profile,
             restore_profile,
+            tor_new_identity,
             auth::unlock,
             auth::unlock_slot,
             auth::unlock_info,

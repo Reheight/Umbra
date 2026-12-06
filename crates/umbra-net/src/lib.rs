@@ -29,6 +29,17 @@ pub mod upnp;
 
 pub use hub::{NetConfig, NetEvent, NetHub, Source};
 
+/// Whether `host` is an onion service (`….onion`): only Tor reaches it.
+pub fn is_onion_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.ends_with(".onion") && h.len() > ".onion".len()
+}
+
+/// Whether the URL's host is an onion service.
+pub fn is_onion_url(url: &str) -> bool {
+    url::Url::parse(url.trim()).ok().and_then(|u| u.host_str().map(is_onion_host)).unwrap_or(false)
+}
+
 /// Install the ring-based rustls provider exactly once (idempotent).
 pub fn init_tls() {
     // The browser does TLS for the web edition.

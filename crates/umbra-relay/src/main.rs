@@ -76,6 +76,19 @@ struct Args {
     /// is forwarded, and only to public addresses.
     #[arg(long, env = "UMBRA_RELAY_GATEWAY")]
     gateway: bool,
+    /// Also publish the relay as a Tor onion service, reachable at a
+    /// `.onion` address (printed at start, and kept the same between runs).
+    /// Listen on 127.0.0.1 to be reachable only that way: then nothing shows
+    /// this machine's address. The node directory is off, since listing a
+    /// node makes the relay connect out to it.
+    #[cfg(feature = "onion")]
+    #[arg(long, env = "UMBRA_RELAY_ONION")]
+    onion: bool,
+    /// Where Tor keeps its state, including the onion service's key (back it
+    /// up to keep the address).
+    #[cfg(feature = "onion")]
+    #[arg(long, env = "UMBRA_RELAY_TOR_DIR", default_value = "tor")]
+    tor_dir: PathBuf,
 }
 
 /// The storage cap for an in-memory relay when none is given (as the desktop
@@ -92,6 +105,24 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(umbra_relay::quiet_media_logs(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))).init();
     let a = Args::parse();
     let wants_media = a.turn_listen.is_some() || a.sfu_listen.is_some();
+    #[cfg(feature = "onion")]
+    let onion = a.onion;
+    #[cfg(not(feature = "onion"))]
+    let onion = false;
+    let listen: SocketAddr = tokio::net::lookup_host(&a.listen).await?.next().ok_or_else(|| anyhow::anyhow!("--listen {:?} is not an address", a.listen))?;
+    if onion && a.gateway && listen.ip().is_loopback() {
+        anyhow::bail!(
+            "--onion with --listen on loopback hides this machine's address, but --gateway makes the relay connect \
+             out wherever a browser asks, which shows it. Drop --gateway, or listen publicly as well."
+        );
+    }
+    if onion && wants_media && listen.ip().is_loopback() {
+        anyhow::bail!(
+            "--onion with --listen on loopback hides this machine's address, but TURN and the media forwarder \
+             (UDP, which Tor cannot carry) would show it to every caller. Drop --turn-listen/--sfu-listen, \
+             or listen publicly as well."
+        );
+    }
     let given = a.public_ip.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
     let public_ip: Option<IpAddr> = match given {
         Some(s) => Some(s.parse().map_err(|_| anyhow::anyhow!("--public-ip {s:?} is not an IP address"))?),
@@ -131,12 +162,27 @@ async fn main() -> anyhow::Result<()> {
         max_total_bytes: max_mb.saturating_mul(1024 * 1024),
         files: !a.no_files,
         trusted_proxies: a.trusted_proxies,
+        // Listing a node makes the relay connect to it: through the onion
+        // service anyone could make it connect anywhere, and learn its address.
+        nodes: !onion,
         ..Default::default()
     })?;
     relay.start_media().await?;
     spawn_gc(relay.clone());
-    let listener = tokio::net::TcpListener::bind(&a.listen).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(addr = %listener.local_addr()?, "umbra relay listening");
+    #[cfg(feature = "onion")]
+    let _onion = if onion {
+        let mut local = listener.local_addr()?;
+        if local.ip().is_unspecified() {
+            local.set_ip(if local.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+        }
+        let host = umbra_tor::Tor::shared(&a.tor_dir)?.host_onion("umbra-relay", local, 80)?;
+        tracing::info!(address = %format!("http://{}", host.address()), "onion service: give clients this address (Tor may take a few minutes to publish it)");
+        Some(host)
+    } else {
+        None
+    };
     let r2 = relay.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;

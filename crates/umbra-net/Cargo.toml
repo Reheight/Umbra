@@ -47,5 +47,6 @@ js-sys = "0.3"
 
 [dev-dependencies]
 umbra-relay = { path = "../umbra-relay" }
+umbra-tor = { path = "../umbra-tor" }
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }

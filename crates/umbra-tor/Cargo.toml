@@ -1,0 +1,26 @@
+[package]
+name = "umbra-tor"
+description = "Umbra's embedded Tor (Arti): a loopback SOCKS5 proxy into Tor, and onion services for hosted relays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "onion-service-service", "vanguards", "static-sqlite"] }
+tor-hsservice = "0.49"
+tor-cell = "0.49"
+tor-proto = "0.49"
+tor-rtcompat = "0.49"
+safelog = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures = "0.3"
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tokio-socks = "0.5"
+url = "2"

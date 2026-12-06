@@ -21,6 +21,10 @@ use crate::relay::{RelayClient, RelayError, http_client, ws_recv, ws_send};
 pub struct NetConfig {
     /// e.g. `socks5h://127.0.0.1:9050` to route all relay traffic over Tor.
     pub socks5: Option<String>,
+    /// How to reach relays at `.onion` addresses, when [`Self::socks5`] does
+    /// not lead into Tor (it is the hop network's proxy, or unset): Tor's
+    /// SOCKS5 proxy. Without it onion relays are not dialled at all.
+    pub onion_proxy: Option<String>,
     /// Enable libp2p gossip (reveals IP to peers; disabled in high-anonymity mode).
     pub p2p: bool,
     /// libp2p multiaddrs to dial at startup.
@@ -43,6 +47,12 @@ pub enum NetEvent {
     RelayStatus { url: String, connected: bool, error: Option<String> },
     Peers(usize),
 }
+
+/// A proxy address that never answers: onion relays are given it when
+/// there is no Tor, so their requests fail instead of going out directly.
+/// (The discard port on loopback: nothing is looked up, and nothing leaves
+/// this machine.)
+const NO_TOR: &str = "socks5h://127.0.0.1:9";
 
 /// How long [`NetHub::publish`] waits on the other relays once one has
 /// taken the blob.
@@ -73,6 +83,12 @@ struct Inner {
     local: Mutex<HashMap<String, String>>,
     /// A client that uses no proxy, for relays on this computer.
     direct: reqwest::Client,
+    /// Through [`NetConfig::onion_proxy`], for onion relays.
+    onion: Option<reqwest::Client>,
+    /// A client whose every request fails on this machine: for onion relays
+    /// while Tor is not available. (In a browser, the page's own client:
+    /// browsers refuse `.onion` names themselves.)
+    refuse: reqwest::Client,
     #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
     p2p: Mutex<Option<crate::p2p::P2pHandle>>,
 }
@@ -96,6 +112,15 @@ impl NetHub {
             }
             Err(e) => return Err(e),
         };
+        let onion = match cfg.onion_proxy.as_deref().map(|p| http_client(Some(p))) {
+            Some(Ok(c)) => Some(c),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "onion relays unreachable");
+                cfg.onion_proxy = None;
+                None
+            }
+            None => None,
+        };
         let (mailboxes, _) = watch::channel(Arc::new(HashSet::new()));
         let hub = Self {
             inner: Arc::new(Inner {
@@ -108,6 +133,8 @@ impl NetHub {
                 status: Mutex::new(HashMap::new()),
                 local: Mutex::new(HashMap::new()),
                 direct: http_client(None)?,
+                onion,
+                refuse: http_client(Some(NO_TOR)).or_else(|_| http_client(None))?,
                 #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
                 p2p: Mutex::new(None),
             }),
@@ -193,6 +220,15 @@ impl NetHub {
         }
         if is_loopback_url(url) && !loopback_is_remote() {
             return RelayClient::new(url, self.inner.direct.clone(), None);
+        }
+        // Only Tor reaches an onion service. When relay traffic does not
+        // already go into Tor, onion relays take Tor's proxy; with none,
+        // the request fails at the proxy (it is never made directly).
+        if crate::is_onion_url(url) {
+            return match (&self.inner.onion, &self.inner.cfg.onion_proxy) {
+                (Some(c), Some(p)) => RelayClient::new(url, c.clone(), Some(p.clone())),
+                _ => RelayClient::new(url, self.inner.refuse.clone(), Some(NO_TOR.into())),
+            };
         }
         RelayClient::new(url, self.inner.http.clone(), self.inner.cfg.socks5.clone())
     }

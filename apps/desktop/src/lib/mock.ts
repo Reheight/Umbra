@@ -5,7 +5,7 @@
 
 import { DESKTOP_CAPS, type Backend } from './backend';
 import type { ActionInput, Category, Channel, ChannelKind, Community, Council, CustomEmoji, ConvList, CoreEvent, Device, DmRequest, FriendState, Member, Message, ModLog, Overwrite, Profile, Role, Security, Settings } from './types';
-import { P, OWNER_RANK, DEFAULT_POLICY, type Policy } from './types';
+import { P, OWNER_RANK, DEFAULT_POLICY, routeOf, type Policy } from './types';
 import { randomHex } from './util';
 
 const WORDS =
@@ -249,7 +249,7 @@ const relayHost = {
 	log: [] as { ts: number; level: 'info' | 'error'; text: string }[],
 	config: {
 		autostart: true,
-		scope: 'computer' as 'computer' | 'lan' | 'internet',
+		scope: 'computer' as 'computer' | 'lan' | 'internet' | 'onion',
 		port: 7700,
 		name: 'umbra-relay',
 		ttlDays: 14,
@@ -271,17 +271,24 @@ const relayHost = {
 function relayLog(level: 'info' | 'error', text: string) {
 	relayHost.log = [...relayHost.log.slice(-199), { ts: Date.now(), level, text }];
 }
+const MOCK_ONION = 'umbrademo7x2qk4bq3xw6r5yfdlkx3vpp2l4kd4nhv7yq2vh5nw3fwqd.onion';
 function relayStatus() {
 	const c = relayHost.config;
-	const ip = c.scope === 'computer' ? '127.0.0.1' : c.scope === 'lan' ? '192.168.1.20' : c.publicHost || relayHost.publicIp;
+	const onion = c.scope === 'onion';
+	const ip = onion ? null : c.scope === 'computer' ? '127.0.0.1' : c.scope === 'lan' ? '192.168.1.20' : c.publicHost || relayHost.publicIp;
 	const up = relayHost.started ? (Date.now() - relayHost.started) / 1000 : 0;
+	// The simulated onion service takes a few seconds to be published.
+	const torProgress = onion && relayHost.started ? Math.min(100, Math.floor(up * 25)) : 0;
 	return {
+		onion: onion
+			? { address: MOCK_ONION, state: !relayHost.running ? 'off' : torProgress < 100 ? 'starting' : 'running', torProgress, problem: null }
+			: null,
 		running: relayHost.running,
 		busy: false,
 		config: { ...c },
 		error: null,
 		started: relayHost.started,
-		url: ip ? `http://${ip}:${c.port}` : null,
+		url: onion ? `http://${MOCK_ONION}` : ip ? `http://${ip}:${c.port}` : null,
 		localUrl: `http://127.0.0.1:${c.port}`,
 		lanIp: '192.168.1.20',
 		publicIp: relayHost.publicIp,
@@ -309,6 +316,8 @@ function relayStatus() {
 	};
 }
 
+let mockTorSince = 0;
+
 export function mockBackend(): Backend {
 	let listener: ((e: CoreEvent[]) => void) | null = null;
 	const emit = (...e: CoreEvent[]) => setTimeout(() => listener?.(e), 0);
@@ -321,6 +330,7 @@ export function mockBackend(): Backend {
 		relays: ['https://relay-a.example', 'https://relay-b.example'],
 		anonymity: 'standard',
 		socks5: null,
+		route: 'hops',
 		p2pBootstrap: [],
 		linkedPersonas: false,
 		iceServers: []
@@ -884,7 +894,11 @@ export function mockBackend(): Backend {
 		lock: () => undefined,
 		profile: () => structuredClone(profile),
 		set_display_name: (a) => (profile.displayName = a.name),
-		update_settings: (a) => Object.assign(settings, a.settings),
+		update_settings: (a) => {
+			const before = routeOf(settings);
+			Object.assign(settings, a.settings);
+			if (routeOf(settings) !== before) mockTorSince = 0;
+		},
 		change_passphrase: (a) => {
 			if (!a.current) throw 'wrong passphrase';
 		},
@@ -984,17 +998,27 @@ export function mockBackend(): Backend {
 		},
 		status: () => {
 			const p = profile.prefs;
-			const proxied = settings.anonymity === 'high' || !!settings.socks5;
-			const on = !proxied && (p.hops > 0 || p.relayForOthers);
+			const route = routeOf(settings);
+			const custom = !!settings.socks5?.trim();
+			const blocked = settings.anonymity === 'high' && route === 'hops';
+			const hops = route === 'tor' ? 0 : p.hops;
+			const relaying = route === 'hops' && p.relayForOthers;
+			const on = !blocked && (hops > 0 || p.callHops > 0 || relaying);
 			const nodes = 42;
+			// The simulated Tor connects in a few seconds.
+			mockTorSince ||= route !== 'hops' ? Date.now() : 0;
+			const progress = mockTorSince ? Math.min(100, Math.floor((Date.now() - mockTorSince) / 40)) : 0;
 			return {
 				relays: settings.relays.map((r) => [r, true]),
 				peers: 3,
 				anonymity: settings.anonymity,
-				path: proxied ? 'proxy' : p.hops > 0 ? 'hops' : 'direct',
-				hops: on ? { hops: p.hops, nodes, circuits: p.hops > 0 ? 1 : 0, relaying: p.relayForOthers, listedAs: p.relayForOthers ? `tcp://203.0.113.24:${p.nodePort}` : null, listingProblem: null, upnp: p.relayForOthers ? `Router forwards TCP ${p.nodePort} here` : null, carried: p.relayForOthers ? 17 : 0, problem: null } : null
+				route,
+				path: blocked ? 'blocked' : route === 'hops' ? (hops > 0 ? 'hops' : 'direct') : hops > 0 && route === 'both' ? 'torHops' : custom ? 'proxy' : 'tor',
+				hops: on ? { hops, nodes, circuits: hops > 0 ? 1 : 0, relaying, listedAs: relaying ? `tcp://203.0.113.24:${p.nodePort}` : null, listingProblem: null, upnp: relaying ? `Router forwards TCP ${p.nodePort} here` : null, carried: relaying ? 17 : 0, problem: null } : null,
+				tor: route === 'hops' ? null : { started: true, progress, ready: progress >= 100, problem: null, customProxy: custom }
 			};
 		},
+		tor_new_identity: () => undefined,
 		conversations: list,
 		community: (a) => view(get(a.conv), me),
 		emoji_catalog: () =>

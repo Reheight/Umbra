@@ -25,10 +25,19 @@ export interface UnlockInfo {
 	fido2Available: boolean;
 }
 
+/**
+ * How connections to relays leave this device: through other members
+ * (`hops`), through Tor (`tor`), or through Tor and then members (`both`).
+ */
+export type NetRoute = 'hops' | 'tor' | 'both';
+
 export interface Settings {
 	relays: string[];
 	anonymity: Anonymity;
+	/** Your own Tor (SOCKS5) proxy, used in place of the built-in Tor. */
 	socks5: string | null;
+	/** Always set by the engine; older profiles get one worked out for them. */
+	route: NetRoute | null;
 	p2pBootstrap: string[];
 	linkedPersonas: boolean;
 	iceServers: string[];
@@ -551,9 +560,28 @@ export interface Status {
 	relays: [string, boolean][];
 	peers: number;
 	anonymity: Anonymity;
-	/** How relay traffic leaves this device. */
-	path: 'direct' | 'proxy' | 'hops' | 'blocked';
+	/** How relay traffic leaves this device. `torHops`: Tor, then hops. `proxy`: your own Tor proxy. */
+	path: 'direct' | 'proxy' | 'hops' | 'tor' | 'torHops' | 'blocked';
+	route: NetRoute;
 	hops: HopStatus | null;
+	/** The built-in Tor, while this profile uses it. */
+	tor: TorStatus | null;
+}
+
+export interface TorStatus {
+	/** Tor has been asked to connect (it starts at first use). */
+	started: boolean;
+	/** Bootstrapping, 0 to 100. */
+	progress: number;
+	ready: boolean;
+	problem: string | null;
+	/** Relay traffic uses your own proxy; this Tor only reaches onion relays. */
+	customProxy: boolean;
+}
+
+/** The route a profile uses, worked out the way the engine does for older profiles. */
+export function routeOf(s: Pick<Settings, 'route' | 'socks5'>): NetRoute {
+	return s.route ?? (s.socks5?.trim() ? 'tor' : 'hops');
 }
 
 export interface HopStatus {
@@ -818,7 +846,7 @@ export function requiredPerm(a: ActionInput): number {
 
 // ---- bundled relay (Settings → Relay) ----------------------------------------
 
-export type RelayScope = 'computer' | 'lan' | 'internet';
+export type RelayScope = 'computer' | 'lan' | 'internet' | 'onion';
 
 export interface RelayHostConfig {
 	autostart: boolean;
@@ -874,4 +902,15 @@ export interface RelayHostStatus {
 	upnp: string | null;
 	stats: RelayStats | null;
 	log: { ts: number; level: 'info' | 'error'; text: string }[];
+	/** The onion service, when the relay is offered over Tor. */
+	onion: RelayOnionStatus | null;
+}
+
+export interface RelayOnionStatus {
+	/** `….onion`, known after the first start. */
+	address: string | null;
+	state: 'off' | 'starting' | 'running' | 'degraded' | 'down';
+	/** Tor's bootstrap progress, 0 to 100. */
+	torProgress: number;
+	problem: string | null;
 }

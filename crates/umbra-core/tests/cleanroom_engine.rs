@@ -1740,7 +1740,7 @@ async fn c_dev_05_link_code_single_use_and_cancellable() {
     let code = alice.link_start().await.unwrap();
     let d = dir.path().join("dev2");
     let code2 = code.clone();
-    let first = tokio::spawn(async move { Core::link(&d, "test-pass-2", &code2, "dev2", None, Prefs::direct(), P, |_| {}).await });
+    let first = tokio::spawn(async move { Core::link(&d, "test-pass-2", &code2, "dev2", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, |_| {}).await });
     eventually("link request", || async { ev.lock().unwrap().iter().any(|e| matches!(e, CoreEvent::LinkRequest { .. })) }).await;
     alice.link_confirm(false).await.unwrap();
     let dev2 = tokio::time::timeout(Duration::from_secs(40), first).await.expect("link completes").unwrap();
@@ -1751,7 +1751,7 @@ async fn c_dev_05_link_code_single_use_and_cancellable() {
     let d3 = dir.path().join("dev3");
     let code3 = code.clone();
     let again = tokio::time::timeout(Duration::from_secs(25), async move {
-        Core::link(&d3, "test-pass-3", &code3, "dev3", None, Prefs::direct(), P, |_| {}).await
+        Core::link(&d3, "test-pass-3", &code3, "dev3", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, |_| {}).await
     })
     .await;
     let asked = ev.lock().unwrap().iter().any(|e| matches!(e, CoreEvent::LinkRequest { .. }));
@@ -1764,7 +1764,7 @@ async fn c_dev_05_link_code_single_use_and_cancellable() {
     ev.lock().unwrap().clear();
     let d4 = dir.path().join("dev4");
     let after_cancel = tokio::time::timeout(Duration::from_secs(25), async move {
-        Core::link(&d4, "test-pass-4", &code, "dev4", None, Prefs::direct(), P, |_| {}).await
+        Core::link(&d4, "test-pass-4", &code, "dev4", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, |_| {}).await
     })
     .await;
     let asked = ev.lock().unwrap().iter().any(|e| matches!(e, CoreEvent::LinkRequest { .. }));
@@ -1783,7 +1783,7 @@ async fn c_dev_06_nothing_sent_before_confirm_and_digits_bind_answerer() {
     let s1 = shown1.clone();
     let (d1, c1) = (dir.path().join("d1"), code.clone());
     let first = tokio::spawn(async move {
-        Core::link(&d1, "test-pass-2", &c1, "d1", None, Prefs::direct(), P, move |d| *s1.lock().unwrap() = Some(d)).await
+        Core::link(&d1, "test-pass-2", &c1, "d1", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, move |d| *s1.lock().unwrap() = Some(d)).await
     });
     eventually("first LinkRequest", || async { ev.lock().unwrap().iter().any(|e| matches!(e, CoreEvent::LinkRequest { .. })) }).await;
     let digits1 = ev
@@ -1801,7 +1801,7 @@ async fn c_dev_06_nothing_sent_before_confirm_and_digits_bind_answerer() {
     let s2 = shown2.clone();
     let (d2, c2) = (dir.path().join("d2"), code.clone());
     let second = tokio::spawn(async move {
-        Core::link(&d2, "test-pass-3", &c2, "d2", None, Prefs::direct(), P, move |d| *s2.lock().unwrap() = Some(d)).await
+        Core::link(&d2, "test-pass-3", &c2, "d2", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, move |d| *s2.lock().unwrap() = Some(d)).await
     });
     tokio::time::sleep(Duration::from_secs(8)).await;
     let all: Vec<String> = ev
@@ -1839,7 +1839,7 @@ async fn c_dev_08_revoked_device_cannot_read_or_post() {
     let ev = events(&alice);
     let code = alice.link_start().await.unwrap();
     let d = dir.path().join("a2");
-    let t = tokio::spawn(async move { Core::link(&d, "test-pass-2", &code, "a2", None, Prefs::direct(), P, |_| {}).await });
+    let t = tokio::spawn(async move { Core::link(&d, "test-pass-2", &code, "a2", None, umbra_core::NetRoute::Hops, Prefs::direct(), P, |_| {}).await });
     eventually("link request", || async { ev.lock().unwrap().iter().any(|e| matches!(e, CoreEvent::LinkRequest { .. })) }).await;
     alice.link_confirm(true).await.unwrap();
     let a2 = tokio::time::timeout(Duration::from_secs(40), t).await.unwrap().unwrap().unwrap();

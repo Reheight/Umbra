@@ -15,6 +15,7 @@
 	import AppearanceSettings from './AppearanceSettings.svelte';
 	import DevicesSettings from './DevicesSettings.svelte';
 	import HopSettings from './HopSettings.svelte';
+	import RouteSettings from './RouteSettings.svelte';
 	import Unavailable from './Unavailable.svelte';
 	import VoiceSettings from './VoiceSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
@@ -31,7 +32,7 @@
 		look: ['Appearance', 'smile', 'Theme and density on this device'],
 		notify: ['Notifications', 'bell', 'What reaches the desktop, and how much it says'],
 		voice: ['Voice & video', 'headphones', 'Microphone, speakers, camera and screen share'],
-		network: ['Privacy & network', 'globe', 'Hops, relays, proxy and media permissions'],
+		network: ['Privacy & network', 'globe', 'Tor, hops, relays and media permissions'],
 		security: ['Sign-in & security', 'lock', 'Auto-lock and the ways to unlock this profile'],
 		devices: ['Devices', 'monitor', 'The devices linked to this identity'],
 		backup: ['Backup', 'download', 'An encrypted copy of this device'],
@@ -89,7 +90,9 @@
 	}
 
 	async function saveNetwork() {
-		const settings: Settings = { ...s, relays: lines(relays), iceServers: lines(ice), p2pBootstrap: [], socks5: s.socks5?.trim() || (s.anonymity === 'high' ? 'socks5h://127.0.0.1:9050' : null) };
+		// Route, anonymity and proxy are saved where they are chosen (RouteSettings): keep theirs.
+		const live = $state.snapshot(app.profile!.settings);
+		const settings: Settings = { ...live, linkedPersonas: s.linkedPersonas, relays: lines(relays), iceServers: lines(ice), p2pBootstrap: [] };
 		const ok = await app.try(async () => {
 			await app.call('update_settings', { settings });
 			return true;
@@ -163,10 +166,13 @@
 						</span>
 					</label>
 				{:else if tab === 'network'}
+					{#if app.caps.socks5}
+						<RouteSettings />
+					{/if}
 					{#if app.caps.hops}
 						<HopSettings />
 					{:else}
-						<Unavailable title="Hops and proxies aren't available in the browser">A browser page can't open the direct connections that onion hops and SOCKS5 proxies need, so the relays you use see your IP address (other members still don't). For stronger anonymity, use the desktop app or open this site in Tor Browser.</Unavailable>
+						<Unavailable title="Hops and Tor aren't available in the browser">A browser page can't open the direct connections that hops and Tor need, so the relays you use see your IP address (other members still don't), and relays at .onion addresses can't be reached. For stronger anonymity, use the desktop app or open this site in Tor Browser.</Unavailable>
 					{/if}
 					<div class="label">Microphone and camera</div>
 					<div class="mb-4 flex flex-col gap-2">
@@ -182,21 +188,6 @@
 							</div>
 						{/each}
 					</div>
-					{#if app.caps.socks5}
-					<span class="label">Anonymity level</span>
-					<div class="mb-4 grid grid-cols-2 gap-2">
-						{#each [['standard', 'Standard', 'Everything goes through relays, by way of the hops set above. Other members never see your IP address.'], ['high', 'High', 'All relay traffic goes through your proxy (Tor) instead of hops. Without a working proxy Umbra stays offline.']] as [v, t, d] (v)}
-							<label class="cursor-pointer rounded-lg border p-3 text-sm transition {s.anonymity === v ? 'border-accent bg-accent/10' : 'border-line hover:border-bg-4'}">
-								<input type="radio" class="sr-only" bind:group={s.anonymity} value={v} />
-								<div class="font-semibold">{t}</div>
-								<div class="text-xs text-muted">{d}</div>
-							</label>
-						{/each}
-					</div>
-					<label class="label" for="socks">SOCKS5 proxy (Tor or your own)</label>
-					<input id="socks" class="input font-mono text-sm" bind:value={s.socks5} placeholder="socks5h://127.0.0.1:9050" />
-					<p class="mt-1 mb-4 text-xs text-muted">Optional in Standard, required in High. A proxy set here replaces hops. If it is set and cannot be reached, Umbra does not connect at all. A system-wide VPN needs no setting here. Call media does not pass through a proxy: the relay carrying a call sees your IP address, other callers do not.</p>
-					{/if}
 					<div class="grid grid-cols-2 gap-3">
 						<label class="block"
 							><span class="label">Default relays</span>

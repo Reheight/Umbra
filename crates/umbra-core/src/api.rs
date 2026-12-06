@@ -24,8 +24,35 @@ pub enum Anonymity {
     /// Relays plus direct peer-to-peer when possible.
     #[default]
     Standard,
-    /// Relays only, through SOCKS5 (Tor). No P2P, so peers never learn your IP.
+    /// Relays only, and only through Tor ([`NetRoute::Tor`] or
+    /// [`NetRoute::Both`]): never directly, and never with a member's
+    /// device as the only thing between this one and the relays.
     High,
+}
+
+/// How connections to relays leave this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetRoute {
+    /// Through other members' devices (Umbra's hop network), as many as
+    /// [`Prefs::hops`]; directly with 0. Onion relays still go through Tor,
+    /// the only way to reach them.
+    #[default]
+    Hops,
+    /// Through Tor: the one built into Umbra, or the user's own SOCKS5
+    /// proxy ([`Settings::socks5`]). Call media, which Tor cannot carry,
+    /// goes through member hops that themselves ride on Tor.
+    Tor,
+    /// Through Tor, then through member hops: neither the first hop nor any
+    /// relay learns this device's address, and Tor never sees which relay
+    /// it is talking to.
+    Both,
+}
+
+impl NetRoute {
+    pub fn uses_tor(self) -> bool {
+        self != NetRoute::Hops
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,7 +60,13 @@ pub enum Anonymity {
 pub struct Settings {
     pub relays: Vec<String>,
     pub anonymity: Anonymity,
+    /// The user's own Tor (or other SOCKS5) proxy, used in place of the
+    /// built-in Tor. Profiles from before [`NetRoute`] that set one meant
+    /// "everything through this proxy", which is [`NetRoute::Tor`].
     pub socks5: Option<String>,
+    /// See [`Settings::route`]. `None` in profiles saved before routes.
+    #[serde(default)]
+    pub route: Option<NetRoute>,
     pub p2p_bootstrap: Vec<String>,
     /// Use the same persona in every community (default: unlinkable personas).
     pub linked_personas: bool,
@@ -47,12 +80,32 @@ impl Default for Settings {
             relays: vec!["http://127.0.0.1:7700".into()],
             anonymity: Anonymity::Standard,
             socks5: None,
+            route: Some(NetRoute::Hops),
             p2p_bootstrap: vec![],
             linked_personas: false,
             // No third-party STUN by default: it would reveal call activity and
             // IPs to an outside operator. Communities run their own STUN/TURN.
             ice_servers: vec![],
         }
+    }
+}
+
+impl Settings {
+    /// The user's own proxy, if one is set.
+    pub fn custom_proxy(&self) -> Option<&str> {
+        self.socks5.as_deref().map(str::trim).filter(|p| !p.is_empty())
+    }
+
+    /// How relay traffic goes. A profile saved before this choice existed
+    /// with a proxy set sent everything through it: that is Tor.
+    pub fn route(&self) -> NetRoute {
+        self.route.unwrap_or(if self.custom_proxy().is_some() { NetRoute::Tor } else { NetRoute::Hops })
+    }
+
+    /// With [`Self::route`] written out, as the UI gets it.
+    pub fn settled(mut self) -> Self {
+        self.route = Some(self.route());
+        self
     }
 }
 
@@ -1151,10 +1204,29 @@ pub struct StatusDto {
     pub relays: Vec<(String, bool)>,
     pub peers: usize,
     pub anonymity: Anonymity,
-    /// How relay traffic leaves this device: "direct", "proxy", "hops", or
+    /// How relay traffic leaves this device: "direct", "hops", "tor",
+    /// "torHops" (Tor, then hops), "proxy" (the user's own proxy), or
     /// "blocked" when nothing may connect.
     pub path: &'static str,
+    pub route: NetRoute,
     pub hops: Option<HopStatusDto>,
+    /// The built-in Tor, while this profile uses it.
+    pub tor: Option<TorStatusDto>,
+}
+
+/// The built-in Tor as this device sees it.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorStatusDto {
+    /// Tor has been asked to connect (it starts at first use).
+    pub started: bool,
+    /// Bootstrapping progress, 0 to 100.
+    pub progress: u8,
+    pub ready: bool,
+    pub problem: Option<String>,
+    /// Relay traffic goes through the user's own proxy instead; this Tor
+    /// only serves onion relays, if any.
+    pub custom_proxy: bool,
 }
 
 /// The hop network as this device sees it.

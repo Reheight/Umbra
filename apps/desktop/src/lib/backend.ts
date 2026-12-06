@@ -2,7 +2,7 @@
 // with `vite build --mode web`) runs the same core as WebAssembly in a
 // worker. A plain `vite dev` in a browser falls back to an in-memory demo.
 
-import type { CoreEvent, Message } from './types';
+import type { CoreEvent, Message, NetRoute } from './types';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -51,7 +51,7 @@ export interface Backend {
 	/** Create the profile from a backup file and unlock it. */
 	importBackup(bytes: Uint8Array, backupPassphrase: string, passphrase: string): Promise<void>;
 	/** Set this device up from an existing one. `onDigits` gets the check digits to show while waiting for approval. */
-	linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null; prefs?: object }, onDigits: (digits: string) => void): Promise<void>;
+	linkDevice(args: { passphrase: string; code: string; name: string; socks5: string | null; route?: NetRoute; prefs?: object }, onDigits: (digits: string) => void): Promise<void>;
 	/** Called when the shell locks the profile on its own (idle, or the OS session locked). */
 	onLocked(cb: (reason: string) => void): Promise<void>;
 	readonly demo: boolean;

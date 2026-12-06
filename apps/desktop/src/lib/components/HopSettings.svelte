@@ -1,14 +1,19 @@
 <script lang="ts">
 	import { app } from '#lib/state.svelte.ts';
 	import { callHopHint, hopHint, RELAY_OFF_WARNING, ZERO_CALL_HOPS_WARNING, ZERO_HOPS_WARNING } from '#lib/hops.ts';
+	import { routeOf } from '#lib/types.ts';
 	import Icon from './Icon.svelte';
 	import Toggle from './Toggle.svelte';
 
 	const prefs = $derived(app.profile!.prefs);
 	const st = $derived(app.status);
 	const hop = $derived(st.hops);
-	// A proxy takes the place of hops, and no node runs behind one.
-	const replaced = $derived(st.path === 'proxy' || app.profile!.settings.anonymity === 'high');
+	const route = $derived(routeOf(app.profile!.settings));
+	// With the Tor route, relay traffic goes through Tor and not hops. With
+	// Tor in the route at all, hops ride on Tor and no node runs here
+	// (listing one would tell relays where this device is).
+	const replaced = $derived(route === 'tor');
+	const noNode = $derived(route !== 'hops');
 	let hops = $state(app.profile!.prefs.hops);
 	let callHops = $state(app.profile!.prefs.callHops);
 	let port = $state(app.profile!.prefs.nodePort);
@@ -33,7 +38,8 @@
 
 	function setHops() {
 		if (hops === prefs.hops) return;
-		if (hops === 0) ask = { title: 'Connect without hops?', body: ZERO_HOPS_WARNING, patch: { hops: 0 } };
+		// With Tor + hops, 0 hops still leaves Tor between this device and the relays.
+		if (hops === 0 && route !== 'both') ask = { title: 'Connect without hops?', body: ZERO_HOPS_WARNING, patch: { hops: 0 } };
 		else {
 			ask = null;
 			apply({ hops });
@@ -68,13 +74,17 @@
 <section class="mb-6" data-testid="hop-settings">
 	<div class="label">Hops</div>
 	<p class="mb-3 text-xs text-muted">
-		Your connection to a relay passes through other members’ devices first, each one knowing only the step before and after it. The relay sees the last member’s address, not yours. The
-		first member on the path does see your IP address, but not what you send or which relay it is for.
+		Your connection to a relay passes through other members’ devices first, each one knowing only the step before and after it. The relay sees the last member’s address, not yours.
+		{#if route !== 'hops'}
+			Here the hops themselves connect through Tor, so not even the first member on the path sees your IP address.
+		{:else}
+			The first member on the path does see your IP address, but not what you send or which relay it is for.
+		{/if}
 	</p>
 	{#if replaced}
-		<p class="mb-3 flex items-start gap-2 rounded-lg bg-bg-0 p-3 text-xs text-muted">
+		<p class="mb-3 flex items-start gap-2 rounded-lg bg-bg-0 p-3 text-xs text-muted" data-testid="hops-replaced">
 			<Icon name="info" size={14} class="shrink-0 text-secure" />
-			Your proxy is used in place of hops, and this device does not relay for others while a proxy is set: listing it would tell relays where it is.
+			Tor carries your connections to relays in place of hops. Call hops below still apply: calls go through members, over Tor.
 		</p>
 	{/if}
 	<div class="rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
@@ -82,7 +92,11 @@
 			<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={hops} onchange={setHops} disabled={busy || replaced} aria-label="Hops" data-testid="hops-slider" />
 			<span class="w-16 text-right font-mono text-sm" data-testid="hops-value">{hops === 0 ? 'Off' : `${hops} hop${hops === 1 ? '' : 's'}`}</span>
 		</div>
-		<p class="mt-2 text-xs {hops === 0 ? 'text-danger' : 'text-muted'}">{hopHint(hops)}</p>
+		{#if route === 'both' && hops === 0}
+			<p class="mt-2 text-xs text-muted">Off. Tor alone carries your connections.</p>
+		{:else}
+			<p class="mt-2 text-xs {hops === 0 ? 'text-danger' : 'text-muted'}">{hopHint(hops)}</p>
+		{/if}
 		{#if hop && !replaced}
 			<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-bg-0 px-3 py-2 text-xs" data-testid="hop-status">
 				<span><span class="font-semibold text-text">{hop.nodes}</span> <span class="text-muted">member{hop.nodes === 1 ? '' : 's'} relaying now</span></span>
@@ -106,15 +120,17 @@
 		{/if}
 	</div>
 
-	<div class="mt-3 rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
+	<div class="mt-3 rounded-xl border border-line p-4">
 		<div class="text-sm font-medium">Call hops</div>
 		<p class="mt-0.5 text-xs text-muted">Call audio and video take their own path through members to the relay carrying the call, usually a shorter one, because every hop adds delay.</p>
 		<div class="mt-2 flex items-center gap-3">
-			<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={callHops} onchange={setCallHops} disabled={busy || replaced} aria-label="Call hops" data-testid="call-hops-slider" />
+			<input type="range" min="0" max="10" step="1" class="flex-1 accent-accent" bind:value={callHops} onchange={setCallHops} disabled={busy} aria-label="Call hops" data-testid="call-hops-slider" />
 			<span class="w-16 text-right font-mono text-sm" data-testid="call-hops-value">{callHops === 0 ? 'Off' : `${callHops} hop${callHops === 1 ? '' : 's'}`}</span>
 		</div>
-		<p class="mt-2 text-xs {callHops === 0 ? 'text-danger' : 'text-muted'}">{callHopHint(callHops)}</p>
-		{#if hop && !replaced && prefs.callHops > 0 && hop.nodes < prefs.callHops}
+		<p class="mt-2 text-xs {callHops === 0 ? 'text-danger' : 'text-muted'}">
+			{route !== 'hops' && callHops === 0 ? 'Off. With Tor in use, calls are refused: they would show the relay your IP address.' : callHopHint(callHops)}
+		</p>
+		{#if hop && prefs.callHops > 0 && hop.nodes < prefs.callHops}
 			<p class="mt-2 text-xs text-danger">Calls need {prefs.callHops} other members relaying and there are {hop.nodes}. Until then calls are unavailable.</p>
 		{/if}
 	</div>
@@ -130,16 +146,18 @@
 		</div>
 	{/if}
 
-	<div class="mt-3 flex items-start gap-4 rounded-xl border border-line p-4 {replaced ? 'opacity-50' : ''}">
+	<div class="mt-3 flex items-start gap-4 rounded-xl border border-line p-4 {noNode ? 'opacity-50' : ''}">
 		<div class="flex-1">
 			<div class="text-sm font-medium">Relay for others</div>
 			<p class="mt-0.5 text-xs text-muted">
 				Carry other members’ connections on this device. You cannot read them, and your own traffic blends in with theirs. Relays you use will see this device’s IP address as a relaying
 				member.
 			</p>
-			{#if !prefs.relayForOthers}
+			{#if noNode}
+				<p class="mt-2 text-xs text-muted" data-testid="relay-paused">Paused while Tor is in use: a listed node would tell relays this device’s address.</p>
+			{:else if !prefs.relayForOthers}
 				<p class="mt-2 text-xs text-warn" data-testid="relay-off-warning">{RELAY_OFF_WARNING}</p>
-			{:else if hop && !replaced}
+			{:else if hop}
 				<p class="mt-2 text-xs {hop.listedAs && !hop.listingProblem ? 'text-muted' : 'text-warn'}" data-testid="node-listing">
 					{#if hop.listingProblem}
 						{hop.listingProblem}
@@ -156,6 +174,6 @@
 				</label>
 			{/if}
 		</div>
-		<Toggle label="Relay for others" checked={prefs.relayForOthers} disabled={busy || replaced} onchange={setRelaying} />
+		<Toggle label="Relay for others" checked={prefs.relayForOthers && !noNode} disabled={busy || noNode} onchange={setRelaying} />
 	</div>
 </section>

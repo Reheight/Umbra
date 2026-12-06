@@ -70,7 +70,7 @@ async fn link(existing: &Core, dir: &Path, name: &str, history: bool) -> Core {
     let dir = dir.to_owned();
     let name2 = name.to_owned();
     let new = tokio::spawn(async move {
-        Core::link(&dir, "test-pass-2", &code, &name2, None, umbra_core::Prefs::direct(), P, move |d| {
+        Core::link(&dir, "test-pass-2", &code, &name2, None, umbra_core::NetRoute::Hops, umbra_core::Prefs::direct(), P, move |d| {
             *shown2.try_lock().unwrap() = Some(d);
         })
         .await
@@ -207,7 +207,7 @@ async fn kicking_a_member_removes_every_device() {
 async fn bad_link_codes_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     for code in ["", "hello", "umbra-link:", "umbra-link:AAAA", "umbra://join/abc"] {
-        let r = Core::link(&dir.path().join("x"), "test-pass", code, "X", None, umbra_core::Prefs::direct(), P, |_| {}).await;
+        let r = Core::link(&dir.path().join("x"), "test-pass", code, "X", None, umbra_core::NetRoute::Hops, umbra_core::Prefs::direct(), P, |_| {}).await;
         assert!(r.is_err(), "{code:?} should be refused");
         assert!(!Core::profile_exists(&dir.path().join("x")), "nothing is created for {code:?}");
     }

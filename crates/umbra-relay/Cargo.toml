@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "umbra-relay"
 path = "src/main.rs"
 
+[features]
+default = ["onion"]
+# `--onion`: publish the relay as a Tor onion service (embedded Arti).
+onion = ["dep:umbra-tor"]
+
 [dependencies]
 umbra-proto.workspace = true
 umbra-crypto.workspace = true
@@ -37,3 +42,4 @@ webrtc-util = "0.17"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 async-trait = "0.1.92"
 thiserror.workspace = true
+umbra-tor = { path = "../umbra-tor", optional = true }

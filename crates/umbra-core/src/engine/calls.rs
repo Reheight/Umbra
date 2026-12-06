@@ -291,6 +291,10 @@ impl Core {
         let (_, relays) = self.conv_relays(conv).await?;
         let Some(net) = self.net() else { return Ok(CallServersDto::default()) };
         let path = self.call_path();
+        self.check_call_route(&path).await?;
+        // Media is UDP, which Tor does not carry: an onion relay cannot
+        // serve calls (and its name would be looked up in DNS).
+        let relays: Vec<String> = relays.into_iter().filter(|r| !umbra_net::is_onion_url(r)).collect();
         let asks = relays.iter().take(MAX_RELAYS).map(|r| {
             let net = net.clone();
             async move { (r.clone(), umbra_net::rt::timeout(Duration::from_secs(20), net.media_offer(r)).await) }
@@ -325,6 +329,19 @@ impl Core {
         Ok(out)
     }
 
+    /// With Tor in the route, call media must go through hops (over Tor):
+    /// sent directly it would show the relay the address Tor hides.
+    async fn check_call_route(&self, path: &Option<(umbra_net::hop::HopNet, usize)>) -> Result<()> {
+        if path.is_none() && self.inner.st.lock().await.profile.settings.route().uses_tor() {
+            return Err(CoreError::Net(
+                "calls can't go through Tor, and sent directly they would show the relay your address. \
+                 Set call hops above 0 in Settings, Privacy & network."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The stream labels of everyone in a conversation for a call secret, as
     /// `(label, member id)`, plus this device's own label first.
     pub async fn sfu_labels(&self, conv: &str, secret: &str) -> Result<(String, Vec<(String, String)>)> {
@@ -345,6 +362,9 @@ impl Core {
         // Only the community's own relays: a member must not be able to send
         // everyone's media, and with it their IP addresses, somewhere else.
         let relay = relays.iter().find(|r| same_relay(r, relay)).ok_or_else(|| CoreError::Denied("that relay is not one of this community's".into()))?;
+        if umbra_net::is_onion_url(relay) {
+            return Err(CoreError::Net("an onion relay cannot forward call media".into()));
+        }
         let secret: [u8; 32] = unhex(secret)?;
         let me = {
             let st = self.inner.st.lock().await;
@@ -356,6 +376,7 @@ impl Core {
         // Relayed candidates stay: they are the relay's own addresses.
         let offer = relay_only_sdp(offer);
         let path = self.call_path();
+        self.check_call_route(&path).await?;
         if let Some((hop, hops)) = &path {
             // Before anything is asked of the relay: is there a way to it?
             let short = hop.status().nodes < *hops;

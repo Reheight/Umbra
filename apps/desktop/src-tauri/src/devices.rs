@@ -49,12 +49,14 @@ pub async fn mark_read(s: State<'_, AppState>, conv: String, channel: String) ->
 /// digits to show while the other device's approval is pending; the command
 /// returns once the profile exists and is unlocked.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn link_device(
     s: State<'_, AppState>,
     passphrase: String,
     code: String,
     name: String,
     socks5: Option<String>,
+    route: Option<umbra_core::NetRoute>,
     prefs: Option<umbra_core::Prefs>,
     on_digits: Channel<String>,
 ) -> R<()> {
@@ -68,6 +70,7 @@ pub async fn link_device(
         &code,
         &name,
         socks5.as_deref(),
+        route.unwrap_or_default(),
         prefs.unwrap_or_default(),
         PassphraseParams::INTERACTIVE,
         move |d| {

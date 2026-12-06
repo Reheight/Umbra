@@ -5,6 +5,11 @@
 //! secrets, and the relay can start with Umbra and keep running while the
 //! profile is locked. The relay itself is the same code as the standalone
 //! `umbra-relay` binary.
+//!
+//! It can also be offered as a Tor onion service: reachable at a `.onion`
+//! address from anywhere, with no open port, no port forwarding, and no IP
+//! address shown to anyone. The onion key lives with Tor's state (`tor/`
+//! next to the profile), so the address stays the same between runs.
 
 use std::{
     collections::VecDeque,
@@ -35,6 +40,9 @@ pub enum Scope {
     Lan,
     /// Every interface, advertised at the public address (port forwarding or UPnP).
     Internet,
+    /// 127.0.0.1 only, published as a Tor onion service and advertised at
+    /// its `.onion` address. Nobody learns this computer's address.
+    Onion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +103,11 @@ impl HostConfig {
         if self.port == 0 || self.turn_port == 0 || self.sfu_port == 0 {
             return Err("ports must be between 1 and 65535".into());
         }
+        if self.scope == Scope::Onion && (self.turn || self.sfu) {
+            return Err("calls use UDP, which Tor cannot carry: TURN and the media forwarder would show callers this computer's address. \
+                        Turn them off for an onion relay (a community can list a second relay for calls)."
+                .into());
+        }
         if self.turn && self.sfu && self.turn_port == self.sfu_port {
             return Err("TURN and the media forwarder need different UDP ports".into());
         }
@@ -148,6 +161,20 @@ pub struct HostStatus {
     pub upnp: Option<String>,
     pub stats: Option<RelayStats>,
     pub log: Vec<LogLine>,
+    /// The onion service, when the relay is offered over Tor.
+    pub onion: Option<OnionStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnionStatus {
+    /// `….onion`, known after the first start.
+    pub address: Option<String>,
+    /// "off", "starting", "running", "degraded" or "down".
+    pub state: &'static str,
+    /// Tor's bootstrap progress, 0 to 100.
+    pub tor_progress: u8,
+    pub problem: Option<String>,
 }
 
 struct Running {
@@ -157,6 +184,8 @@ struct Running {
     started: u64,
     /// UPnP mappings to remove on stop.
     mapped: Vec<(igd_next::PortMappingProtocol, u16)>,
+    /// The onion service; dropping it takes the service down.
+    onion: Option<umbra_tor::OnionHost>,
 }
 
 /// What the relay was doing when the app last ran, kept next to its config
@@ -168,6 +197,9 @@ struct LastState {
     /// `None` before the first start or stop.
     running: Option<bool>,
     public_ip: Option<IpAddr>,
+    /// The onion service's address (`….onion`), once it has one. Named in
+    /// invites and cards even while the relay is stopped.
+    onion: Option<String>,
 }
 
 #[derive(Default)]
@@ -210,11 +242,17 @@ impl Inner {
             Scope::Computer => Some(Ipv4Addr::LOCALHOST.into()),
             Scope::Lan => lan_ip(),
             Scope::Internet => self.cfg.public_host.trim().parse::<IpAddr>().ok().or(self.public_ip),
+            // Never: an onion relay must not name this computer.
+            Scope::Onion => None,
         }
     }
 
     fn url(&self) -> Option<String> {
         let port = self.cfg.port;
+        if self.cfg.scope == Scope::Onion {
+            // Port 80 of the onion service: no port in the URL.
+            return self.last.onion.as_ref().map(|a| format!("http://{a}"));
+        }
         if self.cfg.scope == Scope::Internet && !self.cfg.public_host.trim().is_empty() {
             let h = self.cfg.public_host.trim();
             // A bare IPv6 address needs brackets in a URL.
@@ -230,6 +268,11 @@ impl Inner {
 pub use umbra_net::upnp::lan_ip;
 
 impl RelayHost {
+    /// Tor's directory: next to the relay's, shared with the profile.
+    fn tor_dir(&self) -> PathBuf {
+        self.dir.parent().map(|p| p.join("tor")).unwrap_or_else(|| self.dir.join("tor"))
+    }
+
     pub fn new(dir: PathBuf) -> Self {
         let cfg = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<HostConfig>(&b).ok()).unwrap_or_default();
         let last = std::fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice::<LastState>(&b).ok()).unwrap_or_default();
@@ -300,6 +343,19 @@ impl RelayHost {
             upnp: i.upnp.clone(),
             stats: i.run.as_ref().map(|r| r.relay.stats()),
             log: i.log.iter().cloned().collect(),
+            onion: (i.cfg.scope == Scope::Onion).then(|| {
+                let tor = umbra_tor::Tor::shared(&self.tor_dir()).ok().map(|t| t.status()).unwrap_or_default();
+                let (state, problem) = match i.run.as_ref().and_then(|r| r.onion.as_ref()) {
+                    None => ("off", None),
+                    Some(o) => match o.state() {
+                        (umbra_tor::OnionState::Running, _) => ("running", None),
+                        (umbra_tor::OnionState::Starting, p) => ("starting", p),
+                        (umbra_tor::OnionState::Degraded, p) => ("degraded", p),
+                        (umbra_tor::OnionState::Down, p) => ("down", p),
+                    },
+                };
+                OnionStatus { address: i.last.onion.clone(), state, tor_progress: tor.progress, problem: problem.or(tor.problem) }
+            }),
         }
     }
 
@@ -344,7 +400,8 @@ impl RelayHost {
         let cfg = i.cfg.clone();
         cfg.validate()?;
         std::fs::create_dir_all(&self.dir).map_err(e)?;
-        let bind_ip: IpAddr = if cfg.scope == Scope::Computer { Ipv4Addr::LOCALHOST.into() } else { Ipv4Addr::UNSPECIFIED.into() };
+        let bind_ip: IpAddr =
+            if matches!(cfg.scope, Scope::Computer | Scope::Onion) { Ipv4Addr::LOCALHOST.into() } else { Ipv4Addr::UNSPECIFIED.into() };
         let media_ip = if cfg.turn || cfg.sfu {
             Some(i.advertised_ip().ok_or(match cfg.scope {
                 Scope::Internet => "Calls need the public address: detect it or enter it first",
@@ -373,6 +430,9 @@ impl RelayHost {
             sfu,
             max_total_bytes: cfg.max_mb * 1024 * 1024,
             files: cfg.files,
+            // Listing a node makes the relay connect to it to check it: an
+            // onion relay must never connect out where a caller says.
+            nodes: cfg.scope != Scope::Onion,
             ..Default::default()
         })
         .map_err(e)?;
@@ -397,7 +457,28 @@ impl RelayHost {
         if cfg.sfu {
             i.log("info", format!("Media forwarder on UDP {}", cfg.sfu_port));
         }
-        let mut run = Running { relay, server, gc, started: now_ms(), mapped: vec![] };
+        let mut run = Running { relay, server, gc, started: now_ms(), mapped: vec![], onion: None };
+        if cfg.scope == Scope::Onion {
+            let host = umbra_tor::Tor::shared(&self.tor_dir())
+                .and_then(|t| t.host_onion(ONION_NICKNAME, SocketAddr::new(bind_ip, cfg.port), 80));
+            match host {
+                Ok(h) => {
+                    let addr = h.address().to_owned();
+                    if i.last.onion.as_deref() != Some(addr.as_str()) {
+                        i.log("info", format!("Onion address: {addr}"));
+                    }
+                    i.last.onion = Some(addr);
+                    i.log("info", "Publishing the onion service (Tor may take a minute to connect)");
+                    run.onion = Some(h);
+                }
+                Err(err) => {
+                    run.relay.shutdown().await;
+                    run.server.abort();
+                    run.gc.abort();
+                    return Err(err.to_string());
+                }
+            }
+        }
         if cfg.scope == Scope::Internet && cfg.upnp {
             map_ports(i, &cfg, &mut run).await;
         } else {
@@ -459,8 +540,13 @@ impl RelayHost {
     /// loop back to their own public address, so a failure from inside the
     /// network is not proof that it's unreachable from outside.
     pub async fn check(&self) -> Result<String, String> {
-        let url = self.inner.lock().await.url().ok_or("no address to check yet")?;
-        let r = umbra_net::relay::fetch_text(None, &format!("{url}/v1/info"), 4096).await;
+        let (url, onion) = {
+            let i = self.inner.lock().await;
+            (i.url().ok_or("no address to check yet")?, i.cfg.scope == Scope::Onion)
+        };
+        // An onion service is checked the way others reach it: through Tor.
+        let via = if onion { Some(umbra_tor::Tor::shared(&self.tor_dir()).map_err(e)?.proxy_url()) } else { None };
+        let r = umbra_net::relay::fetch_text(via.as_deref(), &format!("{url}/v1/info"), 4096).await;
         let mut i = self.inner.lock().await;
         match r {
             Ok(_) => {
@@ -469,7 +555,11 @@ impl RelayHost {
             }
             Err(err) => {
                 i.log("error", format!("Not reachable at {url}: {err}"));
-                Err(format!("Could not reach {url} ({err}). Routers often can't connect to their own public address, so ask someone outside your network to try."))
+                Err(if onion {
+                    format!("Could not reach {url} through Tor ({err}). A new onion service can take a few minutes to be published.")
+                } else {
+                    format!("Could not reach {url} ({err}). Routers often can't connect to their own public address, so ask someone outside your network to try.")
+                })
             }
         }
     }
@@ -504,8 +594,13 @@ fn scope_name(s: Scope) -> &'static str {
         Scope::Computer => "this computer only",
         Scope::Lan => "local network",
         Scope::Internet => "internet",
+        Scope::Onion => "Tor onion service",
     }
 }
+
+/// The onion service's name in Tor's key store: its key, and so its
+/// address, is kept under it.
+const ONION_NICKNAME: &str = "umbra-relay";
 
 /// The router, asked from this computer's local network address first (see
 /// [`umbra_net::upnp`]).
@@ -728,6 +823,33 @@ mod tests {
         assert!(HostConfig { public_host: "evil host/path".into(), ..Default::default() }.validate().is_err());
         assert!(HostConfig { policy_url: "javascript:x".into(), ..Default::default() }.validate().is_err());
         assert!(HostConfig { turn: true, sfu: true, turn_port: 7701, sfu_port: 7701, ..Default::default() }.validate().is_err());
+        // UDP cannot go through Tor: an onion relay with call services would
+        // show callers its address.
+        assert!(HostConfig { scope: Scope::Onion, turn: true, ..Default::default() }.validate().is_err());
+        assert!(HostConfig { scope: Scope::Onion, sfu: true, ..Default::default() }.validate().is_err());
+        assert!(HostConfig { scope: Scope::Onion, ..Default::default() }.validate().is_ok());
+    }
+
+    /// An onion relay is named by its onion address, never by an IP, and
+    /// keeps that name while stopped.
+    #[tokio::test]
+    async fn an_onion_relay_is_named_by_its_onion_address() {
+        let dir = std::env::temp_dir().join(format!("umbra-host-onion-{}", now_ms()));
+        let h = RelayHost::new(dir.clone());
+        h.save(HostConfig { scope: Scope::Onion, ..Default::default() }).await.unwrap();
+        assert_eq!(h.status().await.url, None, "no address before the service has a key");
+        {
+            let mut i = h.inner.lock().await;
+            i.public_ip = Some("203.0.113.5".parse().unwrap());
+            i.last.onion = Some("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion".into());
+            assert_eq!(i.advertised_ip(), None);
+            h.save_state(&mut i);
+        }
+        let again = RelayHost::new(dir.clone());
+        let s = again.status().await;
+        assert_eq!(s.url.as_deref(), Some("http://abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion"));
+        assert_eq!(s.onion.as_ref().map(|o| o.state), Some("off"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

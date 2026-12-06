@@ -14,8 +14,8 @@ umbra-crypto = { path = "crates/umbra-crypto" }
 umbra-proto = { path = "crates/umbra-proto" }
 umbra-ledger = { path = "crates/umbra-ledger" }
 umbra-store = { path = "crates/umbra-store" }
-umbra-net = { path = "crates/umbra-net" }
-umbra-core = { path = "crates/umbra-core" }
+umbra-net = { path = "crates/umbra-net", default-features = false }
+umbra-core = { path = "crates/umbra-core", default-features = false }
 umbra-auth = { path = "crates/umbra-auth" }
 
 openmls = { version = "=0.10.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }

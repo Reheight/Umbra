@@ -66,6 +66,11 @@ services:
       # relay forwards the web app to them (relays hosted from the desktop
       # app are plain http). Only the relay API, only to public addresses.
       - UMBRA_RELAY_GATEWAY=${UMBRA_RELAY_GATEWAY:-true}
+      # Also publish the relay as a Tor onion service (its .onion address is
+      # in the log at start). Tor's state, with the key that holds the
+      # address, is kept in the data volume. Turns off the hop-node directory.
+      - UMBRA_RELAY_ONION=${UMBRA_RELAY_ONION:-false}
+      - UMBRA_RELAY_TOR_DIR=/data/tor
       - RUST_LOG=${RUST_LOG:-info}
     ports:
       - "3478:3478/udp"

@@ -86,8 +86,27 @@
 	const SCOPES: [RelayScope, string, string, string][] = [
 		['computer', 'monitor', 'This computer', 'Only programs on this computer can connect. For testing, or several profiles side by side.'],
 		['lan', 'server', 'Local network', 'Devices on your Wi-Fi or LAN can connect. Nothing is opened on your router.'],
-		['internet', 'globe', 'Internet', 'Anyone can connect. Needs port forwarding on your router (or UPnP) and your public address.']
+		['internet', 'globe', 'Internet', 'Anyone can connect. Needs port forwarding on your router (or UPnP) and your public address.'],
+		['onion', 'shield', 'Tor onion service', 'Anyone with Tor can connect, at a .onion address. No open port, no router setup, and nobody learns your IP address.']
 	];
+
+	const onion = $derived(st?.onion ?? null);
+	const ONION_STATE: Record<string, [string, string]> = {
+		off: ['text-faint', 'Not published'],
+		starting: ['text-warn', 'Publishing on Tor…'],
+		running: ['text-ok', 'Reachable over Tor'],
+		degraded: ['text-warn', 'Reachable, recovering from a problem'],
+		down: ['text-danger', 'Not reachable right now']
+	};
+	// Calls cannot go through Tor: an onion relay runs without them.
+	function pickScope(v: RelayScope) {
+		cfg!.scope = v;
+		if (v === 'onion') {
+			cfg!.turn = false;
+			cfg!.sfu = false;
+			cfg!.upnp = false;
+		}
+	}
 
 	function uptime(ms: number): string {
 		const s = Math.floor((Date.now() - ms) / 1000);
@@ -128,6 +147,14 @@
 			{#if st.error}
 				<p class="mt-3 flex items-start gap-2 rounded-lg bg-danger/10 p-2.5 text-xs text-danger"><Icon name="alert" size={14} class="mt-px shrink-0" /> {st.error}</p>
 			{/if}
+			{#if onion && st.running}
+				<div class="mt-3 rounded-lg bg-bg-0 px-3 py-2 text-xs" data-testid="relay-onion-status">
+					<span class={ONION_STATE[onion.state][0]}>{ONION_STATE[onion.state][1]}</span>
+					{#if onion.state === 'starting' && onion.torProgress < 100}<span class="text-faint"> · Tor {onion.torProgress}%</span>{/if}
+					{#if onion.problem}<div class="mt-1 text-danger">{onion.problem}</div>{/if}
+					{#if onion.state === 'starting'}<div class="mt-1 text-faint">The first time can take a few minutes. Members reach it through Tor (in the desktop app, automatically).</div>{/if}
+				</div>
+			{/if}
 			{#if st.url}
 				<div class="mt-3 flex items-center gap-2 rounded-lg bg-bg-0 p-2 pl-3">
 					<span class="text-xs text-faint">Address</span>
@@ -152,7 +179,7 @@
 							<button class="btn py-1 text-xs" disabled={busy} onclick={check}><Icon name="check" size={13} /> Check reachability</button>
 						{/if}
 					</div>
-					{#if st.config.scope !== 'computer' && hop}
+					{#if (st.config.scope === 'lan' || st.config.scope === 'internet') && hop}
 						<!-- Members connect through each other on the hop port, which the relay check does not cover. -->
 						<p class="mt-2 flex items-start gap-1.5 text-xs {hop.listedAs && !hop.listingProblem ? 'text-muted' : 'text-warn'}" data-testid="relay-hop-port">
 							<Icon name={hop.listedAs && !hop.listingProblem ? 'check' : 'alert'} size={13} class="mt-px shrink-0" />
@@ -175,8 +202,14 @@
 		<section class="rounded-xl border border-warn/40 bg-warn/5 p-4 text-xs leading-relaxed">
 			<div class="mb-1.5 flex items-center gap-2 text-sm font-semibold text-warn"><Icon name="alert" size={15} /> Before you host</div>
 			<ul class="list-disc space-y-1 pl-4 text-muted">
+				{#if cfg.scope === 'onion'}
+				<li><b class="text-text">As an onion service it does not show your IP address</b> to the people using it, and the communities using it cannot locate it from the relay. Tor's onion services are well studied, but no system is perfect: a well-resourced adversary watching the network over time can sometimes locate one. Umbra's own Tor (Arti) is newer than the classic Tor daemon.</li>
+				<li><b class="text-text">No calls:</b> TURN and the media forwarder use UDP, which Tor cannot carry, so they are off. A community can list a second relay for calls.</li>
+				<li><b class="text-text">Only Tor users can reach it:</b> the desktop app does so by itself; the web edition cannot. Its .onion address stays the same between runs; the key that holds it is in the <span class="font-mono">tor</span> folder next to your profile.</li>
+				{:else}
 				<li><b class="text-text">It shows your IP address</b> to everyone whose app connects to it, and to anyone who sees which address a community uses.</li>
-				<li><b class="text-text">It links your address to those communities</b>, even when you use high-anonymity mode for your own connections. Someone hosting from home should assume the communities using the relay can find out roughly where it is.</li>
+				<li><b class="text-text">It links your address to those communities</b>, even when you use high-anonymity mode for your own connections. Someone hosting from home should assume the communities using the relay can find out roughly where it is. A Tor onion service avoids this.</li>
+				{/if}
 				<li><b class="text-text">It uses bandwidth and disk</b>: every message and file of the communities that use it passes through and is kept for the retention period (up to the storage cap).</li>
 				<li><b class="text-text">You are its operator.</b> It can only hold encrypted data it cannot read, but you are responsible for running it under your local law. Remove an envelope by ID below if you get a valid report.</li>
 			</ul>
@@ -185,12 +218,13 @@
 		<!-- Reach -->
 		<section>
 			<div class="label">Who can connect</div>
-			<div class="grid gap-2 sm:grid-cols-3">
+			<div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
 				{#each SCOPES as [v, icon, title, desc] (v)}
 					<button
 						class="flex flex-col justify-start rounded-lg border p-3 text-left transition {cfg.scope === v ? 'border-accent bg-accent/8' : 'border-line hover:border-bg-4'}"
-						onclick={() => (cfg!.scope = v)}
+						onclick={() => pickScope(v)}
 						aria-pressed={cfg.scope === v}
+						data-testid="relay-scope-{v}"
 					>
 						<div class="flex items-center gap-2 font-semibold"><Icon name={icon} size={15} class={cfg.scope === v ? 'text-accent' : 'text-faint'} /> {title}</div>
 						<div class="mt-1 text-xs text-muted">{desc}</div>
@@ -262,8 +296,8 @@
 		</section>
 
 		<!-- Calls -->
-		<section class="flex flex-col gap-2">
-			<div class="label">Calls</div>
+		<section class="flex flex-col gap-2 {cfg.scope === 'onion' ? 'pointer-events-none opacity-50' : ''}">
+			<div class="label">Calls{cfg.scope === 'onion' ? ' (not over Tor)' : ''}</div>
 			<div class="flex items-center gap-3 rounded-lg bg-bg-0 p-3">
 				<span class="min-w-0 flex-1">
 					<span class="block font-semibold">TURN server</span>
