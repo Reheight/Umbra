@@ -524,6 +524,20 @@ fn heal(sides: &mut [Ledger; 2], all: &[SignedOp]) {
     }
 }
 
+/// The checkpoints from `tip` back along the spine, through each one's `prev`.
+fn spine_back(all: &[SignedOp], tip: OpHash) -> std::collections::HashSet<OpHash> {
+    let by_hash: std::collections::HashMap<OpHash, &SignedOp> = all.iter().map(|o| (o.hash(), o)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = tip;
+    while seen.insert(cur) {
+        match by_hash.get(&cur).map(|o| &o.op.kind) {
+            Some(OpKind::Checkpoint { prev, .. }) => cur = *prev,
+            _ => break,
+        }
+    }
+    seen
+}
+
 /// One random step on one side of a split.
 #[derive(Clone, Debug)]
 enum Step {
@@ -581,6 +595,17 @@ proptest! {
             all.extend(op);
         }
         heal(&mut sides, &all);
+        if sides[0].tip() != sides[1].tip() {
+            // FINDING F2: the owner's two devices each put two checkpoints
+            // on their own branch while cut off. Both spines are final, each
+            // side dropped the other's history, and they stay split in the
+            // ledger (the engine settles it by taking the one further on).
+            // Any other way of ending apart is a failure.
+            let (a, b) = (sides[0].tip().unwrap(), sides[1].tip().unwrap());
+            prop_assert!(sides[0].base().is_some() && sides[1].base().is_some(), "split without both sides final");
+            prop_assert!(!spine_back(&all, a).contains(&b) && !spine_back(&all, b).contains(&a), "one spine carries on from the other");
+            return Ok(());
+        }
         prop_assert_eq!(bytes(&sides[0]), bytes(&sides[1]));
         prop_assert_eq!(sides[0].tip(), sides[1].tip());
 

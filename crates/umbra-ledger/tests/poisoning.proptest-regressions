@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 424eff9326647231f34e8a647eace9a8e24004ea0ed97bf213ee2ed2bc3af05b # shrinks to steps = [(false, Checkpoint), (false, Checkpoint)], seed = 1434322760224
+cc 25330e795238573e792531a77b45c27236e59470b91c9c63ad52e3ee0553a66b # shrinks to steps = [(false, Checkpoint), (true, Checkpoint), (true, Checkpoint), (false, Checkpoint)], seed = 31353110647973
