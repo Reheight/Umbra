@@ -814,6 +814,27 @@ pub fn autostart(app: &AppHandle) {
 mod tests {
     use super::*;
 
+    /// Starts `h` on a port the OS just reported free. Between finding the
+    /// port and binding it, another socket can take it (on Windows, often an
+    /// outgoing connection from a test running alongside), so a few fresh
+    /// ports are tried before giving up.
+    async fn start_on_a_free_port(h: &RelayHost) -> u16 {
+        let mut last = String::new();
+        for _ in 0..10 {
+            let port = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            h.save(HostConfig { port, ..Default::default() }).await.unwrap();
+            match h.start().await {
+                Ok(()) => return port,
+                Err(err) if err.contains("is not free") => last = err,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        panic!("no free port after 10 tries: {last}");
+    }
+
     #[test]
     fn rejects_bad_configs() {
         assert!(HostConfig::default().validate().is_ok());
@@ -885,12 +906,7 @@ mod tests {
     async fn starts_stops_and_restarts_on_this_computer() {
         let dir = std::env::temp_dir().join(format!("umbra-host-{}", now_ms()));
         let h = RelayHost::new(dir.clone());
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        h.save(HostConfig { port, ..Default::default() }).await.unwrap();
-        h.start().await.unwrap();
+        let port = start_on_a_free_port(&h).await;
         let s = h.status().await;
         assert!(s.running);
         assert_eq!(s.url.as_deref(), Some(format!("http://127.0.0.1:{port}").as_str()));
@@ -919,12 +935,7 @@ mod tests {
     async fn takedown_with_multibyte_whitespace_does_not_panic() {
         let dir = std::env::temp_dir().join(format!("umbra-host-a11-{}", now_ms()));
         let h = RelayHost::new(dir.clone());
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        h.save(HostConfig { port, ..Default::default() }).await.unwrap();
-        h.start().await.unwrap();
+        start_on_a_free_port(&h).await;
         // Byte 12 falls inside the ideographic space (bytes 11..14).
         let id = format!("{}\u{3000}{}", " ".repeat(11), "ab".repeat(32));
         assert_eq!(h.takedown(&id).await, Ok(false));

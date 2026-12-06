@@ -10,7 +10,14 @@
 #     publishes GitHub release vX.Y.Z with the installers and the web zip,
 #     and pushes the server images tagged X.Y.Z and latest;
 #   - every push to main replaces the "nightly" pre-release with that build,
-#     and pushes the server images tagged latest.
+#     and pushes the server images tagged latest;
+#   - running this workflow by hand with a tag (Actions > build > Run
+#     workflow, tag vX.Y.Z) builds that tag's source with this workflow and
+#     publishes its release: for a version tag whose own build failed.
+#
+# Only the highest version tag is marked as GitHub's latest release (which
+# the in-app updater reads) and gets the server images' latest tag, so a
+# release published late for an older version never replaces a newer one.
 #
 # With the TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) repository secrets set,
 # the Windows build also signs update packages, and version releases carry
@@ -24,13 +31,20 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Build and release this existing version tag (vX.Y.Z); leave empty for an ordinary build of the branch'
+        required: false
+        default: ''
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # The version tag being built: pushed, or given by hand. Empty otherwise.
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
 
 jobs:
   check:
@@ -38,6 +52,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -60,28 +76,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+        with:
+          ref: ${{ inputs.tag }}
+      # Versions tagged before the license checks existed (no deny.toml) are
+      # built as they were; everything since must pass them.
+      - name: License checks apply to this source
+        id: applies
+        run: |
+          if [ -f deny.toml ]; then echo "yes=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$TAG" ]; then echo "::notice::$TAG predates the license checks"; echo "yes=false" >> "$GITHUB_OUTPUT"
+          else echo "::error::deny.toml is missing"; exit 1; fi
+      - if: steps.applies.outputs.yes == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.applies.outputs.yes == 'true'
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-about
-      - uses: actions/setup-node@v7
+      - if: steps.applies.outputs.yes == 'true'
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci --ignore-scripts
+      - if: steps.applies.outputs.yes == 'true'
+        run: npm ci --ignore-scripts
         working-directory: apps/desktop
       # Every shipped crate must carry a license allowed in deny.toml.
-      - run: cargo deny check licenses
-      - run: cargo deny --manifest-path apps/desktop/voice/Cargo.toml --all-features check licenses
+      - if: steps.applies.outputs.yes == 'true'
+        run: cargo deny check licenses
+      - if: steps.applies.outputs.yes == 'true'
+        run: cargo deny --manifest-path apps/desktop/voice/Cargo.toml --all-features check licenses
       # THIRD_PARTY_NOTICES.md must match the dependencies being shipped.
-      - run: node scripts/third-party-notices.mjs --check
+      - if: steps.applies.outputs.yes == 'true'
+        run: node scripts/third-party-notices.mjs --check
 
   web:
     name: Web edition
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -110,7 +145,11 @@ jobs:
         run: |
           v=$(node -p "require('./apps/desktop/package.json').version")
           mkdir -p dist
-          cp LICENSE.md THIRD_PARTY_NOTICES.md apps/desktop/build-web/
+          # Older version tags may predate THIRD_PARTY_NOTICES.md.
+          for f in LICENSE.md THIRD_PARTY_NOTICES.md; do
+            if [ -f "$f" ]; then cp "$f" apps/desktop/build-web/
+            elif [ -z "$TAG" ] || [ -f deny.toml ]; then echo "::error::$f is missing"; exit 1; fi
+          done
           (cd apps/desktop/build-web && zip -qr "../../../dist/umbra-web-$v.zip" .)
       - uses: actions/upload-artifact@v7
         with:
@@ -122,6 +161,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           # `npm run build` (Tauri's beforeBuildCommand) builds voice
@@ -157,7 +198,7 @@ jobs:
   release:
     name: GitHub release
     needs: [check, licenses, web, windows]
-    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    if: (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')) || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -166,6 +207,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -176,12 +219,15 @@ jobs:
           mkdir upload
           find artifacts -type f -exec mv -t upload {} +
           rm -rf artifacts && mv upload artifacts
-          cp LICENSE.md THIRD_PARTY_NOTICES.md artifacts/
+          for f in LICENSE.md THIRD_PARTY_NOTICES.md; do
+            if [ -f "$f" ]; then cp "$f" artifacts/
+            elif [ -z "$TAG" ] || [ -f deny.toml ]; then echo "::error::$f is missing"; exit 1; fi
+          done
           ls -l artifacts
       - name: Version release (vX.Y.Z)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.TAG != ''
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="$TAG"
           v="${tag#v}"
           app=$(node -p "require('./apps/desktop/package.json').version")
           if [ "$v" != "$app" ]; then
@@ -198,9 +244,13 @@ jobs:
                   '{version: $v, notes: "See the release notes on GitHub.", pub_date: $date,
                     platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' > artifacts/latest.json
           fi
-          gh release create "$tag" artifacts/* --title "Umbra $v" --generate-notes --verify-tag
+          # GitHub's "latest" release is the highest version, not the newest.
+          top=$(gh api "repos/${GH_REPO}/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          latest=$([ "$tag" = "$top" ] && echo true || echo false)
+          echo "highest version tag: $top; $tag latest: $latest"
+          gh release create "$tag" artifacts/* --title "Umbra $v" --generate-notes --verify-tag --latest="$latest"
       - name: Nightly pre-release (main)
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           gh release delete nightly --cleanup-tag --yes || true
           gh release create nightly artifacts/* --prerelease --target "$GITHUB_SHA" \
@@ -214,18 +264,28 @@ jobs:
       contents: read
       packages: write
     env:
-      PUSH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      PUSH: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: docker/setup-buildx-action@v4
       - name: Image name and tags (registry names must be lowercase)
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            v="${GITHUB_REF_NAME#v}"
-            echo "RELAY_TAGS=$image/relay:$v,$image/relay:latest" >> "$GITHUB_ENV"
-            echo "WEB_TAGS=$image/web:$v,$image/web:latest" >> "$GITHUB_ENV"
+          if [ -n "$TAG" ]; then
+            v="${TAG#v}"
+            # latest only for the highest version tag (see the release job).
+            top=$(gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+            if [ "$TAG" = "$top" ]; then
+              echo "RELAY_TAGS=$image/relay:$v,$image/relay:latest" >> "$GITHUB_ENV"
+              echo "WEB_TAGS=$image/web:$v,$image/web:latest" >> "$GITHUB_ENV"
+            else
+              echo "RELAY_TAGS=$image/relay:$v" >> "$GITHUB_ENV"
+              echo "WEB_TAGS=$image/web:$v" >> "$GITHUB_ENV"
+            fi
           else
             echo "RELAY_TAGS=$image/relay:latest" >> "$GITHUB_ENV"
             echo "WEB_TAGS=$image/web:latest" >> "$GITHUB_ENV"
