@@ -438,7 +438,7 @@ impl Core {
                 st.profile.display_name = clean_name(&display_name);
                 st.profile.settings.relays = relays;
                 st.profile.settings.linked_personas = linked_personas;
-                self.inner.store.put("profile", &st.profile)?;
+                super::save_profile(&self.inner.store, &st.profile)?;
                 self.emit(CoreEvent::ProfileChanged);
                 if relays_changed {
                     let core = self.clone();
@@ -1106,7 +1106,7 @@ impl Core {
             // How this device connects is its own choice, not the other's.
             settings.socks5 = socks5.map(str::to_owned);
             settings.route = Some(route);
-            store.put("profile", &Profile { display_name: clean_name(&bundle.display_name), settings })?;
+            super::save_profile(&store, &Profile { display_name: clean_name(&bundle.display_name), settings })?;
             store.put_raw("prefs", &serde_json::to_vec(&prefs).expect("serializable"))?;
             let now = now_ms();
             let me = DeviceEntry { id: device, name, created: now, legacy_leaf: false, revoked: false, updated: now };

@@ -176,10 +176,100 @@ pub fn parse_blocklist(text: &str) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// Stored with postcard under "profile", in the layout 0.3.2 and earlier
+/// wrote ([`Settings`]' binary form leaves out the route), so older versions
+/// still read it. The route, device-local, is stored on its own as JSON
+/// under "route" (see [`save_profile`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Profile {
     display_name: String,
     settings: Settings,
+}
+
+/// A profile as written by development builds between the route's arrival
+/// and the fix to its storage: `route` sat inside the settings, after
+/// `socks5`, which older versions cannot read.
+#[derive(Deserialize)]
+struct InterimProfile {
+    display_name: String,
+    relays: Vec<String>,
+    anonymity: Anonymity,
+    socks5: Option<String>,
+    route: Option<NetRoute>,
+    p2p_bootstrap: Vec<String>,
+    linked_personas: bool,
+    ice_servers: Vec<String>,
+}
+
+fn save_profile(store: &Store, p: &Profile) -> Result<()> {
+    store.put("profile", p)?;
+    store.put_raw(
+        "route",
+        &serde_json::to_vec(&p.settings.route).expect("serializable"),
+    )?;
+    Ok(())
+}
+
+/// Reads the stored profile. With a stored route it was written by
+/// [`save_profile`]. Without, it is from 0.3.2 or earlier, or from an
+/// interim development build; either way it is rewritten in the current
+/// form.
+fn load_profile(store: &Store) -> Result<Profile> {
+    let raw = store.get_raw("profile")?.ok_or(CoreError::NoProfile)?;
+    let enc = |e: String| CoreError::from(umbra_store::StoreError::Encoding(e));
+    if let Some(route) = store.get_raw("route")? {
+        let mut p: Profile = postcard::from_bytes(&raw).map_err(|e| enc(e.to_string()))?;
+        p.settings.route = serde_json::from_slice(&route).unwrap_or(None);
+        return Ok(p);
+    }
+    let p = decode_legacy_profile(&raw).map_err(enc)?;
+    save_profile(store, &p)?;
+    Ok(p)
+}
+
+/// A profile stored without a route: the 0.3.2 layout, or the interim one.
+/// A layout counts only if it accounts for every byte and every string in
+/// it is free of control characters (relay and server addresses, a name):
+/// that tells the two apart.
+fn decode_legacy_profile(raw: &[u8]) -> std::result::Result<Profile, String> {
+    fn clean(s: &str) -> bool {
+        !s.chars().any(char::is_control)
+    }
+    fn plausible(p: &Profile) -> bool {
+        let s = &p.settings;
+        clean(&p.display_name)
+            && s.relays
+                .iter()
+                .chain(&s.p2p_bootstrap)
+                .chain(&s.ice_servers)
+                .all(|x| clean(x))
+            && s.socks5.as_deref().is_none_or(clean)
+    }
+    if let Ok((p, rest)) = postcard::take_from_bytes::<Profile>(raw)
+        && rest.is_empty()
+        && plausible(&p)
+    {
+        return Ok(p);
+    }
+    if let Ok((i, rest)) = postcard::take_from_bytes::<InterimProfile>(raw) {
+        let p = Profile {
+            display_name: i.display_name,
+            settings: Settings {
+                relays: i.relays,
+                anonymity: i.anonymity,
+                socks5: i.socks5,
+                route: i.route,
+                p2p_bootstrap: i.p2p_bootstrap,
+                linked_personas: i.linked_personas,
+                ice_servers: i.ice_servers,
+            },
+        };
+        if rest.is_empty() && plausible(&p) {
+            return Ok(p);
+        }
+    }
+    // The 0.3.2 layout's error says more.
+    postcard::from_bytes::<Profile>(raw).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -447,7 +537,7 @@ impl Core {
         Store::prepare_dir(data_dir).map_err(|e| CoreError::BadInput(e.to_string()))?;
         let store = Store::open(&db_path(data_dir), passphrase, params)?;
         store.put_raw("root", root.as_bytes())?;
-        store.put("profile", &Profile { display_name: clean_name(display_name), settings })?;
+        save_profile(&store, &Profile { display_name: clean_name(display_name), settings })?;
         store.put_raw("prefs", &serde_json::to_vec(&clean_prefs(prefs)).map_err(|e| CoreError::BadInput(e.to_string()))?)?;
         let mnemonic = root.mnemonic().to_string();
         drop(store);
@@ -487,7 +577,7 @@ impl Core {
             .try_into()
             .map_err(|_| CoreError::NotFound("root secret"))?;
         let root = RootSecret::from_bytes(root_bytes);
-        let profile: Profile = store.get("profile")?.ok_or(CoreError::NoProfile)?;
+        let profile = load_profile(&store)?;
         // MLS state is one row per key. A profile from an older version, or
         // one just restored from a backup, still has it as a single value:
         // move it into rows once.
@@ -2716,7 +2806,7 @@ impl Core {
     pub async fn set_display_name(&self, name: &str) -> Result<()> {
         let mut st = self.inner.st.lock().await;
         st.profile.display_name = clean_name(name);
-        self.inner.store.put("profile", &st.profile)?;
+        save_profile(&self.inner.store, &st.profile)?;
         self.sync_profile(&st.profile);
         Ok(())
     }
@@ -2729,7 +2819,7 @@ impl Core {
         {
             let mut st = self.inner.st.lock().await;
             st.profile.settings = s;
-            self.inner.store.put("profile", &st.profile)?;
+            save_profile(&self.inner.store, &st.profile)?;
             self.sync_profile(&st.profile);
         }
         self.restart_net().await
@@ -4333,5 +4423,202 @@ mod lock_tests {
         });
         umbra_net::rt::sleep(Duration::from_millis(50)).await;
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod profile_layout_tests {
+    use super::*;
+
+    /// `Settings` and `Profile` exactly as 0.3.2 and earlier stored them.
+    #[derive(Serialize)]
+    struct OldSettings {
+        relays: Vec<String>,
+        anonymity: Anonymity,
+        socks5: Option<String>,
+        p2p_bootstrap: Vec<String>,
+        linked_personas: bool,
+        ice_servers: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct OldProfile {
+        display_name: String,
+        settings: OldSettings,
+    }
+    /// What the interim development builds stored.
+    #[derive(Serialize)]
+    struct Interim {
+        display_name: String,
+        relays: Vec<String>,
+        anonymity: Anonymity,
+        socks5: Option<String>,
+        route: Option<NetRoute>,
+        p2p_bootstrap: Vec<String>,
+        linked_personas: bool,
+        ice_servers: Vec<String>,
+    }
+
+    fn old(socks5: Option<&str>, ice: &[&str]) -> OldProfile {
+        OldProfile {
+            display_name: "ada".into(),
+            settings: OldSettings {
+                relays: vec![
+                    "http://relay.example:7700".into(),
+                    "http://abc.onion".into(),
+                ],
+                anonymity: Anonymity::Standard,
+                socks5: socks5.map(Into::into),
+                p2p_bootstrap: vec![],
+                linked_personas: true,
+                ice_servers: ice.iter().map(|s| s.to_string()).collect(),
+            },
+        }
+    }
+
+    /// The unlock error users saw ("Hit the end of buffer"): a profile from
+    /// 0.3.2 must still read, with the route it implies.
+    #[test]
+    fn a_profile_from_0_3_2_still_reads() {
+        for (socks5, ice, route) in [
+            (None, &[][..], NetRoute::Hops),
+            (
+                Some("socks5h://127.0.0.1:9050"),
+                &["stun:stun.example:3478"][..],
+                NetRoute::Tor,
+            ),
+            (None, &["turn:a", "turn:b"][..], NetRoute::Hops),
+        ] {
+            let bytes = postcard::to_stdvec(&old(socks5, ice)).unwrap();
+            let p = decode_legacy_profile(&bytes).unwrap();
+            assert_eq!(p.display_name, "ada");
+            assert_eq!(p.settings.relays.len(), 2);
+            assert_eq!(p.settings.socks5.as_deref(), socks5);
+            assert!(p.settings.linked_personas);
+            assert_eq!(p.settings.ice_servers, ice);
+            assert_eq!(p.settings.route, None);
+            assert_eq!(p.settings.route(), route);
+        }
+    }
+
+    /// What the fixed code stores under "profile" is byte for byte what
+    /// 0.3.2 stored, so going back a version still works; the route is kept
+    /// next to it.
+    #[tokio::test]
+    async fn the_route_is_kept_beside_a_profile_older_versions_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings {
+            relays: vec!["http://127.0.0.1:9".into()],
+            ice_servers: vec!["stun:x".into()],
+            ..Default::default()
+        };
+        settings.route = Some(NetRoute::Both);
+        let (core, _) = Core::create_with(
+            &dir.path().join("p"),
+            "test-pass",
+            "bo",
+            settings.clone(),
+            Prefs::direct(),
+            PassphraseParams::TEST,
+        )
+        .await
+        .unwrap();
+        let store = &core.inner.store;
+        let was = OldProfile {
+            display_name: "bo".into(),
+            settings: OldSettings {
+                relays: settings.relays.clone(),
+                anonymity: settings.anonymity,
+                socks5: None,
+                p2p_bootstrap: vec![],
+                linked_personas: false,
+                ice_servers: settings.ice_servers.clone(),
+            },
+        };
+        assert_eq!(
+            store.get_raw("profile").unwrap().unwrap(),
+            postcard::to_stdvec(&was).unwrap()
+        );
+        assert_eq!(
+            load_profile(store).unwrap().settings.route,
+            Some(NetRoute::Both)
+        );
+
+        // A 0.3.2 profile (no stored route) is read and then stored anew.
+        store
+            .put("profile", &old(Some("socks5h://127.0.0.1:9050"), &[]))
+            .unwrap();
+        store.delete("route").unwrap();
+        let p = load_profile(store).unwrap();
+        assert_eq!(p.settings.route, None);
+        assert_eq!(p.settings.route(), NetRoute::Tor);
+        assert!(store.get_raw("route").unwrap().is_some());
+        assert_eq!(
+            load_profile(store).unwrap().settings.socks5,
+            p.settings.socks5
+        );
+        core.shutdown();
+    }
+
+    /// Device links send `Settings` on its own: its binary form is 0.3.2's.
+    #[test]
+    fn settings_binary_form_is_unchanged() {
+        let o = old(Some("socks5h://127.0.0.1:9150"), &["stun:x"]).settings;
+        let s = Settings {
+            relays: o.relays.clone(),
+            anonymity: o.anonymity,
+            socks5: o.socks5.clone(),
+            route: Some(NetRoute::Both),
+            p2p_bootstrap: vec![],
+            linked_personas: true,
+            ice_servers: o.ice_servers.clone(),
+        };
+        assert_eq!(
+            postcard::to_stdvec(&s).unwrap(),
+            postcard::to_stdvec(&o).unwrap()
+        );
+        let back: Settings = postcard::from_bytes(&postcard::to_stdvec(&o).unwrap()).unwrap();
+        assert_eq!(back.route, None);
+        assert_eq!(back.socks5, o.socks5);
+        // JSON, the app's API, carries the route.
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["route"], "both");
+        assert_eq!(json["iceServers"][0], "stun:x");
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(back.route, Some(NetRoute::Both));
+        // And JSON from before routes still reads.
+        let back: Settings =
+            serde_json::from_str(r#"{"relays":[],"anonymity":"high","socks5":null,"p2pBootstrap":[],"linkedPersonas":false,"iceServers":[]}"#).unwrap();
+        assert_eq!(back.route, None);
+    }
+
+    #[test]
+    fn an_interim_profile_still_reads() {
+        for (route, p2p, ice) in [
+            (Some(NetRoute::Both), vec![], vec![]),
+            (
+                Some(NetRoute::Hops),
+                vec!["tcp://1.2.3.4:5".to_string()],
+                vec!["stun:x".to_string()],
+            ),
+            (None, vec![], vec!["turn:y".to_string()]),
+            (Some(NetRoute::Tor), vec![], vec![]),
+        ] {
+            let i = Interim {
+                display_name: "cy".into(),
+                relays: vec!["http://r:1".into()],
+                anonymity: Anonymity::High,
+                socks5: None,
+                route,
+                p2p_bootstrap: p2p.clone(),
+                linked_personas: false,
+                ice_servers: ice.clone(),
+            };
+            let p = decode_legacy_profile(&postcard::to_stdvec(&i).unwrap()).unwrap();
+            assert_eq!(p.display_name, "cy");
+            assert_eq!(p.settings.route, route);
+            assert_eq!(p.settings.anonymity, Anonymity::High);
+            assert_eq!(p.settings.p2p_bootstrap, p2p);
+            assert_eq!(p.settings.ice_servers, ice);
+        }
     }
 }

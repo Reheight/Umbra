@@ -55,8 +55,13 @@ impl NetRoute {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Network settings. In JSON (the app's API) every field is named. In the
+/// binary form a profile is stored and a device link is sent in (postcard,
+/// where fields go by position), it keeps exactly the fields it had before
+/// [`Settings::route`] existed, so profiles and devices from older versions
+/// still read it: the route is device-local and stored next to it (see the
+/// engine's `Profile`).
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub relays: Vec<String>,
     pub anonymity: Anonymity,
@@ -65,7 +70,6 @@ pub struct Settings {
     /// "everything through this proxy", which is [`NetRoute::Tor`].
     pub socks5: Option<String>,
     /// See [`Settings::route`]. `None` in profiles saved before routes.
-    #[serde(default)]
     pub route: Option<NetRoute>,
     pub p2p_bootstrap: Vec<String>,
     /// Use the same persona in every community (default: unlinkable personas).
@@ -86,6 +90,89 @@ impl Default for Settings {
             // No third-party STUN by default: it would reveal call activity and
             // IPs to an outside operator. Communities run their own STUN/TURN.
             ice_servers: vec![],
+        }
+    }
+}
+
+/// [`Settings`] as JSON.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsJson {
+    relays: Vec<String>,
+    anonymity: Anonymity,
+    socks5: Option<String>,
+    #[serde(default)]
+    route: Option<NetRoute>,
+    p2p_bootstrap: Vec<String>,
+    linked_personas: bool,
+    ice_servers: Vec<String>,
+}
+
+/// [`Settings`] in binary form: the layout of 0.3.2 and earlier. Never add,
+/// remove or reorder fields here; postcard would misread every stored
+/// profile.
+#[derive(Serialize, Deserialize)]
+struct SettingsBin {
+    relays: Vec<String>,
+    anonymity: Anonymity,
+    socks5: Option<String>,
+    p2p_bootstrap: Vec<String>,
+    linked_personas: bool,
+    ice_servers: Vec<String>,
+}
+
+impl Serialize for Settings {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        let s = self.clone();
+        if ser.is_human_readable() {
+            SettingsJson {
+                relays: s.relays,
+                anonymity: s.anonymity,
+                socks5: s.socks5,
+                route: s.route,
+                p2p_bootstrap: s.p2p_bootstrap,
+                linked_personas: s.linked_personas,
+                ice_servers: s.ice_servers,
+            }
+            .serialize(ser)
+        } else {
+            SettingsBin {
+                relays: s.relays,
+                anonymity: s.anonymity,
+                socks5: s.socks5,
+                p2p_bootstrap: s.p2p_bootstrap,
+                linked_personas: s.linked_personas,
+                ice_servers: s.ice_servers,
+            }
+            .serialize(ser)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        if de.is_human_readable() {
+            let s = SettingsJson::deserialize(de)?;
+            Ok(Settings {
+                relays: s.relays,
+                anonymity: s.anonymity,
+                socks5: s.socks5,
+                route: s.route,
+                p2p_bootstrap: s.p2p_bootstrap,
+                linked_personas: s.linked_personas,
+                ice_servers: s.ice_servers,
+            })
+        } else {
+            let s = SettingsBin::deserialize(de)?;
+            Ok(Settings {
+                relays: s.relays,
+                anonymity: s.anonymity,
+                socks5: s.socks5,
+                route: None,
+                p2p_bootstrap: s.p2p_bootstrap,
+                linked_personas: s.linked_personas,
+                ice_servers: s.ice_servers,
+            })
         }
     }
 }
