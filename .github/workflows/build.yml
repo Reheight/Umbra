@@ -209,9 +209,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+      # Only the app's own artifacts (umbra-web, umbra-windows): the image
+      # builds' records (*.dockerbuild) stay on the run, not in the release.
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: umbra-*
           merge-multiple: true
       # Flattened, since the Windows artifact keeps msi/ and nsis/ folders.
       - name: Files to publish
