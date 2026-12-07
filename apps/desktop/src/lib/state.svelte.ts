@@ -342,7 +342,10 @@ export class App {
 			.catch(() => {});
 	}
 
-	async updatePrefs(prefs: Prefs) {
+	async updatePrefs(next: Prefs) {
+		// A plain copy: parts of it may come from the reactive profile, and
+		// the web edition's worker can't be sent Svelte's proxies.
+		const prefs = $state.snapshot(next) as Prefs;
 		const ok = await this.try(async () => {
 			await this.call('update_prefs', { prefs });
 			return true;
