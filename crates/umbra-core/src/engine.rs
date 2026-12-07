@@ -779,6 +779,9 @@ impl Core {
         // network traffic) whenever the profile might need it: to route
         // through, or for an onion relay.
         let builtin = match (&blocked, &custom) {
+            // A browser runs no Tor of its own (in Tor Browser, the page is
+            // already inside Tor).
+            _ if cfg!(target_arch = "wasm32") => None,
             (None, None) => match self.builtin_tor() {
                 Ok(t) => Some(t),
                 Err(e) if route.uses_tor() => {
@@ -809,6 +812,7 @@ impl Core {
             NetRoute::Hops => (prefs.hops, prefs.call_hops, prefs.relay_for_others),
             NetRoute::Tor => (0, prefs.call_hops, false),
             NetRoute::Both => (prefs.hops, prefs.call_hops, false),
+            NetRoute::Gateway => (0, 0, false),
         };
         let want = (blocked.is_none() && (route.uses_tor() || settings.anonymity != Anonymity::High) && (hops > 0 || call_hops > 0 || relay_for_others))
             .then(|| HopKey { hops, call_hops, relay_for_others, port: prefs.node_port, tor: tor_url.clone(), over_tor });
@@ -850,19 +854,24 @@ impl Core {
         // else (hops route, 0 hops) directly.
         let socks5 = match route {
             _ if blocked.is_some() => None,
-            NetRoute::Hops => hop_proxy,
+            NetRoute::Hops | NetRoute::Gateway => hop_proxy,
             NetRoute::Tor => tor_url.clone(),
             NetRoute::Both => hop_proxy.or_else(|| tor_url.clone()),
         };
-        if route.uses_tor() && socks5.is_none() && blocked.is_none() {
+        if route.uses_tor() && socks5.is_none() && blocked.is_none() && !cfg!(target_arch = "wasm32") {
             blocked = Some("Tor is not available".into());
         }
+        // Web edition: every relay through the site's gateway, or only the
+        // plain-http ones the page could not open itself. Set before any
+        // relay client below is made.
+        umbra_net::relay::set_gateway_all(route == NetRoute::Gateway);
         if let Some(why) = &blocked {
             self.emit(CoreEvent::Notice { level: "error", text: format!("Umbra is offline: {why}") });
         }
         // Direct peer-to-peer (gossip, LAN discovery) shows this device's
         // address to other members, so it never starts on its own.
-        let cfg = NetConfig { socks5, onion_proxy: tor_url, p2p: false, p2p_bootstrap: vec![], blocked };
+        let inside_tor = cfg!(target_arch = "wasm32") && route == NetRoute::Tor;
+        let cfg = NetConfig { socks5, onion_proxy: tor_url, inside_tor, p2p: false, p2p_bootstrap: vec![], blocked };
         let weak = Arc::downgrade(&self.inner);
         let cursors: CursorFn = Arc::new(move |relay: &str, mb: &MailboxId| {
             weak.upgrade().and_then(|i| i.store.cursor(relay, mb).ok()).unwrap_or(0)
@@ -2890,6 +2899,8 @@ impl Core {
         let with_hops = hop.as_ref().is_some_and(|h| h.hops > 0);
         let path = match &net {
             Some(n) if n.blocked().is_some() => "blocked",
+            _ if cfg!(target_arch = "wasm32") && route == NetRoute::Gateway => "gateway",
+            _ if cfg!(target_arch = "wasm32") && route == NetRoute::Tor => "torBrowser",
             _ if with_hops && route == NetRoute::Both => "torHops",
             _ if with_hops => "hops",
             Some(n) if n.config().socks5.is_some() && custom => "proxy",
@@ -4079,12 +4090,28 @@ fn net_blocked(s: &Settings) -> Option<String> {
     {
         return Some(format!("the proxy setting cannot be used ({e}). Fix it in Settings."));
     }
-    if s.anonymity == Anonymity::High && !s.route().uses_tor() {
-        return Some("High anonymity needs Tor. Choose \"Tor\" or \"Tor + hops\" in Settings.".into());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if s.anonymity == Anonymity::High && !s.route().uses_tor() {
+            return Some("High anonymity needs Tor. Choose \"Tor\" or \"Tor + hops\" in Settings.".into());
+        }
+        if s.route() == NetRoute::Gateway {
+            return Some("that route is the web edition's. Choose another in Settings.".into());
+        }
     }
+    // In a browser, Tor is the browser's own: the page is open in Tor
+    // Browser, which carries everything it fetches. There are no hops.
     #[cfg(target_arch = "wasm32")]
-    if s.route().uses_tor() {
-        return Some("a browser cannot use Tor. Choose another route in Settings, or use the desktop app.".into());
+    {
+        if s.anonymity == Anonymity::High && s.route() != NetRoute::Tor {
+            return Some("High anonymity needs Tor. Open Umbra in Tor Browser and choose \"Tor Browser\" in Settings.".into());
+        }
+        if s.route() == NetRoute::Both {
+            return Some("a browser cannot add hops after Tor. Choose another route in Settings, or use the desktop app.".into());
+        }
+        if s.custom_proxy().is_some() {
+            return Some("a browser cannot use a proxy. Clear it in Settings, or use the desktop app.".into());
+        }
     }
     None
 }

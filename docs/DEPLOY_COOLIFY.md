@@ -32,7 +32,7 @@ The domain must be **https**. Browsers only give the web edition its storage and
 | `UMBRA_RELAY_POLICY_URL` | empty | Link to your content and abuse policy |
 | `UMBRA_RELAY_ADMIN_TOKEN` | empty (off) | Bearer token for `DELETE /v1/admin/blob/<envelope id>` (takedowns) |
 | `UMBRA_RELAY_TRUSTED_PROXIES` | private ranges | Proxies whose `X-Forwarded-For` is believed (see below) |
-| `UMBRA_RELAY_GATEWAY` | `true` | Forward the web app to plain `http://` relays (such as relays hosted from the desktop app), which an https page cannot open itself. Only the relay API, only to public addresses |
+| `UMBRA_RELAY_GATEWAY` | `true` | Forward the web app to other relays: plain `http://` ones (such as relays hosted from the desktop app), which an https page cannot open itself, and, for users who choose the "Through this site" route, `https://` ones too (over TLS, certificates checked). Only the relay API, only to public addresses. The far relays see this server's address instead of the user's |
 | `UMBRA_RELAY_TURN_MIN_PORT` / `_MAX_PORT` | `49152` / `49407` | UDP range TURN relays from; it is published on the host as well |
 
 The relay logs the address it uses at startup (`public address found by STUN`). If no STUN server answers, for example because outgoing UDP is blocked, it still starts and serves messages, but calls through TURN and the media forwarder stay off until you set `UMBRA_RELAY_PUBLIC_IP`.
@@ -82,7 +82,7 @@ The relay only uses the client address for `/v1/ip` (a "what is my IP" helper) a
 
 ## What web edition users should know
 
-- **Their IP address is visible to the relay.** The desktop app routes relay traffic through a circuit of other members' devices. A browser cannot open the raw connections that needs. Users who need that protection should use the desktop app.
+- **By default their IP address is visible to the relays they use.** The desktop app routes relay traffic through a circuit of other members' devices or Tor. A browser cannot open the raw connections that needs. Instead, web users can send every relay connection through this server ("Through this site": the relays see the server, and **this server sees their address and which relays they use**), or open the app in Tor Browser and choose "Tor Browser". Users who need more should use the desktop app.
 - **The server delivers the app's code on every visit.** Whoever controls the server could serve a changed app. Desktop installs are signed and update only when the user accepts.
 - **Their data stays in their browser** (the origin-private file system, or IndexedDB). Everything in it is encrypted under their passphrase. Clearing site data deletes the profile, so they should save their recovery phrase or a backup.
 - **Installing to the home screen** (iOS: Share → Add to Home Screen) keeps Safari from deleting the data after 7 days without a visit. It also gives the app its own icon and window.

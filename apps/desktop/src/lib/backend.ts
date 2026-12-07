@@ -20,6 +20,9 @@ export interface Caps {
 	socks5: boolean;
 	/** Hosting a relay from this computer. */
 	hostRelay: boolean;
+	/** The browser's own routes to relays: directly, through the site's
+	 * gateway, or (in Tor Browser) through Tor. */
+	webRoute: boolean;
 	/** Windows Hello and "stay signed in on this device". */
 	hello: boolean;
 	/** FIDO2 hardware keys. */
@@ -30,7 +33,7 @@ export interface Caps {
 	tray: boolean;
 }
 
-export const DESKTOP_CAPS: Caps = { hops: true, p2p: true, socks5: true, hostRelay: true, hello: true, hardwareKey: true, updater: true, tray: true };
+export const DESKTOP_CAPS: Caps = { hops: true, p2p: true, socks5: true, hostRelay: true, webRoute: false, hello: true, hardwareKey: true, updater: true, tray: true };
 
 export interface FileMeta {
 	conv: string;

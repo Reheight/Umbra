@@ -317,6 +317,9 @@ function relayStatus() {
 }
 
 let mockTorSince = 0;
+/** The demo as the web edition (localStorage 'umbra-demo-web' = '1'). */
+const WEB_DEMO = typeof localStorage !== 'undefined' && localStorage.getItem('umbra-demo-web') === '1';
+const WEB_DEMO_CAPS = { hops: false, p2p: false, socks5: false, hostRelay: false, webRoute: true, hello: false, hardwareKey: false, updater: false, tray: false };
 
 export function mockBackend(): Backend {
 	let listener: ((e: CoreEvent[]) => void) | null = null;
@@ -342,7 +345,7 @@ export function mockBackend(): Backend {
 		fingerprint: 'a1f3-9c2e-77b0-41d8-e5aa-0c19-3b6f-d204',
 		card: 'umbra-card:DEMO' + randomHex(40),
 		settings,
-		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, fileCacheMb: 2048, autoUpdate: true }
+		prefs: { autoLockMinutes: 15, lockWithSystem: true, notifications: 'private', notifyOn: 'mentions', devMode: false, notes: {}, blocked: [], notify: {}, muteUntil: {}, hops: 3, callHops: 2, relayForOthers: true, nodePort: 7711, shareEmojisInDms: false, directCalls: false, fileCacheMb: 2048, autoUpdate: true }
 	};
 	const muted = new Set<string>();
 	/** DMs closed on this side only; a message from them brings one back. */
@@ -999,6 +1002,18 @@ export function mockBackend(): Backend {
 		status: () => {
 			const p = profile.prefs;
 			const route = routeOf(settings);
+			if (WEB_DEMO) {
+				const blocked = (settings.anonymity === 'high' && route !== 'tor') || route === 'both';
+				return {
+					relays: settings.relays.map((r) => [r, !blocked && (route === 'tor' || !/\.onion(:|\/|$)/.test(r))]),
+					peers: 0,
+					anonymity: settings.anonymity,
+					route,
+					path: blocked ? 'blocked' : route === 'gateway' ? 'gateway' : route === 'tor' ? 'torBrowser' : 'direct',
+					hops: null,
+					tor: null
+				};
+			}
 			const custom = !!settings.socks5?.trim();
 			const blocked = settings.anonymity === 'high' && route === 'hops';
 			const hops = route === 'tor' ? 0 : p.hops;
@@ -1019,6 +1034,7 @@ export function mockBackend(): Backend {
 			};
 		},
 		tor_new_identity: () => undefined,
+		web_gateway: () => ({ available: true }),
 		conversations: list,
 		community: (a) => view(get(a.conv), me),
 		emoji_catalog: () =>
@@ -1292,7 +1308,7 @@ export function mockBackend(): Backend {
 
 	return {
 		demo: true,
-		caps: DESKTOP_CAPS,
+		caps: WEB_DEMO ? WEB_DEMO_CAPS : DESKTOP_CAPS,
 		async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
 			await new Promise((r) => setTimeout(r, 30));
 			const h = handlers[cmd];

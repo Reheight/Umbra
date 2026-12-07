@@ -11306,12 +11306,14 @@ dependencies = [
  "parking_lot",
  "postcard",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "str0m",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
@@ -11319,6 +11321,7 @@ dependencies = [
  "umbra-crypto",
  "umbra-proto",
  "umbra-tor",
+ "webpki-roots 1.0.12",
  "webrtc-util",
 ]
 

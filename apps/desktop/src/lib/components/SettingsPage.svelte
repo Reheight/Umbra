@@ -16,6 +16,7 @@
 	import DevicesSettings from './DevicesSettings.svelte';
 	import HopSettings from './HopSettings.svelte';
 	import RouteSettings from './RouteSettings.svelte';
+	import WebRouteSettings from './WebRouteSettings.svelte';
 	import Unavailable from './Unavailable.svelte';
 	import VoiceSettings from './VoiceSettings.svelte';
 	import { call, type MediaKind } from '#lib/call.svelte.ts';
@@ -169,9 +170,12 @@
 					{#if app.caps.socks5}
 						<RouteSettings />
 					{/if}
+					{#if app.caps.webRoute}
+						<WebRouteSettings />
+					{/if}
 					{#if app.caps.hops}
 						<HopSettings />
-					{:else}
+					{:else if !app.caps.webRoute}
 						<Unavailable title="Hops and Tor aren't available in the browser">A browser page can't open the direct connections that hops and Tor need, so the relays you use see your IP address (other members still don't), and relays at .onion addresses can't be reached. For stronger anonymity, use the desktop app or open this site in Tor Browser.</Unavailable>
 					{/if}
 					<div class="label">Microphone and camera</div>

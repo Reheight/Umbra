@@ -154,3 +154,16 @@ fn nodes_never_exit_to_onion_services() {
         net.shutdown();
     });
 }
+
+/// A program that runs inside Tor (the web edition in Tor Browser) fetches
+/// onion relays like any other: its own connection is Tor, and reaches them.
+/// Here the whole program's connection is the stand-in Tor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inside_tor_onion_relays_take_the_programs_own_connection() {
+    let onion = "http://umbratestaddressaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+    let tor = FakeTor::default();
+    let socks = SocksServer::start(Arc::new(tor.clone())).unwrap();
+    let (hub, _rx) = NetHub::new(NetConfig { socks5: Some(socks.url()), inside_tor: true, ..Default::default() }, Arc::new(|_, _| 0)).unwrap();
+    assert!(hub.info(onion).await.is_err());
+    assert!(tor.saw(&format!("{}:80", onion.trim_start_matches("http://"))), "asked of Tor: {:?}", tor.0.lock().unwrap());
+}

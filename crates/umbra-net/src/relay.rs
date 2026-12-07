@@ -236,15 +236,33 @@ pub fn http_client(socks5: Option<&str>) -> Result<reqwest::Client, RelayError> 
     Ok(reqwest::Client::new())
 }
 
-/// In a browser, a page served over https may not open plain `http://`
-/// addresses, and relays hosted from the desktop app have no certificate. The
-/// server the web edition comes from forwards to them instead, at
-/// `<origin>/v1/via/<host:port>`; this is that address for `base`, or `None`
-/// when `base` can be reached as it is.
-#[cfg(target_arch = "wasm32")]
-pub fn gateway_for(base: &str) -> Option<String> {
+/// Web edition: whether every relay is reached through the page's own
+/// server (its gateway), so that no other relay sees this browser's
+/// address. Set by the engine from the route the user chose; read whenever
+/// a relay client is made.
+static GATEWAY_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`GATEWAY_ALL`]. Has no effect outside a browser.
+pub fn set_gateway_all(on: bool) {
+    GATEWAY_ALL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gateway_all() -> bool {
+    GATEWAY_ALL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a browser page at `origin` sends requests for the relay at `base`
+/// through its server's gateway, or `None` to reach `base` as it is:
+///
+/// * a plain `http://` relay, from an https page, always goes through the
+///   gateway (the browser would refuse it);
+/// * with `all`, an `https://` relay does too (`/v1/vias/`, TLS from the
+///   gateway on), and so does a plain one from a plain-http page;
+/// * relays on this computer, and onion relays (reachable only from Tor
+///   Browser, and never by the gateway), never do.
+pub fn gateway_url(base: &str, origin: &str, all: bool) -> Option<String> {
     let u = url::Url::parse(base).ok()?;
-    if u.scheme() != "http" || !matches!(u.path(), "" | "/") {
+    if !matches!(u.path(), "" | "/") {
         return None;
     }
     let host = u.host_str()?;
@@ -252,13 +270,34 @@ pub fn gateway_for(base: &str) -> Option<String> {
     if bare == "localhost" || bare.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         return None;
     }
-    let loc = js_sys::Reflect::get(&js_sys::global(), &"location".into()).ok()?;
-    let origin = js_sys::Reflect::get(&loc, &"origin".into()).ok()?.as_string()?;
-    if !origin.starts_with("https://") {
+    if crate::is_onion_host(bare) {
         return None;
     }
-    let target = format!("{host}:{}", u.port_or_known_default()?).replace('[', "%5B").replace(']', "%5D");
-    Some(format!("{origin}/v1/via/{target}"))
+    let origin = origin.trim_end_matches('/');
+    let page_secure = origin.starts_with("https://");
+    if !page_secure && !origin.starts_with("http://") {
+        return None;
+    }
+    let via = match u.scheme() {
+        "http" if page_secure || all => "via",
+        "https" if all => "vias",
+        _ => return None,
+    };
+    let target = match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    }
+    .replace('[', "%5B")
+    .replace(']', "%5D");
+    Some(format!("{origin}/v1/{via}/{target}"))
+}
+
+/// [`gateway_url`] for this page. Always `None` outside a browser.
+#[cfg(target_arch = "wasm32")]
+pub fn gateway_for(base: &str) -> Option<String> {
+    let loc = js_sys::Reflect::get(&js_sys::global(), &"location".into()).ok()?;
+    let origin = js_sys::Reflect::get(&loc, &"origin".into()).ok()?.as_string()?;
+    gateway_url(base, &origin, gateway_all())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -499,6 +538,30 @@ pub async fn fetch_text(socks5: Option<&str>, url: &str, max: usize) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_relays_go_through_the_web_servers_gateway() {
+        let o = "https://umbra.example";
+        // Plain http: always (the page may not open it), port kept.
+        assert_eq!(gateway_url("http://1.2.3.4:7700", o, false).as_deref(), Some("https://umbra.example/v1/via/1.2.3.4:7700"));
+        assert_eq!(gateway_url("http://relay.example/", o, false).as_deref(), Some("https://umbra.example/v1/via/relay.example"));
+        // https: only when the user asked for everything through it.
+        assert_eq!(gateway_url("https://relay.example", o, false), None);
+        assert_eq!(gateway_url("https://relay.example", o, true).as_deref(), Some("https://umbra.example/v1/vias/relay.example"));
+        assert_eq!(gateway_url("https://relay.example:8443", o, true).as_deref(), Some("https://umbra.example/v1/vias/relay.example:8443"));
+        assert_eq!(gateway_url("https://[2606:4700::1]:8443", o, true).as_deref(), Some("https://umbra.example/v1/vias/%5B2606:4700::1%5D:8443"));
+        // Never: this computer, onion services (Tor Browser only), paths.
+        for all in [false, true] {
+            for base in ["http://127.0.0.1:7700", "http://localhost:7700", "https://[::1]", "http://abcdefgh.onion", "https://abcdefgh.onion", "https://relay.example/sub"] {
+                assert_eq!(gateway_url(base, o, all), None, "{base} {all}");
+            }
+        }
+        // A plain-http page (development) uses it only when asked to.
+        assert_eq!(gateway_url("http://1.2.3.4:7700", "http://localhost:5173", false), None);
+        assert_eq!(gateway_url("https://relay.example", "http://localhost:5173", true).as_deref(), Some("http://localhost:5173/v1/vias/relay.example"));
+        // Not a page.
+        assert_eq!(gateway_url("https://relay.example", "null", true), None);
+    }
 
     #[test]
     fn bounded_solver_matches_the_relay_and_stops() {

@@ -374,13 +374,13 @@ impl WebEngine {
     pub fn link_device(&self, args: JsValue, on_digits: Function) -> Promise {
         let st = self.state.clone();
         promise(async move {
-            args!(args; passphrase: String, code: String, name: String, socks5: Option<String>, prefs: Option<Prefs>);
+            args!(args; passphrase: String, code: String, name: String, socks5: Option<String>, route: Option<umbra_core::NetRoute>, prefs: Option<Prefs>);
             let (passphrase, code) = (Zeroizing::new(passphrase), Zeroizing::new(code));
             check_passphrase(&passphrase)?;
             if socks5.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                 return Err(unsupported("a SOCKS5 proxy"));
             }
-            let c = Core::link(&st.data_dir, &passphrase, &code, &name, None, umbra_core::NetRoute::Hops, prefs.unwrap_or_default(), PARAMS, move |d| {
+            let c = Core::link(&st.data_dir, &passphrase, &code, &name, None, route.unwrap_or_default(), prefs.unwrap_or_default(), PARAMS, move |d| {
                 let _ = on_digits.call1(&JsValue::NULL, &JsValue::from_str(&d));
             })
             .await

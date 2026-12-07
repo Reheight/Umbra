@@ -123,3 +123,20 @@ fn an_old_profile_with_a_proxy_keeps_using_it() {
     let chosen = Settings { route: Some(NetRoute::Hops), ..old };
     assert_eq!(chosen.route(), NetRoute::Hops);
 }
+
+/// The route through a web server's gateway is the web edition's: the
+/// desktop app has no page origin to send it to, so it stays offline rather
+/// than connect some other way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateway_route_is_only_for_browsers() {
+    let relay = spawn_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings { relays: vec![relay], route: Some(NetRoute::Gateway), ..Default::default() };
+    let alice = Core::create_with(&dir.path().join("alice"), "test-pass", "alice", settings, umbra_core::Prefs::direct(), P).await.unwrap().0;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let st = alice.status().await;
+    assert_eq!(st.path, "blocked");
+    assert!(st.relays.iter().all(|(_, up)| !up));
+    assert_eq!(serde_json::to_value(NetRoute::Gateway).unwrap(), "gateway");
+    assert!(!NetRoute::Gateway.uses_tor());
+}

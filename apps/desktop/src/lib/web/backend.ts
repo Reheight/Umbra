@@ -13,6 +13,7 @@ export const WEB_CAPS: Caps = {
 	p2p: false,
 	socks5: false,
 	hostRelay: false,
+	webRoute: true,
 	hello: false,
 	hardwareKey: false,
 	updater: false,
@@ -162,6 +163,17 @@ export async function webBackend(): Promise<Backend> {
 				await (n ? nav.setAppBadge?.(n) : nav.clearAppBadge?.())?.catch(() => {});
 				return undefined as T;
 			}
+			case 'web_gateway': {
+				// Whether this site's server forwards to relays for the page
+				// (umbra-relay --gateway), https relays included.
+				try {
+					const r = await fetch('/v1/gateway', { cache: 'no-store' });
+					const j = r.ok ? await r.json() : null;
+					return { available: !!j?.tls } as T;
+				} catch {
+					return { available: false } as T;
+				}
+			}
 			case 'open_url': {
 				const url = String(args.url ?? '');
 				if (!/^https?:\/\//i.test(url)) throw 'Only http and https links can be opened';
@@ -171,7 +183,7 @@ export async function webBackend(): Promise<Backend> {
 		}
 		return undefined;
 	}
-	const LOCAL = new Set(['copy_secret', 'notify', 'set_badge', 'open_url']);
+	const LOCAL = new Set(['copy_secret', 'notify', 'set_badge', 'open_url', 'web_gateway']);
 
 	return {
 		demo: false,

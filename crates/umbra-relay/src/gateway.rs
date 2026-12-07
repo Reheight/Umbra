@@ -13,6 +13,13 @@
 //! link-local and the like is refused, and the connection goes to the
 //! address that was checked, so a name cannot be re-pointed in between.
 //! The far relay sees this server's address, not the browser's.
+//!
+//! Relays with a certificate (`https://`) are reachable from a browser
+//! directly, but a user may still want them reached through this server,
+//! so that no relay but this one sees their address:
+//! `/v1/vias/<host:port>/v1/...` is that relay's `/v1/...` over TLS, with
+//! the certificate checked against the usual public roots. `GET
+//! /v1/gateway` tells the web edition this server offers both.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -32,7 +39,10 @@ use axum::{
     routing::any,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_tungstenite::tungstenite::{self, protocol::WebSocketConfig};
 use umbra_proto::relay_api::POW_HEADER;
 
@@ -53,7 +63,36 @@ static SOCKETS: AtomicU64 = AtomicU64::new(0);
 
 /// The gateway's routes, to merge into the relay's router.
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
-    Router::new().route("/v1/via/{target}/v1/{*rest}", any(forward))
+    Router::new()
+        .route("/v1/gateway", axum::routing::get(about))
+        .route("/v1/via/{target}/v1/{*rest}", any(forward_plain))
+        .route("/v1/vias/{target}/v1/{*rest}", any(forward_tls))
+}
+
+/// What this gateway offers: plain-http relays, and https relays too.
+async fn about() -> Response {
+    let mut resp = axum::Json(serde_json::json!({ "plain": true, "tls": true })).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// A connection to a far relay: plain, or TLS.
+trait FarIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> FarIo for T {}
+type Far = Box<dyn FarIo>;
+
+/// TLS to far relays, checked against the public web roots.
+fn tls() -> &'static tokio_rustls::TlsConnector {
+    static TLS: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+    })
 }
 
 /// A slot counted in `n` while it lives.
@@ -77,18 +116,23 @@ impl Drop for Slot {
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port`; port 80 when none is given.
 pub fn parse_target(t: &str) -> Option<(String, u16)> {
+    parse_target_or(t, 80)
+}
+
+/// [`parse_target`], with `default` when no port is given.
+pub fn parse_target_or(t: &str, default: u16) -> Option<(String, u16)> {
     let (host, port) = if let Some(rest) = t.strip_prefix('[') {
         let (h, after) = rest.split_once(']')?;
         h.parse::<Ipv6Addr>().ok()?;
         let port = match after {
-            "" => 80,
+            "" => default,
             p => p.strip_prefix(':')?.parse().ok()?,
         };
         (h.to_owned(), port)
     } else {
         let (h, port) = match t.split_once(':') {
             Some((h, p)) => (h, p.parse().ok()?),
-            None => (t, 80),
+            None => (t, default),
         };
         let ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
         if !ok {
@@ -151,6 +195,19 @@ fn allowed(method: &Method, rest: &str) -> bool {
     }
 }
 
+/// [`connect`], then TLS when `secure`, with `host`'s certificate checked.
+async fn connect_far(host: &str, port: u16, secure: bool) -> Result<Far, (StatusCode, &'static str)> {
+    let tcp = connect(host, port).await?;
+    if !secure {
+        return Ok(Box::new(tcp));
+    }
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| (StatusCode::BAD_REQUEST, "bad relay name"))?;
+    match tokio::time::timeout(CONNECT_LIMIT, tls().connect(name, tcp)).await {
+        Ok(Ok(s)) => Ok(Box::new(s)),
+        _ => Err((StatusCode::BAD_GATEWAY, "relay's certificate could not be checked")),
+    }
+}
+
 /// Look `host` up and connect to the first address, if every address it
 /// has is public.
 async fn connect(host: &str, port: u16) -> Result<TcpStream, (StatusCode, &'static str)> {
@@ -173,24 +230,37 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, (StatusCode, &'stat
     Err((StatusCode::BAD_GATEWAY, "relay did not answer"))
 }
 
-async fn forward(Path((target, rest)): Path<(String, String)>, req: Request) -> Response {
-    let Some((host, port)) = parse_target(&target) else {
+async fn forward_plain(Path((target, rest)): Path<(String, String)>, req: Request) -> Response {
+    forward(target, rest, req, false).await
+}
+
+async fn forward_tls(Path((target, rest)): Path<(String, String)>, req: Request) -> Response {
+    forward(target, rest, req, true).await
+}
+
+async fn forward(target: String, rest: String, req: Request, secure: bool) -> Response {
+    let Some((host, port)) = parse_target_or(&target, if secure { 443 } else { 80 }) else {
         return (StatusCode::BAD_REQUEST, "bad relay address").into_response();
     };
     if !allowed(req.method(), &rest) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    // The port is left out when it is the scheme's own: a relay behind a
+    // web server (Caddy, nginx) is usually told apart by its bare name.
+    let name = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let authority = if port == if secure { 443 } else { 80 } { name } else { format!("{name}:{port}") };
     if rest == "ws" {
         let (mut parts, _) = req.into_parts();
         let Ok(up) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
             return (StatusCode::BAD_REQUEST, "expected a WebSocket").into_response();
         };
         let Some(slot) = Slot::take(&SOCKETS, MAX_SOCKETS) else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
-        let stream = match connect(&host, port).await {
+        let stream = match connect_far(&host, port, secure).await {
             Ok(s) => s,
             Err(e) => return e.into_response(),
         };
+        // The scheme only names the request: the stream is already TLS
+        // when it should be.
         let url = format!("ws://{authority}/v1/ws");
         let cfg = WebSocketConfig::default().max_message_size(Some(FAR_MESSAGE_MAX)).max_frame_size(Some(FAR_MESSAGE_MAX));
         let far = match tokio::time::timeout(ANSWER_LIMIT, tokio_tungstenite::client_async_with_config(url, stream, Some(cfg))).await {
@@ -207,7 +277,7 @@ async fn forward(Path((target, rest)): Path<(String, String)>, req: Request) -> 
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
     };
-    let stream = match connect(&host, port).await {
+    let stream = match connect_far(&host, port, secure).await {
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
@@ -240,7 +310,7 @@ async fn forward(Path((target, rest)): Path<(String, String)>, req: Request) -> 
 }
 
 /// Carry binary messages both ways until either side closes.
-async fn pump(near: WebSocket, far: tokio_tungstenite::WebSocketStream<TcpStream>, _slot: Slot) {
+async fn pump(near: WebSocket, far: tokio_tungstenite::WebSocketStream<Far>, _slot: Slot) {
     let (mut near_tx, mut near_rx) = near.split();
     let (mut far_tx, mut far_rx) = far.split();
     let up = async {
@@ -319,5 +389,49 @@ mod tests {
         assert!(!allowed(&Method::GET, "ip"));
         assert!(!allowed(&Method::POST, "mbox/../admin"));
         assert!(!allowed(&Method::GET, "via/x/v1/info"));
+    }
+
+    #[test]
+    fn tls_targets_default_to_443() {
+        assert_eq!(parse_target_or("relay.example.org", 443), Some(("relay.example.org".into(), 443)));
+        assert_eq!(parse_target_or("relay.example.org:8443", 443), Some(("relay.example.org".into(), 8443)));
+        assert_eq!(parse_target_or("[2606:4700::1]", 443), Some(("2606:4700::1".into(), 443)));
+    }
+
+    async fn get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = hyper::client::conn::http1::handshake::<_, Body>(hyper_util::rt::TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(conn);
+        let req = axum::http::Request::get(path).header(header::HOST, "gw").body(Body::empty()).unwrap();
+        let resp = send.send_request(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(Body::new(resp.into_body()), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The web edition finds the gateway, and the TLS route keeps the plain
+    /// one's limits: the relay API only, public addresses only.
+    #[tokio::test]
+    async fn the_tls_route_has_the_same_limits() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router::<()>()).await });
+
+        let (st, body) = get(addr, "/v1/gateway").await;
+        assert_eq!(st, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["tls"], true);
+
+        for path in ["/v1/vias/127.0.0.1/v1/info", "/v1/vias/10.0.0.1:443/v1/info", "/v1/vias/localhost/v1/ws"] {
+            let (st, _) = get(addr, path).await;
+            assert!(st == StatusCode::FORBIDDEN || st == StatusCode::BAD_GATEWAY || st == StatusCode::BAD_REQUEST, "{path}: {st}");
+            assert_ne!(st, StatusCode::OK, "{path}");
+        }
+        let (st, _) = get(addr, "/v1/vias/127.0.0.1/v1/info").await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = get(addr, "/v1/vias/relay.example.org/v1/admin/stats").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = get(addr, "/v1/vias/a%20b/v1/info").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 }

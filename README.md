@@ -189,7 +189,15 @@ cargo run -p umbra-relay -- --listen 127.0.0.1:7710
 $env:UMBRA_DEV_RELAY = 'http://127.0.0.1:7710'; npm --prefix apps/desktop run dev:web
 ```
 
-Building it needs the `wasm32-unknown-unknown` target, clang, and `wasm-bindgen-cli` at the version in `Cargo.lock` (`npm run build:wasm` says which). What the browser cannot do is hidden in the app with a reason: the hop network, SOCKS5/Tor, hosting a relay, Windows Hello and hardware keys, the tray and the updater. **The relay sees a web user's IP address**, and the server delivers the app's code on every visit. For those reasons the desktop app stays the private option.
+Building it needs the `wasm32-unknown-unknown` target, clang, and `wasm-bindgen-cli` at the version in `Cargo.lock` (`npm run build:wasm` says which). What the browser cannot do is hidden in the app with a reason: the hop network, the built-in Tor and SOCKS5 proxies, hosting a relay, Windows Hello and hardware keys, the tray and the updater.
+
+A browser still chooses who sees its address (Settings → Privacy & network → Route to relays):
+
+- **Direct.** The browser connects to each relay itself, and **each relay sees the user's IP address**. Plain-`http://` relays (such as those hosted from the desktop app) still go through the site's server, the only way an https page can reach them.
+- **Through this site.** Every relay through the gateway of the server the app came from (`umbra-relay --gateway`, on by default in `docker-compose.yml`): relays see the server's address, the server sees the user's and which relays they use, never what they send. https relays go through it too, over TLS from the server on (`/v1/vias/`), with their certificates checked.
+- **Tor Browser.** For a page open in Tor Browser, which carries everything the page fetches: no relay and not the site learns the address, and `.onion` relays can be reached. Umbra can't tell which browser it runs in, so choosing it asks first. "High anonymity" allows only this route.
+
+With either of the last two, calls are refused unless the user allows them: call media can't take the gateway or Tor, and goes straight to the call's relay. Every route fails closed. The server also delivers the app's code on every visit. For those reasons the desktop app stays the private option.
 
 On phones and tablets the web edition is the app: there is no App Store version. The app offers to install itself (iOS: Share → Add to Home Screen; Android and desktop Chromium: Install). Installing gives it its own icon and window. It also keeps the profile from being cleared: Safari can delete a site's data after 7 days without a visit, and other browsers can clear it under storage pressure. A service worker keeps the app shell and engine on the device, so it opens offline; it never handles relay traffic.
 
@@ -404,7 +412,7 @@ These are real gaps, not polish items. The threat model has the complete list.
 - **Security keys (FIDO2)** have not been tested against a real key. They need Windows 11 (WebAuthn API v4+) and a key with `hmac-secret`. Other platforms offer the passphrase and "stay signed in" only.
 - **"Stay signed in"** lets anyone who can use your OS account open Umbra at launch. It is off by default.
 - **Wrong-passphrase delays** are enforced by the app. Someone who copies the data file can guess offline at Argon2id speed.
-- **Tor** is built in with Arti, which is newer than the C Tor daemon and less battle-tested, above all for onion services. You can point Umbra at your own tor daemon or Tor Browser instead. Tor's state (`tor/` next to the profile) is not encrypted. The web edition has no Tor and cannot reach onion relays.
+- **Tor** is built in with Arti, which is newer than the C Tor daemon and less battle-tested, above all for onion services. You can point Umbra at your own tor daemon or Tor Browser instead. Tor's state (`tor/` next to the profile) is not encrypted. The web edition has no Tor of its own: opened in Tor Browser, with the Tor Browser route, it reaches onion relays through Tor Browser's Tor.
 - **Onion relays** carry no calls (no UDP over Tor) and list no hop nodes. A new onion service can take a few minutes to become reachable.
 - **Linked devices** share one root secret. Unlinking cuts a device off from new traffic, but it cannot make that device forget your identity. A device offline for more than about two weeks may need linking again. Calls are not coordinated between your devices.
 - **Restoring from the phrase** recovers your identities but not your memberships or history. Use a backup file for those, run only one copy, and expect a backup older than about two weeks to need fresh invites.

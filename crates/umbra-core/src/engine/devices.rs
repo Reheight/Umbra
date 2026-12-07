@@ -970,10 +970,23 @@ impl Core {
         let socks5 = socks5.map(str::trim).filter(|s| !s.is_empty());
         // A proxy set before routes existed meant "everything through it".
         let route = if socks5.is_some() && route == NetRoute::Hops { NetRoute::Tor } else { route };
+        // The same routes the profile may use on this kind of device.
+        let wasm = cfg!(target_arch = "wasm32");
+        if !wasm && route == NetRoute::Gateway {
+            return Err(CoreError::BadInput("that route is the web edition's".into()));
+        }
+        if wasm && (route == NetRoute::Both || socks5.is_some()) {
+            return Err(CoreError::BadInput("a browser cannot use a proxy or hops: choose another route".into()));
+        }
+        // Web edition: relays through the site's gateway, if that is the
+        // route (set before any relay client is made).
+        umbra_net::relay::set_gateway_all(route == NetRoute::Gateway);
         // Linking talks to the relays before there is a profile. It takes the
         // same path the profile will: Tor, hops, both, or (only if asked
         // for) a direct connection.
         let tor = match (socks5, route.uses_tor() || code.relays.iter().any(|r| umbra_net::is_onion_url(r))) {
+            // In a browser, Tor is Tor Browser itself.
+            _ if wasm => None,
             (Some(p), _) => Some(p.to_owned()),
             (None, true) => match super::tor::builtin_at(data_dir) {
                 Ok(t) => {
@@ -1026,7 +1039,7 @@ impl Core {
         let hop = StopOnDrop(hop);
         let hop_proxy = hop.0.as_ref().map(HopNet::proxy_url);
         let via = match route {
-            NetRoute::Hops => hop_proxy.as_deref(),
+            NetRoute::Hops | NetRoute::Gateway => hop_proxy.as_deref(),
             NetRoute::Tor => tor.as_deref(),
             NetRoute::Both => hop_proxy.as_deref().or(tor.as_deref()),
         };
@@ -1038,6 +1051,8 @@ impl Core {
             // Onion relays only through Tor; without it, not at all.
             .filter_map(|r| match (umbra_net::is_onion_url(r), &onion_http) {
                 (true, Some(h)) => Some(RelayClient::new(r, h.clone(), tor.clone())),
+                // Tor Browser reaches onion services itself.
+                (true, None) if wasm && route == NetRoute::Tor => Some(RelayClient::new(r, http.clone(), None)),
                 (true, None) => None,
                 (false, _) => Some(RelayClient::new(r, http.clone(), via.map(str::to_owned))),
             })

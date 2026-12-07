@@ -17,6 +17,8 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use crate::NetRoute;
+
 use umbra_crypto::kem::{SealedBox, XWingKeypair, XWingPublicKey};
 use umbra_ledger::{ChannelId, MemberId};
 use umbra_proto::CallKind;
@@ -332,7 +334,17 @@ impl Core {
     /// With Tor in the route, call media must go through hops (over Tor):
     /// sent directly it would show the relay the address Tor hides.
     async fn check_call_route(&self, path: &Option<(umbra_net::hop::HopNet, usize)>) -> Result<()> {
-        if path.is_none() && self.inner.st.lock().await.profile.settings.route().uses_tor() {
+        let route = self.inner.st.lock().await.profile.settings.route();
+        // Web edition: no hops, so call media always goes straight to the
+        // call's relay. With relay traffic hidden, that needs a yes first.
+        if cfg!(target_arch = "wasm32") && route != NetRoute::Hops && !self.prefs().direct_calls {
+            return Err(CoreError::Net(
+                "with your relay traffic hidden, calls are off: call audio and video can't go through the site's gateway or Tor, \
+                 and would show the call's relay your address. Allow calls in Settings, Privacy & network."
+                    .into(),
+            ));
+        }
+        if path.is_none() && route.uses_tor() && !cfg!(target_arch = "wasm32") {
             return Err(CoreError::Net(
                 "calls can't go through Tor, and sent directly they would show the relay your address. \
                  Set call hops above 0 in Settings, Privacy & network."

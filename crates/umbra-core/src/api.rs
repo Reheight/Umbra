@@ -47,11 +47,18 @@ pub enum NetRoute {
     /// relay learns this device's address, and Tor never sees which relay
     /// it is talking to.
     Both,
+    /// Web edition only: every relay through the gateway of the server the
+    /// page came from. Relays see that server's address; the server sees
+    /// this browser's, and which relays it uses, but not what it sends.
+    Gateway,
 }
 
 impl NetRoute {
+    /// Relay traffic goes through Tor. In the web edition that is the
+    /// browser's own doing ([`NetRoute::Tor`]: the page is open in Tor
+    /// Browser).
     pub fn uses_tor(self) -> bool {
-        self != NetRoute::Hops
+        matches!(self, NetRoute::Tor | NetRoute::Both)
     }
 }
 
@@ -252,6 +259,11 @@ pub struct Prefs {
     pub node_port: u16,
     /// Use other communities' emojis in DMs (their pictures go to the DM).
     pub share_emojis_in_dms: bool,
+    /// Web edition: allow calls while relay traffic is hidden (through the
+    /// site's gateway, or in Tor Browser). Call media cannot take that
+    /// path: it goes straight to the call's relay, which then sees this
+    /// device's address.
+    pub direct_calls: bool,
     /// The most disk space cached attachments may take on this device, in
     /// MiB. The least recently opened files are dropped first.
     pub file_cache_mb: u32,
@@ -285,6 +297,7 @@ impl Default for Prefs {
             relay_for_others: true,
             node_port: 7711,
             share_emojis_in_dms: false,
+            direct_calls: false,
             file_cache_mb: 2048,
             auto_update: true,
         }
@@ -1292,8 +1305,9 @@ pub struct StatusDto {
     pub peers: usize,
     pub anonymity: Anonymity,
     /// How relay traffic leaves this device: "direct", "hops", "tor",
-    /// "torHops" (Tor, then hops), "proxy" (the user's own proxy), or
-    /// "blocked" when nothing may connect.
+    /// "torHops" (Tor, then hops), "proxy" (the user's own proxy), in the
+    /// web edition "gateway" (through the site's server) or "torBrowser",
+    /// or "blocked" when nothing may connect.
     pub path: &'static str,
     pub route: NetRoute,
     pub hops: Option<HopStatusDto>,

@@ -21,6 +21,7 @@ pub(crate) struct Builtin;
 #[derive(Clone)]
 pub(crate) struct TorUse {
     /// The built-in Tor, when it is running for this profile.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub builtin: Option<Builtin>,
     /// Relay traffic goes through the user's own proxy instead.
     pub custom: bool,

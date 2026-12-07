@@ -25,6 +25,9 @@ pub struct NetConfig {
     /// not lead into Tor (it is the hop network's proxy, or unset): Tor's
     /// SOCKS5 proxy. Without it onion relays are not dialled at all.
     pub onion_proxy: Option<String>,
+    /// The program itself runs inside Tor (the web edition in Tor Browser):
+    /// onion relays are fetched like any other, and Tor reaches them.
+    pub inside_tor: bool,
     /// Enable libp2p gossip (reveals IP to peers; disabled in high-anonymity mode).
     pub p2p: bool,
     /// libp2p multiaddrs to dial at startup.
@@ -225,6 +228,9 @@ impl NetHub {
         // already go into Tor, onion relays take Tor's proxy; with none,
         // the request fails at the proxy (it is never made directly).
         if crate::is_onion_url(url) {
+            if self.inner.cfg.inside_tor {
+                return RelayClient::new(url, self.inner.http.clone(), None);
+            }
             return match (&self.inner.onion, &self.inner.cfg.onion_proxy) {
                 (Some(c), Some(p)) => RelayClient::new(url, c.clone(), Some(p.clone())),
                 _ => RelayClient::new(url, self.inner.refuse.clone(), Some(NO_TOR.into())),

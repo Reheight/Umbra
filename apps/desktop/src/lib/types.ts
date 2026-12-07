@@ -29,7 +29,9 @@ export interface UnlockInfo {
  * How connections to relays leave this device: through other members
  * (`hops`), through Tor (`tor`), or through Tor and then members (`both`).
  */
-export type NetRoute = 'hops' | 'tor' | 'both';
+/** 'gateway' is the web edition's: every relay through the site's server. In
+ * the web edition, 'tor' means the page is open in Tor Browser. */
+export type NetRoute = 'hops' | 'tor' | 'both' | 'gateway';
 
 export interface Settings {
 	relays: string[];
@@ -71,6 +73,9 @@ export interface Prefs {
 	nodePort: number;
 	/** Use other communities' emojis in DMs (their pictures go to the DM). */
 	shareEmojisInDms: boolean;
+	/** Web edition: allow calls while relay traffic is hidden (call media
+	 * then goes straight to the call's relay, which sees this device's address). */
+	directCalls: boolean;
 	/** Most disk space cached attachments may take, in MiB. */
 	fileCacheMb: number;
 	/** Download new versions in the background and install them at restart. */
@@ -561,7 +566,7 @@ export interface Status {
 	peers: number;
 	anonymity: Anonymity;
 	/** How relay traffic leaves this device. `torHops`: Tor, then hops. `proxy`: your own Tor proxy. */
-	path: 'direct' | 'proxy' | 'hops' | 'tor' | 'torHops' | 'blocked';
+	path: 'direct' | 'proxy' | 'hops' | 'tor' | 'torHops' | 'gateway' | 'torBrowser' | 'blocked';
 	route: NetRoute;
 	hops: HopStatus | null;
 	/** The built-in Tor, while this profile uses it. */
