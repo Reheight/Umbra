@@ -267,9 +267,15 @@ pub struct Prefs {
     /// The most disk space cached attachments may take on this device, in
     /// MiB. The least recently opened files are dropped first.
     pub file_cache_mb: u32,
-    /// Look for new versions now and then, download them in the background
-    /// and install them at the next restart.
-    pub auto_update: bool,
+    /// Ask GitHub for new versions every few hours, download them in the
+    /// background and install them at the next restart. Off unless the user
+    /// turns it on: with it off, Umbra never contacts the update server on
+    /// its own, and only "Check for updates" asks, once.
+    ///
+    /// This replaced `autoUpdate` (on by default, while no build had an
+    /// update address), so every profile starts with it off; the old key is
+    /// ignored.
+    pub auto_update_checks: bool,
 }
 
 impl Prefs {
@@ -299,7 +305,7 @@ impl Default for Prefs {
             share_emojis_in_dms: false,
             direct_calls: false,
             file_cache_mb: 2048,
-            auto_update: true,
+            auto_update_checks: false,
         }
     }
 }
@@ -1397,4 +1403,27 @@ pub enum CoreEvent {
     /// Older messages arrived from another of our devices.
     #[serde(rename_all = "camelCase")]
     HistorySynced { conv: String },
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::Prefs;
+
+    #[test]
+    fn update_checks_are_off_by_default() {
+        assert!(!Prefs::default().auto_update_checks);
+        assert!(!Prefs::direct().auto_update_checks);
+    }
+
+    /// Profiles saved before 0.4 carry `autoUpdate: true`, the old default,
+    /// from a time when no build had an update address. It must not turn
+    /// the new automatic checks on.
+    #[test]
+    fn old_auto_update_key_does_not_turn_checks_on() {
+        let p: Prefs = serde_json::from_str(r#"{"autoLockMinutes":5,"autoUpdate":true}"#).unwrap();
+        assert!(!p.auto_update_checks);
+        assert_eq!(p.auto_lock_minutes, 5);
+        let p: Prefs = serde_json::from_str(r#"{"autoUpdateChecks":true}"#).unwrap();
+        assert!(p.auto_update_checks);
+    }
 }

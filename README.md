@@ -72,7 +72,7 @@ No company server is involved. Anyone can run a relay, including from inside the
 ### Running the network yourself
 - A relay is bundled in the app, with LAN, internet or **Tor onion service** exposure, UPnP port mapping, a reachability check, a public-address hint, optional TURN and media forwarder, and a tray mode.
 - A standalone `umbra-relay` binary with TTL expiry, a storage cap, a takedown endpoint and Prometheus metrics.
-- Automatic, signed updates that follow your privacy settings.
+- Signed updates from GitHub releases, off unless you turn them on, that follow your privacy settings.
 
 ---
 
@@ -364,11 +364,11 @@ What the suites cover:
 
 ## Releases and updates
 
-While a profile is unlocked, Umbra checks for new versions every few hours. It downloads them in the background and installs them at the next restart or when it quits. Settings → Updates shows the status and offers "Restart to update".
+The desktop app updates itself from this repository's GitHub releases, and only when you ask. Settings → Updates has "Check for updates", which asks GitHub once, and "Check for updates automatically", which is **off by default**. With it off, Umbra never contacts GitHub on its own. With it on, Umbra checks every few hours while a profile is unlocked. Either way a new version downloads in the background and installs at the next restart or when Umbra quits, and Settings → Updates offers "Restart to update".
 
-- Checks follow your privacy settings: none while the network is cut, and through your SOCKS5 proxy when one is set.
-- Every package must carry the release signature, and the signature must name the version it announces, so an old release cannot be passed off as a new one.
-- The updater stays inert until `plugins.updater.endpoints` and `pubkey` are set in `apps/desktop/src-tauri/tauri.conf.json`. Release builds produce update packages when `TAURI_SIGNING_PRIVATE_KEY` is set, and the installers alone when it is not:
+- Checks follow your privacy settings: none while the network is cut, and through your SOCKS5 proxy when one is set. Without a proxy, GitHub sees your address when Umbra checks.
+- The app reads `latest.json` from the latest release (`plugins.updater.endpoints` in `apps/desktop/src-tauri/tauri.conf.json`). Every package must carry the release signature, and the signature must name the version it announces (`requireSignedVersion`), so an old release cannot be passed off as a new one. NSIS installs update with the NSIS package and MSI installs with the MSI.
+- The updater stays inert until `plugins.updater.pubkey` is set. Release builds produce signed update packages when `TAURI_SIGNING_PRIVATE_KEY` is set, and the installers alone when it is not:
 
 ```powershell
 cd apps/desktop; npm run release
@@ -381,7 +381,15 @@ node scripts/bump-version.mjs patch   # or minor, major, or an exact X.Y.Z
 git push origin main v0.3.1
 ```
 
-GitHub Actions then publishes release `vX.Y.Z` with the MSI and NSIS installers and `umbra-web-<version>.zip`, and pushes the server images tagged with the version. Every push to `main` replaces the `nightly` pre-release with that build. With the `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets set, version releases also carry signed update packages and `latest.json`; point `plugins.updater.endpoints` at `https://github.com/Reheight/Umbra/releases/latest/download/latest.json` to use them.
+GitHub Actions then publishes release `vX.Y.Z` with the MSI and NSIS installers and `umbra-web-<version>.zip`, and pushes the server images tagged with the version. Every push to `main` replaces the `nightly` pre-release with that build (the updater never offers it). With the `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets set, version releases also carry signed update packages and `latest.json`.
+
+To turn the updater on, once:
+
+1. Make the release key on your own machine, never in CI: `cd apps/desktop; npx tauri signer generate -w ~/.tauri/umbra-updater.key`. Keep the private key and its password safe; losing it means installed copies can no longer update.
+2. Add the private key's contents and its password as the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` repository secrets (Settings → Secrets and variables → Actions).
+3. Paste the contents of `~/.tauri/umbra-updater.key.pub` into `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json` and release as usual.
+
+From then on a version release fails instead of publishing if the build did not sign both update packages, or if a signature does not name the release's version or was made with another key (`scripts/check-update-signature.py`), because installed copies would refuse it. Copies older than the first release with the key cannot update themselves: they need that release installed by hand once.
 
 ---
 

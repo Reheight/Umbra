@@ -21,7 +21,9 @@
 #
 # With the TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) repository secrets set,
 # the Windows build also signs update packages, and version releases carry
-# latest.json for the in-app updater.
+# latest.json for the in-app updater. Once the app carries the key's public
+# half (plugins.updater.pubkey), a version release without them fails, and
+# each signature must name the release's version and match that key.
 
 name: build
 
@@ -237,15 +239,33 @@ jobs:
             echo "::error::tag $tag does not match apps/desktop/package.json version $app (use scripts/bump-version.mjs)"
             exit 1
           fi
-          # Updater manifest, when the build signed an update package.
-          sig=$(ls artifacts/*-setup.exe.sig 2>/dev/null | head -n1 || true)
-          if [ -n "$sig" ]; then
-            exe=$(basename "${sig%.sig}")
-            jq -n --arg v "$v" --arg sig "$(cat "$sig")" \
-                  --arg url "https://github.com/${GH_REPO}/releases/download/${tag}/${exe}" \
-                  --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          # Updater manifest, when the build signed update packages. The
+          # app reads it from the latest release (plugins.updater.endpoints).
+          # NSIS installs update with the NSIS package and MSI installs with
+          # the MSI, so neither ends up installed twice; plain
+          # windows-x86_64 is for builds that know no installer type.
+          nsis=$(ls artifacts/*-setup.exe.sig 2>/dev/null | head -n1 || true)
+          msi=$(ls artifacts/*.msi.sig 2>/dev/null | head -n1 || true)
+          pubkey=$(jq -r '.plugins.updater.pubkey // ""' apps/desktop/src-tauri/tauri.conf.json)
+          if [ -n "$pubkey" ] && { [ -z "$nsis" ] || [ -z "$msi" ]; }; then
+            echo "::error::the app has an updater key (plugins.updater.pubkey) but the build did not sign both update packages (NSIS and MSI): set the TAURI_SIGNING_PRIVATE_KEY secret, or installed copies cannot update to $tag"
+            exit 1
+          fi
+          if [ -n "$nsis" ]; then
+            # The app refuses a package whose signature does not name the
+            # version announced here, or that another key signed.
+            for f in "$nsis" ${msi:+"$msi"}; do
+              python3 scripts/check-update-signature.py "$f" "$v" "$pubkey"
+            done
+            url="https://github.com/${GH_REPO}/releases/download/${tag}"
+            jq -n --arg v "$v" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                  --arg nsig "$(cat "$nsis")" --arg nurl "$url/$(basename "${nsis%.sig}")" \
+                  --arg msig "$([ -n "$msi" ] && cat "$msi")" --arg murl "$([ -n "$msi" ] && echo "$url/$(basename "${msi%.sig}")")" \
                   '{version: $v, notes: "See the release notes on GitHub.", pub_date: $date,
-                    platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' > artifacts/latest.json
+                    platforms: ({"windows-x86_64": {signature: $nsig, url: $nurl},
+                                 "windows-x86_64-nsis": {signature: $nsig, url: $nurl}}
+                                + (if $msig != "" then {"windows-x86_64-msi": {signature: $msig, url: $murl}} else {} end))}' > artifacts/latest.json
+            cat artifacts/latest.json
           fi
           # GitHub's "latest" release is the highest version, not the newest.
           top=$(gh api "repos/${GH_REPO}/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
