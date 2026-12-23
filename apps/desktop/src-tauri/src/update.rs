@@ -1,4 +1,10 @@
-//! Automatic updates, driven from here and not from the page.
+//! Updates from the repository's GitHub releases, driven from here and not
+//! from the page.
+//!
+//! Umbra asks for a new version only when the user does: "Check for
+//! updates" in Settings asks once, and automatic checks (every few hours)
+//! run only once the user turns them on (`Prefs::auto_update_checks`, off
+//! by default). With them off, nothing here ever contacts GitHub.
 //!
 //! Checks run only while a profile is unlocked, because only then are the
 //! user's privacy settings known: with the network cut nothing is asked,
@@ -6,10 +12,14 @@
 //! community blocklists do. A new version downloads in the background and
 //! installs when the user restarts from Settings, or when Umbra quits.
 //!
-//! Every package must carry a signature by the release key whose public
-//! half is in `tauri.conf.json` (`plugins.updater.pubkey`); the private
-//! half never enters this repository. Until an update address is set
-//! there (`plugins.updater.endpoints`), nothing is ever checked.
+//! The address asked is `latest.json` of the latest GitHub release
+//! (`plugins.updater.endpoints` in `tauri.conf.json`), which the release
+//! workflow writes. Every package must carry a signature by the release key
+//! whose public half is `plugins.updater.pubkey`, and the signature must
+//! name the version the manifest announces (`requireSignedVersion`), so an
+//! older signed release cannot be passed off as a newer one; the private
+//! half of the key never enters this repository. Until both are set,
+//! nothing is ever checked.
 
 use std::{
     sync::{
@@ -33,8 +43,9 @@ const RETRY_MS: u64 = 30 * 60_000;
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
-    /// "unconfigured", "locked", "off", "idle", "checking", "downloading",
-    /// "ready", "current" or "error".
+    /// "unconfigured", "locked", "idle", "checking", "downloading",
+    /// "ready", "current" or "error". "idle" with automatic checks off
+    /// means nothing is asked until the user checks.
     pub state: &'static str,
     pub current: String,
     pub available: Option<String>,
@@ -108,7 +119,7 @@ impl Updates {
 }
 
 /// Look for a new version and download it. `asked`: the user pressed
-/// "Check now", which also works with automatic updates off.
+/// "Check for updates", which also works with automatic checks off.
 async fn check<R: Runtime>(app: &AppHandle<R>, asked: bool) -> Result<(), String> {
     let updates = app.state::<Updates>();
     if !configured(app) || updates.ready.lock().expect("update").is_some() {
@@ -118,8 +129,7 @@ async fn check<R: Runtime>(app: &AppHandle<R>, asked: bool) -> Result<(), String
         updates.set(app, |s| s.state = "locked");
         return Err("unlock Umbra to check for updates".into());
     };
-    if !asked && !core.prefs().auto_update {
-        updates.set(app, |s| s.state = "off");
+    if !asked && !core.prefs().auto_update_checks {
         return Ok(());
     }
     if updates.busy.swap(true, Ordering::SeqCst) {
@@ -198,16 +208,24 @@ async fn check_with<R: Runtime>(app: &AppHandle<R>, core: &umbra_core::Core) -> 
     Ok(())
 }
 
-/// Check now and then for as long as the app runs.
+/// Check now and then for as long as the app runs, while the user has
+/// automatic checks on. Turning them on checks within a minute; turning
+/// them off stops the next check.
 pub fn spawn<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         let mut next = 0u64;
         loop {
             tokio::time::sleep(TICK).await;
-            if now_ms() < next || !configured(&app) {
+            if !configured(&app) {
                 continue;
             }
-            if app.state::<AppState>().core.read().await.is_none() {
+            let Some(core) = app.state::<AppState>().core.read().await.clone() else { continue };
+            if !core.prefs().auto_update_checks {
+                // The first check after they are turned on runs at once.
+                next = 0;
+                continue;
+            }
+            if now_ms() < next {
                 continue;
             }
             next = now_ms() + if check(&app, false).await.is_ok() { CHECK_EVERY_MS } else { RETRY_MS };
@@ -232,7 +250,7 @@ pub fn update_status(app: AppHandle, u: State<'_, Updates>) -> UpdateStatus {
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> R<UpdateStatus> {
     if !configured(&app) {
-        return Err("this build has no update address yet".into());
+        return Err("this build has no update signing key yet".into());
     }
     check(&app, true).await?;
     Ok(app.state::<Updates>().status(&app))

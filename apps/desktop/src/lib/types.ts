@@ -78,8 +78,10 @@ export interface Prefs {
 	directCalls: boolean;
 	/** Most disk space cached attachments may take, in MiB. */
 	fileCacheMb: number;
-	/** Download new versions in the background and install them at restart. */
-	autoUpdate: boolean;
+	/** Ask GitHub for new versions every few hours, download them in the
+	 * background and install them at restart. Off by default: with it off,
+	 * only "Check for updates" contacts GitHub. */
+	autoUpdateChecks: boolean;
 }
 
 export type NotifyLevel = 'all' | 'mentions' | 'none';
@@ -343,7 +345,7 @@ export interface Community {
 
 /** Where automatic updates stand. */
 export interface UpdateStatus {
-	state: 'unconfigured' | 'locked' | 'off' | 'idle' | 'checking' | 'downloading' | 'ready' | 'current' | 'error';
+	state: 'unconfigured' | 'locked' | 'idle' | 'checking' | 'downloading' | 'ready' | 'current' | 'error';
 	current: string;
 	available: string | null;
 	notes: string | null;

@@ -35,9 +35,8 @@
 		app.confirm('Restart to update?', 'Umbra closes, installs the new version and opens again. Calls in progress end.', () => app.try(() => app.call('update_install')).then(() => {}), false);
 	}
 	const LABEL: Record<UpdateStatus['state'], string> = {
-		unconfigured: 'This build has no update address yet',
+		unconfigured: 'This build has no update signing key yet',
 		locked: 'Checks start once Umbra is unlocked',
-		off: 'Automatic updates are off',
 		idle: 'Waiting for the next check',
 		checking: 'Checking…',
 		downloading: 'Downloading',
@@ -49,13 +48,14 @@
 
 <section data-testid="update-settings">
 	{#if status}
+		{@const label = status.state === 'idle' && !prefs.autoUpdateChecks ? 'Umbra checks only when you ask' : LABEL[status.state]}
 		<div class="mb-5 flex items-center gap-4 rounded-xl border border-line p-4">
 			<div class="grid size-10 shrink-0 place-items-center rounded-xl bg-bg-3 {status.state === 'ready' ? 'text-ok' : 'text-muted'}">
 				<Icon name="download" size={20} />
 			</div>
 			<div class="min-w-0 flex-1 text-sm">
 				<div class="font-medium" data-testid="update-state">
-					{LABEL[status.state]}{status.available && (status.state === 'downloading' || status.state === 'ready') ? `: version ${status.available}` : ''}
+					{label}{status.available && (status.state === 'downloading' || status.state === 'ready') ? `: version ${status.available}` : ''}
 				</div>
 				<div class="text-xs text-faint">
 					This is version {status.current}.
@@ -70,7 +70,7 @@
 			{#if status.state === 'ready'}
 				<button class="btn btn-primary" onclick={install} data-testid="update-install">Restart to update</button>
 			{:else}
-				<button class="btn" disabled={busy || status.state === 'unconfigured' || status.state === 'checking' || status.state === 'downloading'} onclick={checkNow}>Check now</button>
+				<button class="btn" disabled={busy || status.state === 'unconfigured' || status.state === 'checking' || status.state === 'downloading'} onclick={checkNow} data-testid="update-check">Check for updates</button>
 			{/if}
 		</div>
 		{#if status.notes && (status.state === 'ready' || status.state === 'downloading')}
@@ -81,14 +81,14 @@
 
 	<div class="flex items-center gap-4 rounded-xl border border-line p-4">
 		<div class="flex-1 text-sm">
-			<div class="font-medium">Update automatically</div>
+			<div class="font-medium">Check for updates automatically</div>
 			<p class="mt-0.5 text-xs text-muted">
-				Look for a new version every few hours, download it in the background, and install it the next time Umbra restarts or quits. Each version must carry the Umbra release signature, or it is refused.
+				Off unless you turn it on. When on, Umbra asks GitHub for a new release every few hours, downloads it in the background, and installs it the next time Umbra restarts or quits. When off, Umbra never contacts GitHub on its own: only "Check for updates" asks, once.
 			</p>
 		</div>
-		<Toggle label="Update automatically" checked={prefs.autoUpdate} onchange={(v) => app.updatePrefs({ ...prefs, autoUpdate: v })} />
+		<Toggle label="Check for updates automatically" checked={prefs.autoUpdateChecks} onchange={(v) => app.updatePrefs({ ...prefs, autoUpdateChecks: v })} />
 	</div>
 	<p class="mt-3 text-xs text-faint">
-		Checks follow your privacy settings: none while they keep Umbra offline, and through your SOCKS5 proxy when one is set. Without a proxy, the update server sees this computer's address, as any website would.
+		Updates come from the GitHub releases of Reheight/Umbra. Each one must carry the Umbra release signature for the version it claims to be, or it is refused. Checks follow your privacy settings: none while they keep Umbra offline, and through your SOCKS5 proxy when one is set. Without a proxy, GitHub sees this computer's address when Umbra checks, as any website would.
 	</p>
 </section>
