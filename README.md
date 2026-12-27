@@ -383,13 +383,23 @@ git push origin main v0.3.1
 
 GitHub Actions then publishes release `vX.Y.Z` with the MSI and NSIS installers and `umbra-web-<version>.zip`, and pushes the server images tagged with the version. Every push to `main` replaces the `nightly` pre-release with that build (the updater never offers it). With the `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets set, version releases also carry signed update packages and `latest.json`.
 
-To turn the updater on, once:
+To turn the updater on, once, in PowerShell from `apps/desktop` (after `npm ci`, so `npx` runs this repository's Tauri CLI), with the GitHub CLI signed in as a repository admin:
 
-1. Make the release key on your own machine, never in CI: `cd apps/desktop; npx tauri signer generate -w ~/.tauri/umbra-updater.key`. Keep the private key and its password safe; losing it means installed copies can no longer update.
-2. Add the private key's contents and its password as the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` repository secrets (Settings → Secrets and variables → Actions).
-3. Paste the contents of `~/.tauri/umbra-updater.key.pub` into `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json` and release as usual.
+```powershell
+$k = "$HOME\.tauri\umbra-updater.key"
+npx tauri signer generate -w $k
+gh secret set TAURI_SIGNING_PRIVATE_KEY -R Reheight/Umbra --body (Get-Content -Raw $k).Trim()
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD -R Reheight/Umbra
+Get-Content "$k.pub"
+```
 
-From then on a version release fails instead of publishing if the build did not sign both update packages, or if a signature does not name the release's version or was made with another key (`scripts/check-update-signature.py`), because installed copies would refuse it. Copies older than the first release with the key cannot update themselves: they need that release installed by hand once.
+1. `signer generate` asks for a password and writes the private key and `umbra-updater.key.pub`. Make the key on your own machine, never in CI. Keep the private key and its password safe: Tauri has no command to change the password, and a new key cuts off every installed copy, so losing either means installed copies can no longer update.
+2. The private key must reach the secret with no line break after it, or signing fails ("failed to decode base64 secret key"); `.Trim()` sees to that. The second `gh secret set` asks for the password.
+3. Paste what `Get-Content "$k.pub"` prints into `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json` and release as usual.
+
+A version release whose app has an update address stops before anything is built or published if `plugins.updater.pubkey` is empty or the `TAURI_SIGNING_PRIVATE_KEY` secret is missing (the preflight job). After the build, it stops before publishing if the build did not sign both update packages, or if a signature does not name the release's version or was made with another key (`scripts/check-update-signature.py`), because installed copies would refuse it. Copies older than the first release with the key cannot update themselves: they need that release installed by hand once.
+
+Hand-written release notes go in `docs/releases/vX.Y.Z.md`. The release shows them above GitHub's generated list of changes, and the app shows them under "What is new".
 
 ---
 
