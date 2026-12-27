@@ -49,6 +49,43 @@ env:
   TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
 
 jobs:
+  # A version release stops here, before anything is built or published,
+  # when the app has an update address but could not ship signed updates:
+  # no updater key in tauri.conf.json, or no signing key secret. Ordinary
+  # builds, and tags from before the updater had an address, pass.
+  preflight:
+    name: Release preflight (updater key and secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - name: A version release can sign updates
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          conf=apps/desktop/src-tauri/tauri.conf.json
+          endpoints=$(jq '.plugins.updater.endpoints // [] | length' "$conf")
+          pubkey=$(jq -r '.plugins.updater.pubkey // ""' "$conf")
+          if [ -z "$TAG" ] || [ "$endpoints" = 0 ]; then
+            echo "Not a version release with an update address: nothing to check."
+            exit 0
+          fi
+          bad=0
+          if [ -z "$pubkey" ]; then
+            echo "::error::$TAG has an update address but no updater key: paste the public key into plugins.updater.pubkey in $conf (README, Releases and updates), or installed copies of $TAG can never update"
+            bad=1
+          fi
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::the TAURI_SIGNING_PRIVATE_KEY repository secret is not set, so $TAG would ship without signed update packages"
+            bad=1
+          fi
+          if [ "$HAS_PASSWORD" != true ]; then
+            echo "::warning::the TAURI_SIGNING_PRIVATE_KEY_PASSWORD repository secret is not set: signing fails unless the key has no password"
+          fi
+          exit $bad
+
   check:
     name: Checks (clippy, tests, UI types, command parity)
     runs-on: windows-latest
@@ -160,6 +197,7 @@ jobs:
 
   windows:
     name: Windows app
+    needs: preflight
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -199,7 +237,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [check, licenses, web, windows]
+    needs: [preflight, check, licenses, web, windows]
     if: (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')) || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
@@ -258,10 +296,13 @@ jobs:
               python3 scripts/check-update-signature.py "$f" "$v" "$pubkey"
             done
             url="https://github.com/${GH_REPO}/releases/download/${tag}"
-            jq -n --arg v "$v" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            # The app shows these notes under "What is new".
+            relnotes="See the release notes on GitHub."
+            if [ -f "docs/releases/$tag.md" ]; then relnotes=$(cat "docs/releases/$tag.md"); fi
+            jq -n --arg v "$v" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg notes "$relnotes" \
                   --arg nsig "$(cat "$nsis")" --arg nurl "$url/$(basename "${nsis%.sig}")" \
                   --arg msig "$([ -n "$msi" ] && cat "$msi")" --arg murl "$([ -n "$msi" ] && echo "$url/$(basename "${msi%.sig}")")" \
-                  '{version: $v, notes: "See the release notes on GitHub.", pub_date: $date,
+                  '{version: $v, notes: $notes, pub_date: $date,
                     platforms: ({"windows-x86_64": {signature: $nsig, url: $nurl},
                                  "windows-x86_64-nsis": {signature: $nsig, url: $nurl}}
                                 + (if $msig != "" then {"windows-x86_64-msi": {signature: $msig, url: $murl}} else {} end))}' > artifacts/latest.json
@@ -271,7 +312,11 @@ jobs:
           top=$(gh api "repos/${GH_REPO}/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
           latest=$([ "$tag" = "$top" ] && echo true || echo false)
           echo "highest version tag: $top; $tag latest: $latest"
-          gh release create "$tag" artifacts/* --title "Umbra $v" --generate-notes --verify-tag --latest="$latest"
+          # Hand-written notes (docs/releases/vX.Y.Z.md) go above GitHub's
+          # generated list of changes.
+          notes=()
+          if [ -f "docs/releases/$tag.md" ]; then notes=(--notes-file "docs/releases/$tag.md"); fi
+          gh release create "$tag" artifacts/* --title "Umbra $v" "${notes[@]}" --generate-notes --verify-tag --latest="$latest"
       - name: Nightly pre-release (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
@@ -282,6 +327,8 @@ jobs:
 
   docker:
     name: Server images (relay + web)
+    # So a version release that cannot ship signed updates pushes no images.
+    needs: preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
